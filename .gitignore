@@ -1,0 +1,20 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+*.exe
+*.dll
+*.pdb
+*.syso
+*.test
+
+# Logs, local state & secrets
+*.log
+*.bak
+.env
+.env.*
+!.env.example
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+desktop/third_party/mygo/.git/

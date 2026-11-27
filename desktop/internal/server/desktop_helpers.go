@@ -1,0 +1,883 @@
+package server
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io/fs"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"syscall"
+	"unicode/utf8"
+
+	"agy-captain-desktop/internal/acp"
+	"agy-captain-desktop/internal/store"
+)
+
+const (
+	defaultPreviewMaxBytes = 512 * 1024
+	hardPreviewMaxBytes    = 1024 * 1024
+	maxImageAttachBytes    = 10 * 1024 * 1024
+	maxTextAttachBytes     = 512 * 1024
+)
+
+// Native desktop shell callback types injected via server.Options from MyGo.
+type (
+	PickFolderFunc       func(defaultPath, title string) (path string, canceled bool, err error)
+	OpenExternalFunc     func(rawURL string) error
+	OpenPathFunc         func(rawPath string) error
+	ShowItemInFolderFunc func(rawPath string) error
+	ApplyThemeFunc       func(pref string)
+	ApplyTaskbarFunc     func(running bool, needsAttention bool)
+)
+
+// ChatAttachment represents an image or local text file attached to chat.send.
+// Accepts both `kind` (v3 frontend protocol) and `type` aliases.
+type ChatAttachment struct {
+	ID       string `json:"id,omitempty"`
+	Kind     string `json:"kind,omitempty"` // "image" | "file"
+	Type     string `json:"type,omitempty"` // alias for Kind
+	Name     string `json:"name,omitempty"`
+	Path     string `json:"path,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Data     string `json:"data,omitempty"` // optional base64 or data URL
+	Size     int64  `json:"size,omitempty"`
+}
+
+func (a ChatAttachment) resolvedKind() string {
+	if k := strings.ToLower(strings.TrimSpace(a.Kind)); k != "" {
+		return k
+	}
+	return strings.ToLower(strings.TrimSpace(a.Type))
+}
+
+// FilePreviewResult is returned by desktop.readFilePreview (aligned 1:1 with protocol.ts).
+type FilePreviewResult struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	MimeType  string `json:"mimeType"`
+	IsImage   bool   `json:"isImage"`
+	Size      int64  `json:"size"`
+	Data      string `json:"data,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// WorkspaceFileEntry describes one entry returned by workspace.listFiles.
+type WorkspaceFileEntry struct {
+	Path  string `json:"path"`
+	Name  string `json:"name"`
+	IsDir bool   `json:"isDir"`
+	Size  int64  `json:"size"`
+}
+
+func applyHideWindow(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow: true,
+	}
+}
+
+// openExternalURL opens an http:// or https:// URL using the OS default browser (fallback when no MyGo callback).
+func openExternalURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return errors.New("url 不能为空")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("无效的 URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("出于安全限制，仅允许打开 http/https 链接（当前协议：%s）", parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return errors.New("URL 缺少有效主机名")
+	}
+
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", parsed.String())
+	case "darwin":
+		cmd = exec.Command("open", parsed.String())
+	default:
+		cmd = exec.Command("xdg-open", parsed.String())
+	}
+	applyHideWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("打开外部链接失败: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// openLocalPath opens an existing local file or directory in the OS file manager / default app (fallback).
+func openLocalPath(rawPath string) error {
+	abs, info, err := resolveExistingLocalPath(rawPath)
+	if err != nil {
+		return err
+	}
+
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		if info.IsDir() {
+			cmd = exec.Command("explorer.exe", abs)
+		} else {
+			cmd = exec.Command("cmd.exe", "/c", "start", "", abs)
+		}
+	case "darwin":
+		cmd = exec.Command("open", abs)
+	default:
+		cmd = exec.Command("xdg-open", abs)
+	}
+	applyHideWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("打开本地路径失败: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// showItemInFolder reveals a local file or directory in the OS file explorer (fallback).
+func showItemInFolder(rawPath string) error {
+	abs, info, err := resolveExistingLocalPath(rawPath)
+	if err != nil {
+		return err
+	}
+
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		if info.IsDir() {
+			cmd = exec.Command("explorer.exe", abs)
+		} else {
+			cmd = exec.Command("explorer.exe", "/select,"+abs)
+		}
+	case "darwin":
+		cmd = exec.Command("open", "-R", abs)
+	default:
+		targetDir := abs
+		if !info.IsDir() {
+			targetDir = filepath.Dir(abs)
+		}
+		cmd = exec.Command("xdg-open", targetDir)
+	}
+	applyHideWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("在文件管理器中定位失败: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func resolveExistingLocalPath(rawPath string) (string, os.FileInfo, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return "", nil, errors.New("路径不能为空")
+	}
+
+	resolved := trimmed
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		p, err := fileURIToLocalPath(trimmed)
+		if err != nil {
+			return "", nil, err
+		}
+		resolved = p
+	}
+
+	abs, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", nil, fmt.Errorf("解析本地路径失败: %w", err)
+	}
+	abs = filepath.Clean(abs)
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", nil, fmt.Errorf("目标路径不存在: %s", abs)
+	}
+	return abs, info, nil
+}
+
+func fileURIToLocalPath(rawURI string) (string, error) {
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return "", fmt.Errorf("无效的 file:/// URI: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "file") {
+		return "", errors.New("仅支持 file:/// 本地文件 URI")
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", errors.New("不支持远程主机 file URI")
+	}
+
+	decodedPath, err := url.PathUnescape(u.Path)
+	if err != nil {
+		return "", fmt.Errorf("无法解码 file:/// 路径: %w", err)
+	}
+	if runtime.GOOS == "windows" {
+		if len(decodedPath) >= 3 && decodedPath[0] == '/' && isASCIIAlpha(decodedPath[1]) && decodedPath[2] == ':' {
+			decodedPath = decodedPath[1:]
+		}
+		decodedPath = filepath.FromSlash(decodedPath)
+	}
+	if strings.TrimSpace(decodedPath) == "" {
+		return "", errors.New("file:/// 路径为空")
+	}
+	return filepath.Clean(decodedPath), nil
+}
+
+func localPathToFileURI(absPath string) string {
+	slash := filepath.ToSlash(filepath.Clean(absPath))
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{Scheme: "file", Path: slash}
+	return u.String()
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isPathInside(root, target string) bool {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	absRoot = filepath.Clean(absRoot)
+	absTarget = filepath.Clean(absTarget)
+
+	if runtime.GOOS == "windows" {
+		lowRoot := strings.ToLower(absRoot)
+		lowTarget := strings.ToLower(absTarget)
+		if lowTarget == lowRoot {
+			return true
+		}
+		sep := string(filepath.Separator)
+		if !strings.HasSuffix(lowRoot, sep) {
+			lowRoot += sep
+		}
+		return strings.HasPrefix(lowTarget, lowRoot)
+	}
+
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func collectAllowedPreviewRoots(st *store.Store) ([]string, []string) {
+	var candidates []string
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		candidates = append(candidates, filepath.Join(home, ".gemini", "antigravity", "brain"))
+	}
+	if st != nil {
+		if st.DataDir() != "" {
+			candidates = append(candidates, st.DataDir())
+		}
+		settings := st.GetSettings()
+		for _, kp := range settings.KnownProjects {
+			if strings.TrimSpace(kp.Path) != "" {
+				candidates = append(candidates, kp.Path)
+			}
+		}
+		for _, c := range st.ListCaptains() {
+			if strings.TrimSpace(c.DriveDir) != "" {
+				candidates = append(candidates, c.DriveDir)
+			}
+			if strings.TrimSpace(c.DefaultWorkspacePath) != "" {
+				candidates = append(candidates, c.DefaultWorkspacePath)
+			}
+			candidates = append(candidates, c.AdditionalDirs...)
+		}
+		for _, j := range st.ListJams() {
+			if strings.TrimSpace(j.WorkspacePath) != "" {
+				candidates = append(candidates, j.WorkspacePath)
+			}
+			candidates = append(candidates, j.AdditionalDirs...)
+		}
+		for _, w := range st.ListWorktrees() {
+			if strings.TrimSpace(w.WtPath) != "" {
+				candidates = append(candidates, w.WtPath)
+			}
+			if strings.TrimSpace(w.RepoRoot) != "" {
+				candidates = append(candidates, w.RepoRoot)
+			}
+		}
+	}
+
+	seen := make(map[string]bool, len(candidates))
+	normalized := make([]string, 0, len(candidates))
+	realRoots := make([]string, 0, len(candidates))
+	for _, r := range candidates {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(trimmed)
+		if err != nil {
+			continue
+		}
+		absRoot = filepath.Clean(absRoot)
+		if store.IsRestrictedSystemDir(absRoot) {
+			continue
+		}
+		key := strings.ToLower(absRoot)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		normalized = append(normalized, absRoot)
+		if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+			realRoots = append(realRoots, filepath.Clean(realRoot))
+		}
+	}
+	return normalized, realRoots
+}
+
+func isImageExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg":
+		return true
+	default:
+		return false
+	}
+}
+
+// isSafeExternalImageExt allows only standard raster image formats dragged by the user
+// from outside the workspace (e.g. Desktop/Downloads), excluding scriptable XML like SVG.
+func isSafeExternalImageExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeRasterImageContent(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	detected := strings.ToLower(strings.TrimSpace(http.DetectContentType(data)))
+	switch detected {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func detectMimeForPath(path string, data []byte) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".ts", ".tsx":
+		return "text/typescript; charset=utf-8"
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return "text/javascript; charset=utf-8"
+	case ".go":
+		return "text/x-go; charset=utf-8"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".yaml", ".yml":
+		return "text/yaml; charset=utf-8"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	}
+	if ext != "" {
+		if mt := mime.TypeByExtension(ext); mt != "" {
+			return mt
+		}
+	}
+	if len(data) > 0 {
+		return http.DetectContentType(data)
+	}
+	return "application/octet-stream"
+}
+
+// readFilePreview safely reads a local text or image file inside allowed workspace/drive/brain roots,
+// and also allows user-dropped raster images (png/jpg/jpeg/webp/gif <= 10 MiB) outside the workspace
+// while strictly blocking restricted system directories and out-of-workspace non-image files.
+func readFilePreview(st *store.Store, rawPath string, maxBytes int) (*FilePreviewResult, *RPCError) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "文件路径不能为空"}
+	}
+
+	localPath := trimmed
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		decoded, err := fileURIToLocalPath(trimmed)
+		if err != nil {
+			return nil, &RPCError{Code: "INVALID_PARAMS", Message: err.Error()}
+		}
+		localPath = decoded
+	}
+
+	absLocal, err := filepath.Abs(localPath)
+	if err != nil {
+		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "无法解析目标文件路径"}
+	}
+	absLocal = filepath.Clean(absLocal)
+
+	if store.IsRestrictedSystemDir(absLocal) || store.IsRestrictedSystemDir(filepath.Dir(absLocal)) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "拒绝读取受限系统目录中的文件"}
+	}
+
+	allowedRoots, realRoots := collectAllowedPreviewRoots(st)
+	inside := false
+	for _, root := range allowedRoots {
+		if isPathInside(root, absLocal) {
+			inside = true
+			break
+		}
+	}
+
+	allowExternalImage := !inside && isSafeExternalImageExt(filepath.Ext(absLocal))
+	if !inside && !allowExternalImage {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "目标文件不在允许的工作区或船长 Drive 目录内"}
+	}
+
+	if _, err := os.Stat(absLocal); err != nil {
+		return nil, &RPCError{Code: "NOT_FOUND", Message: fmt.Sprintf("目标文件不存在: %s", absLocal)}
+	}
+
+	realTarget, err := filepath.EvalSymlinks(absLocal)
+	if err != nil {
+		return nil, &RPCError{Code: "NOT_FOUND", Message: "无法解析目标文件真实路径"}
+	}
+	realTarget = filepath.Clean(realTarget)
+
+	if store.IsRestrictedSystemDir(realTarget) || store.IsRestrictedSystemDir(filepath.Dir(realTarget)) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "拒绝读取指向受限系统目录的文件"}
+	}
+
+	if allowExternalImage {
+		if !isSafeExternalImageExt(filepath.Ext(realTarget)) {
+			return nil, &RPCError{Code: "FORBIDDEN", Message: "符号链接逃逸：工作区外仅允许读取受支持的 raster 图片文件"}
+		}
+	} else {
+		realInside := false
+		for _, root := range realRoots {
+			if isPathInside(root, realTarget) {
+				realInside = true
+				break
+			}
+		}
+		if !realInside {
+			return nil, &RPCError{Code: "FORBIDDEN", Message: "符号链接逃逸：目标文件真实路径不在允许的目录内"}
+		}
+	}
+
+	info, err := os.Stat(realTarget)
+	if err != nil || info.IsDir() {
+		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "目标路径不是有效文件"}
+	}
+
+	ext := strings.ToLower(filepath.Ext(realTarget))
+	if isImageExt(ext) {
+		if info.Size() > maxImageAttachBytes {
+			return nil, &RPCError{Code: "PAYLOAD_TOO_LARGE", Message: "图片体积超过 10 MiB 预览限制"}
+		}
+		buf, err := os.ReadFile(realTarget)
+		if err != nil {
+			return nil, &RPCError{Code: "READ_ERROR", Message: fmt.Sprintf("读取图片失败: %v", err)}
+		}
+		if allowExternalImage && !isSafeRasterImageContent(buf) {
+			return nil, &RPCError{Code: "FORBIDDEN", Message: "文件内容不是有效的 PNG/JPEG/WebP/GIF 图片"}
+		}
+		mt := detectMimeForPath(realTarget, buf)
+		res := &FilePreviewResult{
+			Path:     realTarget,
+			Name:     filepath.Base(realTarget),
+			MimeType: mt,
+			IsImage:  true,
+			Size:     info.Size(),
+			Data:     fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(buf)),
+		}
+		if ext == ".svg" && utf8.Valid(buf) {
+			res.Text = string(buf)
+		}
+		return res, nil
+	}
+
+	if maxBytes <= 0 {
+		maxBytes = defaultPreviewMaxBytes
+	}
+	if maxBytes > hardPreviewMaxBytes {
+		maxBytes = hardPreviewMaxBytes
+	}
+
+	f, err := os.Open(realTarget)
+	if err != nil {
+		return nil, &RPCError{Code: "READ_ERROR", Message: fmt.Sprintf("打开文件失败: %v", err)}
+	}
+	defer f.Close()
+
+	buf := make([]byte, maxBytes+1)
+	n, readErr := f.Read(buf)
+	if readErr != nil && n == 0 && !errors.Is(readErr, os.ErrClosed) {
+		if !strings.Contains(readErr.Error(), "EOF") {
+			return nil, &RPCError{Code: "READ_ERROR", Message: fmt.Sprintf("读取文件失败: %v", readErr)}
+		}
+	}
+	truncated := false
+	if n > maxBytes {
+		n = maxBytes
+		truncated = true
+	}
+	data := buf[:n]
+
+	isBinary := false
+	for _, b := range data {
+		if b == 0 {
+			isBinary = true
+			break
+		}
+	}
+	if !isBinary && !utf8.Valid(data) {
+		isBinary = true
+	}
+
+	mt := detectMimeForPath(realTarget, data)
+	res := &FilePreviewResult{
+		Path:      realTarget,
+		Name:      filepath.Base(realTarget),
+		MimeType:  mt,
+		IsImage:   false,
+		Size:      info.Size(),
+		Truncated: truncated,
+	}
+	if !isBinary {
+		res.Text = string(data)
+	}
+	return res, nil
+}
+
+// listWorkspaceFiles lists relative paths inside dir for @ file mentions and quick pickers.
+func listWorkspaceFiles(rawDir, query string, limit int) (string, []WorkspaceFileEntry, *RPCError) {
+	trimmed := strings.TrimSpace(rawDir)
+	if trimmed == "" {
+		return "", nil, &RPCError{Code: "INVALID_PARAMS", Message: "工作区路径不能为空"}
+	}
+	absDir, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", nil, &RPCError{Code: "INVALID_WORKSPACE", Message: "无效的工作区路径"}
+	}
+	absDir = filepath.Clean(absDir)
+	if store.IsRestrictedSystemDir(absDir) {
+		return "", nil, &RPCError{Code: "FORBIDDEN", Message: fmt.Sprintf("拒绝遍历受限系统目录: %s", absDir)}
+	}
+	info, err := os.Stat(absDir)
+	if err != nil || !info.IsDir() {
+		return "", nil, &RPCError{Code: "INVALID_WORKSPACE", Message: fmt.Sprintf("目录不存在或不是有效目录: %s", absDir)}
+	}
+
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+
+	realRoot, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		realRoot = absDir
+	}
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	skipDirs := map[string]bool{
+		".git":         true,
+		"node_modules": true,
+		".worktrees":   true,
+		"dist":         true,
+		"build":        true,
+		"target":       true,
+		"__pycache__":  true,
+		".venv":        true,
+		"venv":         true,
+		".next":        true,
+		".cache":       true,
+	}
+
+	entries := make([]WorkspaceFileEntry, 0, minInt(limit, 128))
+	stopWalk := errors.New("limit reached")
+
+	_ = filepath.WalkDir(absDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if p == absDir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() && skipDirs[strings.ToLower(name)] {
+			return filepath.SkipDir
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			resolved, rErr := filepath.EvalSymlinks(p)
+			if rErr != nil || !isPathInside(realRoot, resolved) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+		rel, rErr := filepath.Rel(absDir, p)
+		if rErr != nil || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if q != "" && !strings.Contains(strings.ToLower(relSlash), q) {
+			return nil
+		}
+		var size int64
+		if !d.IsDir() {
+			if fi, err := d.Info(); err == nil {
+				size = fi.Size()
+			}
+		}
+		entries = append(entries, WorkspaceFileEntry{
+			Path:  relSlash,
+			Name:  name,
+			IsDir: d.IsDir(),
+			Size:  size,
+		})
+		if len(entries) >= limit {
+			return stopWalk
+		}
+		return nil
+	})
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
+		}
+		return entries[i].Path < entries[j].Path
+	})
+
+	return absDir, entries, nil
+}
+
+// buildPromptBlocks converts user text and multimodal attachments into ACP ContentBlocks.
+func buildPromptBlocks(text string, attachments []ChatAttachment) ([]acp.ContentBlock, error) {
+	blocks := make([]acp.ContentBlock, 0, len(attachments)+1)
+	if strings.TrimSpace(text) != "" {
+		blocks = append(blocks, acp.ContentBlock{
+			Type: "text",
+			Text: text,
+		})
+	}
+
+	buildImageBlockFromPath := func(rawPath, explicitMime string) (acp.ContentBlock, error) {
+		absPath, info, err := resolveSafeAttachmentPath(rawPath)
+		if err != nil {
+			return acp.ContentBlock{}, err
+		}
+		if info.IsDir() {
+			return acp.ContentBlock{}, fmt.Errorf("图片附件不能是目录: %s", absPath)
+		}
+		if info.Size() > maxImageAttachBytes {
+			return acp.ContentBlock{}, fmt.Errorf("图片附件超过 10 MiB 上限: %s", filepath.Base(absPath))
+		}
+		raw, err := os.ReadFile(absPath)
+		if err != nil {
+			return acp.ContentBlock{}, fmt.Errorf("读取图片附件失败 (%s): %w", filepath.Base(absPath), err)
+		}
+		if !isSafeRasterImageContent(raw) && strings.ToLower(filepath.Ext(absPath)) != ".svg" {
+			return acp.ContentBlock{}, fmt.Errorf("图片附件内容无效 (%s)", filepath.Base(absPath))
+		}
+		mimeType := strings.TrimSpace(explicitMime)
+		if mimeType == "" {
+			mimeType = detectMimeForPath(absPath, raw)
+		}
+		return acp.ContentBlock{
+			Type:     "image",
+			MimeType: mimeType,
+			Data:     base64.StdEncoding.EncodeToString(raw),
+		}, nil
+	}
+
+	for _, att := range attachments {
+		kind := att.resolvedKind()
+		if (kind == "file" || kind == "resource") && strings.TrimSpace(att.Data) == "" && strings.TrimSpace(att.Path) != "" && isSafeExternalImageExt(filepath.Ext(att.Path)) {
+			// Safely promote dropped raster image paths to image blocks instead of failing UTF-8 check.
+			kind = "image"
+		}
+
+		switch kind {
+		case "image":
+			mimeType := strings.TrimSpace(att.MimeType)
+			b64Data := strings.TrimSpace(att.Data)
+
+			if b64Data != "" {
+				// Strip optional data URL prefix: data:image/png;base64,XXXX
+				if strings.HasPrefix(strings.ToLower(b64Data), "data:") {
+					if commaIdx := strings.IndexByte(b64Data, ','); commaIdx > 0 {
+						meta := b64Data[5:commaIdx]
+						if semiIdx := strings.IndexByte(meta, ';'); semiIdx > 0 && mimeType == "" {
+							mimeType = strings.TrimSpace(meta[:semiIdx])
+						} else if mimeType == "" {
+							mimeType = strings.TrimSpace(meta)
+						}
+						b64Data = strings.TrimSpace(b64Data[commaIdx+1:])
+					}
+				}
+				if mimeType == "" {
+					mimeType = "image/png"
+				}
+				blocks = append(blocks, acp.ContentBlock{
+					Type:     "image",
+					MimeType: mimeType,
+					Data:     b64Data,
+				})
+				continue
+			}
+
+			if strings.TrimSpace(att.Path) == "" {
+				continue
+			}
+			imgBlock, err := buildImageBlockFromPath(att.Path, mimeType)
+			if err != nil {
+				return nil, err
+			}
+			blocks = append(blocks, imgBlock)
+
+		case "file", "resource":
+			if strings.TrimSpace(att.Path) == "" && strings.TrimSpace(att.Data) == "" {
+				continue
+			}
+			if strings.TrimSpace(att.Path) != "" {
+				absPath, info, err := resolveSafeAttachmentPath(att.Path)
+				if err != nil {
+					return nil, err
+				}
+				if info.IsDir() {
+					return nil, fmt.Errorf("文件附件不能是目录: %s", absPath)
+				}
+				if info.Size() > maxTextAttachBytes {
+					return nil, fmt.Errorf("文本附件超过 512 KiB 上限: %s", filepath.Base(absPath))
+				}
+				raw, err := os.ReadFile(absPath)
+				if err != nil {
+					return nil, fmt.Errorf("读取文本附件失败 (%s): %w", filepath.Base(absPath), err)
+				}
+				if !utf8.Valid(raw) {
+					return nil, fmt.Errorf("附件不是有效的 UTF-8 文本文件: %s", filepath.Base(absPath))
+				}
+				mimeType := strings.TrimSpace(att.MimeType)
+				if mimeType == "" {
+					mimeType = detectMimeForPath(absPath, raw)
+				}
+				blocks = append(blocks, acp.ContentBlock{
+					Type: "resource",
+					Resource: &acp.EmbeddedResource{
+						URI:      localPathToFileURI(absPath),
+						MimeType: mimeType,
+						Text:     string(raw),
+					},
+				})
+				continue
+			}
+
+			name := strings.TrimSpace(att.Name)
+			if name == "" {
+				name = "attachment.txt"
+			}
+			mimeType := strings.TrimSpace(att.MimeType)
+			if mimeType == "" {
+				mimeType = "text/plain; charset=utf-8"
+			}
+			blocks = append(blocks, acp.ContentBlock{
+				Type: "resource",
+				Resource: &acp.EmbeddedResource{
+					URI:      "inline://" + url.PathEscape(name),
+					MimeType: mimeType,
+					Text:     att.Data,
+				},
+			})
+		}
+	}
+
+	if len(blocks) == 0 {
+		return nil, errors.New("消息内容与有效附件不能同时为空")
+	}
+	return blocks, nil
+}
+
+func resolveSafeAttachmentPath(rawPath string) (string, os.FileInfo, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return "", nil, errors.New("附件路径不能为空")
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		decoded, err := fileURIToLocalPath(trimmed)
+		if err != nil {
+			return "", nil, err
+		}
+		trimmed = decoded
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", nil, fmt.Errorf("无效的附件路径: %w", err)
+	}
+	abs = filepath.Clean(abs)
+	if store.IsRestrictedSystemDir(abs) || store.IsRestrictedSystemDir(filepath.Dir(abs)) {
+		return "", nil, fmt.Errorf("出于安全限制，拒绝读取受限系统目录附件: %s", abs)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", nil, fmt.Errorf("附件文件不存在: %s", abs)
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err == nil {
+		realPath = filepath.Clean(realPath)
+		if store.IsRestrictedSystemDir(realPath) || store.IsRestrictedSystemDir(filepath.Dir(realPath)) {
+			return "", nil, fmt.Errorf("出于安全限制，拒绝读取指向系统目录的附件: %s", realPath)
+		}
+		abs = realPath
+	}
+	return abs, info, nil
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

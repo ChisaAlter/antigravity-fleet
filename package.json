@@ -1,0 +1,37 @@
+{
+  "name": "antigravity-fleet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "反重力舰队 (Antigravity Fleet) — 基于 Antigravity ACP 与内置 Pi 的多智能体船长/船员分屏编排工作台",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "check:server": "tsc -p tsconfig.server.json --noEmit",
+    "check:ui": "tsc -p tsconfig.ui.json --noEmit",
+    "build:ui": "vite build",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "npm run build:ui && npm run build:server",
+    "deploy": "node scripts/deploy.mjs",
+    "test:e2e": "node scripts/verify-e2e.mjs"
+  },
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "^0.73.1",
+    "@modelcontextprotocol/ext-apps": "^2.0.0",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.18.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0",
+    "vite-plugin-singlefile": "^2.3.0"
+  }
+}
