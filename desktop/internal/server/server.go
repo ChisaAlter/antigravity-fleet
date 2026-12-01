@@ -44,6 +44,7 @@ type Options struct {
 	Token            string
 	UIFS             fs.FS
 	ClientFactory    ClientFactory
+	DSHHost          DSHHostBridge
 	PickFolder       PickFolderFunc
 	OpenExternal     OpenExternalFunc
 	OpenPath         OpenPathFunc
@@ -86,6 +87,7 @@ type Server struct {
 	serverVersion    string
 	authTimeout      time.Duration
 	hasCustomFactory bool
+	dshHost          DSHHostBridge
 
 	acpMgr *ACPManager
 
@@ -143,6 +145,7 @@ func New(opts Options) (*Server, error) {
 		serverVersion:    version,
 		authTimeout:      authTimeout,
 		hasCustomFactory: opts.ClientFactory != nil,
+		dshHost:          opts.DSHHost,
 		clients:          make(map[*wsClient]struct{}),
 		jamCaptainCache:  make(map[string]string),
 	}
@@ -448,6 +451,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter) {
 		"piAvailable":        status.PiAvailable,
 		"piVersion":          status.PiVersion,
 		"piSource":           status.PiSource,
+		"dshHost":            s.DSHHostSnapshot(),
 	}
 	_ = json.NewEncoder(w).Encode(payload)
 }

@@ -77,6 +77,7 @@ func main() {
 		shell.ApplyTheme(initialTheme)
 	}
 
+	hostRuntime := newDesktopHost(dataDir)
 	cb := shell.Callbacks()
 	srv, err := server.New(server.Options{
 		Store:            st,
@@ -84,6 +85,7 @@ func main() {
 		Port:             *port,
 		Token:            *tokenFlag,
 		UIFS:             uiFS,
+		DSHHost:          hostRuntime.Bridge(),
 		PickFolder:       cb.PickFolder,
 		OpenExternal:     cb.OpenExternal,
 		OpenPath:         cb.OpenPath,
@@ -97,10 +99,12 @@ func main() {
 	if err := srv.Start(); err != nil {
 		log.Fatalf("启动桌面端服务端失败: %v", err)
 	}
+	hostRuntime.Start()
 
 	writeEndpointOutputs(srv, *endpointFile, *printEndpoint)
 
 	shutdownServer := newBoundedShutdown(srv.Shutdown, captainShutdownTimeout)
+	shutdownHost := newLabeledBoundedShutdown("DSH Host", hostRuntime.Stop, captainShutdownTimeout)
 
 	// OnBeforeQuit runs synchronously on the main UI thread before windows close.
 	// Hide the window immediately and never block the Win32 message pump here.
@@ -112,6 +116,7 @@ func main() {
 	// released before the process exits without freezing the UI during close.
 	mygo.App.OnQuit(func() {
 		shutdownServer()
+		shutdownHost()
 	})
 
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
@@ -127,6 +132,7 @@ func main() {
 
 	if err := mygo.App.Run(); err != nil {
 		shutdownServer()
+		shutdownHost()
 		log.Fatalf("运行桌面主循环失败: %v", err)
 	}
 }
@@ -134,6 +140,10 @@ func main() {
 // newBoundedShutdown wraps fn with sync.Once and a hard wall-clock upper bound so
 // process teardown never duplicates shutdown work and never hangs indefinitely.
 func newBoundedShutdown(fn func() error, timeout time.Duration) func() {
+	return newLabeledBoundedShutdown("桌面端服务端", fn, timeout)
+}
+
+func newLabeledBoundedShutdown(label string, fn func() error, timeout time.Duration) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -146,7 +156,7 @@ func newBoundedShutdown(fn func() error, timeout time.Duration) func() {
 			}()
 			if timeout <= 0 {
 				if err := <-done; err != nil {
-					log.Printf("关闭桌面端服务端失败: %v", err)
+					log.Printf("关闭%s失败: %v", label, err)
 				}
 				return
 			}
@@ -155,22 +165,24 @@ func newBoundedShutdown(fn func() error, timeout time.Duration) func() {
 			select {
 			case err := <-done:
 				if err != nil {
-					log.Printf("关闭桌面端服务端失败: %v", err)
+					log.Printf("关闭%s失败: %v", label, err)
 				}
 			case <-timer.C:
-				log.Printf("关闭桌面端服务端超过 %s 上限，继续退出进程", timeout)
+				log.Printf("关闭%s超过 %s 上限，继续退出进程", label, timeout)
 			}
 		})
 	}
 }
 
 func runHeadless(st *store.Store, uiFS fs.FS, port int, token, endpointFile string, printEndpoint bool) {
+	hostRuntime := newDesktopHost(st.DataDir())
 	srv, err := server.New(server.Options{
-		Store: st,
-		Host:  "127.0.0.1",
-		Port:  port,
-		Token: token,
-		UIFS:  uiFS,
+		Store:   st,
+		Host:    "127.0.0.1",
+		Port:    port,
+		Token:   token,
+		UIFS:    uiFS,
+		DSHHost: hostRuntime.Bridge(),
 	})
 	if err != nil {
 		log.Fatalf("初始化无头服务端失败: %v", err)
@@ -178,13 +190,17 @@ func runHeadless(st *store.Store, uiFS fs.FS, port int, token, endpointFile stri
 	if err := srv.Start(); err != nil {
 		log.Fatalf("启动无头服务端失败: %v", err)
 	}
+	hostRuntime.Start()
 
 	writeEndpointOutputs(srv, endpointFile, printEndpoint || true)
 
+	shutdownServer := newBoundedShutdown(srv.Shutdown, captainShutdownTimeout)
+	shutdownHost := newLabeledBoundedShutdown("DSH Host", hostRuntime.Stop, captainShutdownTimeout)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
-	_ = srv.Shutdown()
+	shutdownServer()
+	shutdownHost()
 }
 
 func writeEndpointOutputs(srv *server.Server, endpointFile string, printStdout bool) {
