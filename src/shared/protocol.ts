@@ -1723,6 +1723,8 @@ export interface AppSettings {
   autoCompactAt: number;
   knownProjects: WorkspaceOption[];
   antigravityBinPath?: string;
+  acpSandbox?: boolean;
+  acpDisableTelemetry?: boolean;
   crewDefaults?: CrewDefaultsConfig;
   remoteSsh?: RemoteSSHNodeConfig;
   workflowPolicy?: WorkflowPolicy;

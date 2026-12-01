@@ -894,7 +894,7 @@ export const App: React.FC = () => {
   }, [pendingDroppedFolder, viewMode, activeCaptainId, activeSessionId]);
 
   const handleCopyLoginCmd = useCallback(() => {
-    void copyCommandText('antigravity login').then((ok) => {
+    void copyCommandText('agy acp --login').then((ok) => {
       if (!ok) return;
       setCopiedLoginCmd(true);
       window.setTimeout(() => setCopiedLoginCmd(false), 1800);
@@ -1374,8 +1374,10 @@ export const App: React.FC = () => {
                     <>
                       <strong>Antigravity CLI 未登录或登录态已失效</strong>
                       {' · 请在终端运行 '}
-                      <code>antigravity login</code>
-                      {' 完成官方登录后重新探测'}
+                      <code>agy acp --login</code>
+                      {'（或 '}
+                      <code>antigravity.exe acp --login</code>
+                      {'）完成官方登录后重新探测'}
                     </>
                   ) : (
                     <>
@@ -1390,10 +1392,10 @@ export const App: React.FC = () => {
                   type="button"
                   className="btn sm"
                   onClick={handleCopyLoginCmd}
-                  title="复制 antigravity login 命令"
+                  title="复制 agy acp --login 命令"
                 >
                   {copiedLoginCmd ? <IconCheck size={11.5} /> : <IconCopy size={11.5} />}
-                  <span>{copiedLoginCmd ? '已复制命令' : '复制 antigravity login'}</span>
+                  <span>{copiedLoginCmd ? '已复制命令' : '复制 agy acp --login'}</span>
                 </button>
                 <button
                   type="button"

@@ -30,6 +30,11 @@ const (
 type ClientOptions struct {
 	BinPath string
 
+	// Sandbox passes the official `--sandbox` flag to restrict terminal commands.
+	Sandbox bool
+	// DisableTelemetry passes the official `--disable-telemetry` flag to the ACP server.
+	DisableTelemetry bool
+
 	// RemoteSSH, when non-nil with a non-empty Host, launches an official remote
 	// `<remoteBin> acp --stdio` session over local `ssh` instead of a local binary.
 	RemoteSSH *RemoteSSHConfig
@@ -109,7 +114,21 @@ func NewClient(opts ClientOptions) *Client {
 	return c
 }
 
-// Start spawns `antigravity.exe acp --stdio` and starts the stdio reader and dispatch loops.
+// BuildLocalACPArgs returns the strictly allowlisted argument vector for launching
+// the unmodified Antigravity CLI in ACP stdio mode.
+// Never pass -p/--print, permission-bypass flags, or identity/endpoint overrides.
+func BuildLocalACPArgs(opts ClientOptions) []string {
+	args := []string{"acp", "--stdio"}
+	if opts.Sandbox {
+		args = append(args, "--sandbox")
+	}
+	if opts.DisableTelemetry {
+		args = append(args, "--disable-telemetry")
+	}
+	return args
+}
+
+// Start spawns `antigravity.exe acp --stdio` (or `agy acp --stdio`) and starts the stdio reader and dispatch loops.
 func (c *Client) Start(ctx context.Context) error {
 	c.mu.Lock()
 	if c.started {
@@ -143,10 +162,9 @@ func (c *Client) Start(ctx context.Context) error {
 			return err
 		}
 
-		// Only official safe flags: `acp --stdio`.
-		// Never pass -p/--print, never override system prompts, and never touch ~/.gemini.
-		cmd = exec.Command(binPath, "acp", "--stdio")
-		launchLabel = fmt.Sprintf("%s acp --stdio", binPath)
+		acpArgs := BuildLocalACPArgs(c.opts)
+		cmd = exec.Command(binPath, acpArgs...)
+		launchLabel = fmt.Sprintf("%s %s", binPath, strings.Join(acpArgs, " "))
 	}
 	applyHideWindow(cmd)
 

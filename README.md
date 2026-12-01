@@ -1,58 +1,97 @@
-# 反重力舰队 (Antigravity Fleet)
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-基于 **Antigravity ACP**（`antigravity.exe acp --stdio`）与内置 **Pi**（`@mariozechner/pi-coding-agent --mode rpc`）双引擎的多智能体船长/船员分屏编排桌面工作台（Go + MyGo 原生桌面外壳 + React / TypeScript 前端）。
+# Antigravity Fleet
 
-## 核心特性
+> **Independent Third-Party Notice**: Antigravity Fleet is an independent, open-source third-party ACP desktop client and multi-agent workbench. It is not affiliated with, endorsed by, or sponsored by Google LLC. *Google Antigravity* is a trademark or product name of Google LLC.
 
-- **常驻船长异步调度（Captain & Crew）**：船长通过内置 HTTP MCP（`dispatch_crew`、`read_crew`、`message_crew`、`task_create` / `task_update`、`clarify_questions`、`update_digest`）派发并统筹多名并行船员。
-- **船长 + 船员左右并排实时分屏**：宽屏下在船长左侧主对话旁直接展开船员完整实时会话（思考/工具步骤、Markdown、Diff 切换、Worktree 合并与独立输入框），顶栏仅保留手工拖拽/新建的固定标签。
-- **双引擎模型路由**：
-  - 官方模型走 `antigravity.exe acp --stdio`；
-  - 自定义 OpenAI / Anthropic 兼容模型通过内置 `@mariozechner/pi-coding-agent`（`--mode rpc`）运行，并桥接本地 MCP 工具与权限审批。
-- **独立会话（Threads）**：支持秒开轻量独立对话窗口并随时一键升级为常驻船长。
-- **Git Worktree 隔离与独立审查门禁**：支持为编码船员自动建立独立 Git Worktree，并通过 `/thermos`、`/interrogate`、`/deslop` 等 Poteto (`pstack`) 技能执行独立只读审查及冲突 Diff 预览合并。
-- **Needs you 收件箱 & Captain Drive**：集中汇总待拍板澄清问题与命令权限审批，配合每船长独立 Drive 目录管理 `AGENTS.md`、`CREW.md`、`NOTES.md`、`DIGEST.md` 与 `skills/`。
+A multi-agent Captain/Crew split-pane desktop workbench powered by the official **Antigravity ACP** (`agy acp --stdio` / `antigravity.exe acp --stdio`) and an embedded **Pi** RPC engine (`@mariozechner/pi-coding-agent --mode rpc`), built with a Go + MyGo native Windows desktop shell and a single-file React / TypeScript UI.
 
-## 目录结构
+## Key Features
+
+- **Persistent Captain Asynchronous Orchestration (Captain & Crew)**: The Captain dispatches and coordinates multiple parallel Crew threads via built-in HTTP MCP tools (`dispatch_crew`, `list_crew`, `read_crew`, `message_crew`, `archive_crew`, `task_list` / `task_create` / `task_update`, `drive_read` / `drive_write`, `clarify_questions`, `update_digest`), while Crew threads report back through HMAC-isolated `crew` MCP tools (`report_to_captain`, `issue_read`, `issue_update`, `clarify_questions`).
+- **Side-by-Side Captain & Crew Split Workspace**: View a Crew member's full live session (reasoning/tool steps, Markdown, Worktree Diff viewer, merge controls, and independent input box) directly alongside the Captain on wide screens.
+- **Dual-Engine Model Routing**:
+  - Official models run through the unmodified official `agy acp --stdio` (or `antigravity.exe acp --stdio`) binary;
+  - Custom OpenAI- and Anthropic-compatible models run via `@mariozechner/pi-coding-agent --mode rpc` with user-provided API keys and Base URLs, bridged to local MCP tools and human permission approvals.
+- **Standalone Threads**: Open lightweight single-agent coding threads in one click and promote any thread to a persistent Captain whenever needed.
+- **Git Worktree Isolation & Independent Review Gate**: Automatically create isolated Git Worktrees for coding Crew threads, enforce optional independent read-only review gates (`/thermos`, `/interrogate`, `/deslop`), preview unified diffs, and merge cleanly.
+- **Needs you Inbox & Captain Drive**: Centralize pending clarification cards and tool permission prompts alongside per-Captain Drive directories (`AGENTS.md`, `CREW.md`, `NOTES.md`, `DIGEST.md`, `reports/`, `skills/`).
+
+## Compliance & Security Boundaries
+
+Antigravity Fleet is designed to stay strictly within the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) and the [official ACP documentation](https://antigravity.google/docs/ide/extensions/acp):
+
+1. **Unmodified Official Runtime & Supported Interfaces Only**:
+   - Discovers and launches only the unmodified official Antigravity CLI (`agy` / `antigravity.exe`) and explicitly rejects Electron desktop GUI executables (`resources.pak`, etc.);
+   - Uses only allowlisted official ACP stdio arguments (`acp --stdio`, plus optional `--sandbox` and `--disable-telemetry`) and supported ACP/MCP/prompt extensions (`mcpServers`, `_meta.antigravity.systemPrompt.append`, `auth/logout`). It never injects permission-bypass flags (`--dangerously-skip-permissions`), UA spoofing, or backend endpoint overrides;
+   - Honestly identifies itself as `agy-captain-desktop` during `initialize` without impersonating official allowlisted IDEs (per official ACP docs, Partner models are only offered to specific partner IDEs; available models are determined by the official ACP server).
+2. **Zero Credential Extraction, Pooling, or Raw Model Proxying**:
+   - Never reads, extracts, caches, or rotates personal Google / Antigravity OAuth tokens; sign-in and session state remain completely owned by the official CLI;
+   - Never repurposes the Antigravity harness as an external raw model proxy (OpenAI/Anthropic gateway);
+   - Custom Pi RPC models are strictly isolated from Antigravity credentials and require user-supplied API keys.
+3. **Optional Privacy & Sandbox Flags + Operator Responsibility**:
+   - Official `--sandbox` and `--disable-telemetry` flags can be toggled in **Settings → 8. Antigravity ACP Runtime Diagnostics**;
+   - In accordance with the Antigravity Terms, the user remains solely responsible for authorizing, supervising, and reviewing all actions performed by AI Agents.
+
+## Repository Layout
 
 ```text
-├── desktop/                     # Go 桌面服务端、ACP/Pi 运行时管理、MyGo 原生壳
-│   ├── cmd/captain-desktop/     # 桌面端入口与嵌入式 UI 资源
-│   ├── internal/acp/            # 官方 Antigravity ACP 客户端
-│   ├── internal/piagent/        # 内置 Pi RPC 运行时与 MCP 桥接扩展
-│   ├── internal/server/         # WebSocket RPC / HTTP MCP 服务与船员编排
-│   ├── internal/store/          # 状态与 JSONL 事件持久化
-│   ├── internal/worktree/       # Git Worktree 隔离、Diff 与合并检查
-│   └── third_party/mygo/        # 内聚的 MyGo 原生窗口库
+├── desktop/                     # Go desktop server, ACP/Pi runtime managers, MyGo native shell
+│   ├── cmd/captain-desktop/     # Windows desktop entrypoint, native shell hooks & embedded UI
+│   ├── internal/acp/            # Official Antigravity ACP client, binary discovery & flag allowlist
+│   ├── internal/piagent/        # Embedded Pi RPC runtime & MCP bridge extension
+│   ├── internal/server/         # WebSocket RPC / HTTP MCP server & Captain/Crew orchestration
+│   ├── internal/store/          # Atomic state index & sharded JSONL event store
+│   ├── internal/worktree/       # Git Worktree isolation, diffing & merge engine
+│   └── third_party/mygo/        # Vendored MyGo native window library (MIT License)
 ├── src/
-│   ├── shared/protocol.ts       # 前后端共享协议与类型定义
-│   └── ui/                      # React + TypeScript 单文件前端界面
-├── skills/                      # 船长/船员内建基础技能模板
-└── scripts/                     # 单文件构建与桌面端打包脚本
+│   ├── shared/protocol.ts       # Shared TypeScript protocol & RPC/settings types
+│   └── ui/                      # React + TypeScript single-file web UI
+├── skills/                      # Built-in Captain/Crew delegation & verification skill templates
+└── scripts/                     # Build (build-desktop.ps1) & Windows local installer (install-local.ps1)
 ```
 
-## 环境要求
+## Prerequisites
 
 - **Node.js** >= 22 + **npm**
-- **Go** >= 1.27（Windows 桌面构建采用 `CGO_ENABLED=0`）
-- **Antigravity CLI**（用于官方 ACP 模型）
+- **Go** >= 1.27 (`CGO_ENABLED=0` for Windows builds)
+- **Antigravity CLI** (for official ACP models; if not yet signed in, run `agy acp --login` or `antigravity.exe acp --login` in your terminal first)
 
-## 本地开发与构建
+## Development, Testing & Build
 
 ```powershell
-# 1. 安装前端与内置 Pi 依赖
-npm install
+# 1. Install frontend & embedded Pi dependencies
+npm ci
 
-# 2. 类型检查与构建前端单文件产物（dist/ui/index.html）
-npm run check:ui
+# 2. Type-check & build the single-file UI bundle (dist/ui/index.html)
+npm run check
 npm run build:ui
 
-# 3. 运行 Go 后端单元测试
+# 3. Run the Go backend test suite
 cd desktop
 $env:CGO_ENABLED = "0"
 go test ./internal/... ./cmd/...
 
-# 4. 打包 Windows 原生桌面可执行文件（dist/captain-desktop.exe）
+# 4. Build the Windows native executable (dist/captain-desktop.exe)
 cd ..
-powershell -ExecutionPolicy Bypass -File scripts/build-desktop.ps1
+npm run build:desktop
 ```
+
+> If your machine uses a custom Go/MyGo environment script, set `$env:CAPTAIN_GO_ENV_SCRIPT` before running `npm run build:desktop`.
+
+## Local Windows Installation
+
+Build and install `captain-desktop.exe` to `%LOCALAPPDATA%\Programs\Antigravity Fleet` with Desktop and Start Menu shortcuts (`反重力舰队.lnk`):
+
+```powershell
+npm run install:local
+# Or skip rebuilding if dist/captain-desktop.exe is already built:
+powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1 -SkipBuild
+```
+
+> **Note on Custom Pi Models**: When launching the installed executable outside the source repository, either install `@mariozechner/pi-coding-agent` globally (`npm i -g @mariozechner/pi-coding-agent`), or set `PI_BIN_PATH` / `CAPTAIN_PI_ROOT` to your local installation directory.
+
+## License
+
+- Licensed under the [MIT License](LICENSE).
+- Embedded native window layer `desktop/third_party/mygo` is licensed under the MIT License ([desktop/third_party/mygo/LICENSE](desktop/third_party/mygo/LICENSE)).

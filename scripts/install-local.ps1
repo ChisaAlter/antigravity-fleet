@@ -1,0 +1,113 @@
+﻿param(
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\Antigravity Fleet'),
+    [switch]$SkipBuild,
+    [switch]$NoDesktopShortcut,
+    [switch]$NoStartMenuShortcut
+)
+
+$ErrorActionPreference = 'Stop'
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$BuildScript = Join-Path $PSScriptRoot 'build-desktop.ps1'
+$SourceExe = Join-Path $RepoRoot 'dist\captain-desktop.exe'
+$SourceIconPng = Join-Path $RepoRoot 'desktop\cmd\captain-desktop\assets\icon.png'
+
+if (-not $SkipBuild) {
+    Write-Host '[1/4] Building captain-desktop.exe...'
+    & $BuildScript
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+if (-not (Test-Path -LiteralPath $SourceExe)) {
+    Write-Error "Missing desktop executable at $SourceExe (run without -SkipBuild first)."
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $SourceIconPng)) {
+    Write-Error "Missing PNG icon asset at $SourceIconPng"
+    exit 1
+}
+
+$ResolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$TargetExe = Join-Path $ResolvedInstallDir 'captain-desktop.exe'
+$TargetIco = Join-Path $ResolvedInstallDir 'app.ico'
+
+Write-Host "[2/4] Installing binaries and assets to $ResolvedInstallDir..."
+New-Item -ItemType Directory -Path $ResolvedInstallDir -Force | Out-Null
+Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
+
+# Wrap the 256x256 PNG asset into a standard Vista+ PNG-in-ICO container (6B ICONDIR + 16B ICONDIRENTRY + raw PNG).
+$pngBytes = [System.IO.File]::ReadAllBytes($SourceIconPng)
+$pngMagic = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+if ($pngBytes.Length -lt 24) {
+    Write-Error "Invalid PNG file (too small): $SourceIconPng"
+    exit 1
+}
+for ($i = 0; $i -lt $pngMagic.Length; $i++) {
+    if ($pngBytes[$i] -ne $pngMagic[$i]) {
+        Write-Error "Asset is not a valid PNG: $SourceIconPng"
+        exit 1
+    }
+}
+
+$sizeBytes = [System.BitConverter]::GetBytes([uint32]$pngBytes.Length)
+if (-not [System.BitConverter]::IsLittleEndian) {
+    [Array]::Reverse($sizeBytes)
+}
+$icoHeader = [byte[]](
+    0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00,
+    $sizeBytes[0], $sizeBytes[1], $sizeBytes[2], $sizeBytes[3],
+    0x16, 0x00, 0x00, 0x00
+)
+$icoBytes = New-Object byte[] ($icoHeader.Length + $pngBytes.Length)
+[Buffer]::BlockCopy($icoHeader, 0, $icoBytes, 0, $icoHeader.Length)
+[Buffer]::BlockCopy($pngBytes, 0, $icoBytes, $icoHeader.Length, $pngBytes.Length)
+[System.IO.File]::WriteAllBytes($TargetIco, $icoBytes)
+
+function New-AppShortcut {
+    param(
+        [string]$ShortcutPath,
+        [string]$ExePath,
+        [string]$WorkDir,
+        [string]$IconPath
+    )
+    $parentDir = Split-Path -Parent $ShortcutPath
+    if (-not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+    $wsh = New-Object -ComObject WScript.Shell
+    $sc = $wsh.CreateShortcut($ShortcutPath)
+    $sc.TargetPath = $ExePath
+    $sc.WorkingDirectory = $WorkDir
+    $sc.IconLocation = "$IconPath,0"
+    $sc.Description = 'Antigravity Fleet Desktop Workbench'
+    $sc.Save()
+}
+
+Write-Host '[3/4] Creating Windows shortcuts...'
+$createdShortcuts = @()
+if (-not $NoDesktopShortcut) {
+    $desktopDir = [Environment]::GetFolderPath('Desktop')
+    if ([string]::IsNullOrWhiteSpace($desktopDir)) {
+        $desktopDir = Join-Path $env:USERPROFILE 'Desktop'
+    }
+    $desktopLnk = Join-Path $desktopDir '反重力舰队.lnk'
+    New-AppShortcut -ShortcutPath $desktopLnk -ExePath $TargetExe -WorkDir $ResolvedInstallDir -IconPath $TargetIco
+    $createdShortcuts += $desktopLnk
+}
+if (-not $NoStartMenuShortcut) {
+    $programsDir = [Environment]::GetFolderPath('Programs')
+    if ([string]::IsNullOrWhiteSpace($programsDir)) {
+        $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    }
+    $startLnk = Join-Path $programsDir '反重力舰队.lnk'
+    New-AppShortcut -ShortcutPath $startLnk -ExePath $TargetExe -WorkDir $ResolvedInstallDir -IconPath $TargetIco
+    $createdShortcuts += $startLnk
+}
+
+Write-Host '[4/4] Install completed:'
+Write-Host "  Executable : $TargetExe"
+Write-Host "  App Icon   : $TargetIco"
+foreach ($lnk in $createdShortcuts) {
+    Write-Host "  Shortcut   : $lnk"
+}

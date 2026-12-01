@@ -59,10 +59,13 @@ if ($needCopy) {
 }
 
 Write-Host '[3/4] Loading Go/MyGo build environment...'
-$localGoEnv = 'C:\AI\WhaleIsle-MyGo\scripts\env.ps1'
-if (Test-Path -LiteralPath $localGoEnv) {
+if (-not [string]::IsNullOrWhiteSpace($env:CAPTAIN_GO_ENV_SCRIPT)) {
+    if (-not (Test-Path -LiteralPath $env:CAPTAIN_GO_ENV_SCRIPT)) {
+        Write-Error "CAPTAIN_GO_ENV_SCRIPT not found: $($env:CAPTAIN_GO_ENV_SCRIPT)"
+        exit 1
+    }
     $global:LASTEXITCODE = 0
-    . $localGoEnv
+    . $env:CAPTAIN_GO_ENV_SCRIPT
     if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 $env:CGO_ENABLED = '0'

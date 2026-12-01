@@ -12,8 +12,13 @@ import (
 )
 
 const (
-	defaultAntigravityCLIPath = `C:\AI\antigravity-cli\antigravity.exe`
-	versionProbeTimeout       = 8 * time.Second
+	legacyAntigravityCLIPath = `C:\AI\antigravity-cli\antigravity.exe`
+	versionProbeTimeout      = 8 * time.Second
+)
+
+var (
+	lookPathFn     = exec.LookPath
+	probeVersionFn = probeBinaryVersion
 )
 
 var electronGUIArtifacts = []string{
@@ -69,16 +74,18 @@ func ValidateAntigravityBinary(binPath string) (string, error) {
 // Search order:
 //  1. explicit override (errors immediately if invalid or an Electron GUI binary)
 //  2. AGY_CLI_PATH environment variable
-//  3. antigravity.exe in PATH
-//  4. C:\AI\antigravity-cli\antigravity.exe
-//  5. %LOCALAPPDATA%\Programs\antigravity-cli\antigravity.exe
+//  3. agy.exe / agy in PATH
+//  4. antigravity.exe / antigravity in PATH
+//  5. %LOCALAPPDATA%\Programs\antigravity-cli\{agy,antigravity}.exe
+//  6. ~/.local/bin/{agy,antigravity}.exe
+//  7. C:\AI\antigravity-cli\antigravity.exe (legacy fallback)
 func FindAntigravityBinary(override string) (binPath string, version string, err error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
 		validated, valErr := ValidateAntigravityBinary(trimmed)
 		if valErr != nil {
 			return "", "", valErr
 		}
-		ver, probeErr := probeBinaryVersion(validated)
+		ver, probeErr := probeVersionFn(validated)
 		if probeErr != nil {
 			return "", "", probeErr
 		}
@@ -99,7 +106,7 @@ func FindAntigravityBinary(override string) (binPath string, version string, err
 			}
 			continue
 		}
-		ver, probeErr := probeBinaryVersion(validated)
+		ver, probeErr := probeVersionFn(validated)
 		if probeErr != nil {
 			rejectionReasons = append(rejectionReasons, fmt.Sprintf("%s: %v", validated, probeErr))
 			continue
@@ -110,7 +117,7 @@ func FindAntigravityBinary(override string) (binPath string, version string, err
 	if len(rejectionReasons) > 0 {
 		return "", "", fmt.Errorf("no valid Antigravity CLI binary found (%s)", strings.Join(rejectionReasons, "; "))
 	}
-	return "", "", errors.New("antigravity.exe CLI binary not found in AGY_CLI_PATH, PATH, C:\\AI\\antigravity-cli, or %LOCALAPPDATA%\\Programs\\antigravity-cli")
+	return "", "", errors.New("official Antigravity CLI (agy / antigravity.exe) not found in AGY_CLI_PATH, PATH, %LOCALAPPDATA%\\Programs\\antigravity-cli, ~/.local/bin, or C:\\AI\\antigravity-cli")
 }
 
 func collectAntigravityCandidates() []string {
@@ -132,16 +139,34 @@ func collectAntigravityCandidates() []string {
 	if envPath := os.Getenv("AGY_CLI_PATH"); envPath != "" {
 		add(envPath)
 	}
-	if inPath, err := exec.LookPath("antigravity.exe"); err == nil {
-		add(inPath)
+	for _, cmdName := range []string{"agy.exe", "agy", "antigravity.exe", "antigravity"} {
+		if inPath, err := lookPathFn(cmdName); err == nil {
+			add(inPath)
+		}
 	}
-	add(defaultAntigravityCLIPath)
 
-	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
-		add(filepath.Join(localAppData, "Programs", "antigravity-cli", "antigravity.exe"))
-	} else if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		add(filepath.Join(home, "AppData", "Local", "Programs", "antigravity-cli", "antigravity.exe"))
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		home = ""
+	} else {
+		home = strings.TrimSpace(home)
 	}
+
+	localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if localAppData == "" && home != "" {
+		localAppData = filepath.Join(home, "AppData", "Local")
+	}
+	if localAppData != "" {
+		add(filepath.Join(localAppData, "Programs", "antigravity-cli", "agy.exe"))
+		add(filepath.Join(localAppData, "Programs", "antigravity-cli", "antigravity.exe"))
+	}
+
+	if home != "" {
+		add(filepath.Join(home, ".local", "bin", "agy.exe"))
+		add(filepath.Join(home, ".local", "bin", "antigravity.exe"))
+	}
+
+	add(legacyAntigravityCLIPath)
 
 	return candidates
 }

@@ -19,11 +19,13 @@ const (
 // RemoteSSHConfig configures launching an official `antigravity acp --stdio` session
 // on a remote host via the local `ssh` binary.
 type RemoteSSHConfig struct {
-	Host         string   `json:"host"`                   // e.g. user@cloud-dev.example.com or ssh config alias
-	Port         int      `json:"port,omitempty"`         // default 22 (omitted when 0 so ssh config Port applies)
-	IdentityFile string   `json:"identityFile,omitempty"` // optional private key path
-	RemoteBin    string   `json:"remoteBin,omitempty"`    // default "antigravity"
-	ExtraArgs    []string `json:"extraArgs,omitempty"`
+	Host             string   `json:"host"`                   // e.g. user@cloud-dev.example.com or ssh config alias
+	Port             int      `json:"port,omitempty"`         // default 22 (omitted when 0 so ssh config Port applies)
+	IdentityFile     string   `json:"identityFile,omitempty"` // optional private key path
+	RemoteBin        string   `json:"remoteBin,omitempty"`    // default "antigravity"
+	ExtraArgs        []string `json:"extraArgs,omitempty"`
+	Sandbox          bool     `json:"sandbox,omitempty"`
+	DisableTelemetry bool     `json:"disableTelemetry,omitempty"`
 }
 
 var (
@@ -96,18 +98,27 @@ func ValidateRemoteSSHConfig(cfg RemoteSSHConfig) (RemoteSSHConfig, error) {
 	}
 
 	return RemoteSSHConfig{
-		Host:         host,
-		Port:         cfg.Port,
-		IdentityFile: idFile,
-		RemoteBin:    remoteBin,
-		ExtraArgs:    extraArgs,
+		Host:             host,
+		Port:             cfg.Port,
+		IdentityFile:     idFile,
+		RemoteBin:        remoteBin,
+		ExtraArgs:        extraArgs,
+		Sandbox:          cfg.Sandbox,
+		DisableTelemetry: cfg.DisableTelemetry,
 	}, nil
 }
 
 // BuildRemoteSSHACPArgs validates cfg and builds the argument list for launching
-// `ssh ... -- <host> '<remoteBin>' acp --stdio`.
+// `ssh ... -- <host> '<remoteBin>' acp --stdio [--sandbox] [--disable-telemetry]`.
 func BuildRemoteSSHACPArgs(cfg RemoteSSHConfig) ([]string, error) {
-	return buildRemoteSSHArgs(cfg, "acp --stdio")
+	sub := []string{"acp", "--stdio"}
+	if cfg.Sandbox {
+		sub = append(sub, "--sandbox")
+	}
+	if cfg.DisableTelemetry {
+		sub = append(sub, "--disable-telemetry")
+	}
+	return buildRemoteSSHArgs(cfg, strings.Join(sub, " "))
 }
 
 // BuildRemoteSSHProbeArgs validates cfg and builds the argument list for probing

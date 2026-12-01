@@ -8,4 +8,4 @@ description: Build a document page or dashboard (report, memo, spec, comparison,
 - One self-contained `.html` file: inline styles and scripts, no external CDN assets, no build step.
 - Dark and light readable; system font stack; max content width ~960px.
 - Include: title, date/author line, the content, and a footer noting it was generated.
-- Save it inside your workspace and send the path back in `message_user` (`state="final"`, `files: [{ path, title }]`).
+- Save it inside your workspace (or Captain Drive when requested) and report the generated file path and title clearly in your final reply (and via `report_to_captain` if you are a Crew worker).

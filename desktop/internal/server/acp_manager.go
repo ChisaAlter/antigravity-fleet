@@ -37,7 +37,7 @@ var (
 )
 
 const (
-	authRequiredGuideZH      = "Antigravity CLI 尚未登录认证（-32000 Authentication required），请先在本机终端运行 antigravity login 登录账号后再点击重新检测。"
+	authRequiredGuideZH      = "Antigravity CLI 尚未登录认证（-32000 Authentication required），请先在本机终端运行 agy acp --login（或 antigravity.exe acp --login）登录账号后再点击重新检测。"
 	shutdownDrainTimeout     = 4 * time.Second
 	closeSessionRPCTimeout   = 1200 * time.Millisecond
 	cancelWaitTimeout        = 2500 * time.Millisecond
@@ -573,7 +573,9 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 	}
 
 	client, err := m.factory.NewClient(acp.ClientOptions{
-		BinPath: binPath,
+		BinPath:          binPath,
+		Sandbox:          settings.AcpSandbox,
+		DisableTelemetry: settings.AcpDisableTelemetry,
 	})
 	if err != nil {
 		status.AcpReady = false
@@ -2704,16 +2706,23 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 	isCustom := store.IsCustomModelID(jam.Model)
 	engineKey := engineKeyForModel(jam.Model)
 	clientOpts := acp.ClientOptions{}
+	var settings store.AppSettings
+	if !isCustom {
+		settings = m.store.GetSettings()
+		clientOpts.Sandbox = settings.AcpSandbox
+		clientOpts.DisableTelemetry = settings.AcpDisableTelemetry
+	}
 	if !isCustom && isRemoteSSHJam(jam) {
-		settings := m.store.GetSettings()
 		if settings.RemoteSSH == nil || !settings.RemoteSSH.Enabled || strings.TrimSpace(settings.RemoteSSH.Host) == "" {
 			return nil, errors.New("云端 SSH 节点尚未配置或未启用，请先在「设置 → 云端 SSH 节点」中填写主机地址并启用后再启动远程船员")
 		}
 		validatedCfg, vErr := acp.ValidateRemoteSSHConfig(acp.RemoteSSHConfig{
-			Host:         settings.RemoteSSH.Host,
-			Port:         settings.RemoteSSH.Port,
-			IdentityFile: settings.RemoteSSH.IdentityFile,
-			RemoteBin:    settings.RemoteSSH.RemoteBin,
+			Host:             settings.RemoteSSH.Host,
+			Port:             settings.RemoteSSH.Port,
+			IdentityFile:     settings.RemoteSSH.IdentityFile,
+			RemoteBin:        settings.RemoteSSH.RemoteBin,
+			Sandbox:          settings.AcpSandbox,
+			DisableTelemetry: settings.AcpDisableTelemetry,
 		})
 		if vErr != nil {
 			return nil, fmt.Errorf("云端 SSH 节点配置无效：%w", vErr)

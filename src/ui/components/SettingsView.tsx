@@ -425,6 +425,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     autoCompactAt: settings?.autoCompactAt ?? DEFAULT_COMPACT_AT,
     knownProjects: settings?.knownProjects ?? [],
     antigravityBinPath: settings?.antigravityBinPath ?? '',
+    acpSandbox: Boolean(settings?.acpSandbox),
+    acpDisableTelemetry: Boolean(settings?.acpDisableTelemetry),
     crewDefaults: normalizeCrewDefaults(settings?.crewDefaults),
     remoteSsh: normalizeRemoteSsh(settings?.remoteSsh),
     workflowPolicy: normalizeWorkflowPolicy(settings?.workflowPolicy),
@@ -509,6 +511,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       antigravityBinPath: dirty.has('antigravityBinPath')
         ? prev.antigravityBinPath
         : settings.antigravityBinPath ?? '',
+      acpSandbox: dirty.has('acpSandbox') ? prev.acpSandbox : Boolean(settings.acpSandbox),
+      acpDisableTelemetry: dirty.has('acpDisableTelemetry')
+        ? prev.acpDisableTelemetry
+        : Boolean(settings.acpDisableTelemetry),
       crewDefaults: dirty.has('crewDefaults')
         ? prev.crewDefaults
         : normalizeCrewDefaults(settings.crewDefaults),
@@ -643,6 +649,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       draft.autoWakeCaptain !== settings.autoWakeCaptain ||
       maxCrewVal !== clampMaxCrew(settings.maxConcurrentCrew) ||
       compactVal !== (settings.autoCompactAt ?? DEFAULT_COMPACT_AT) ||
+      Boolean(draft.acpSandbox) !== Boolean(settings.acpSandbox) ||
+      Boolean(draft.acpDisableTelemetry) !== Boolean(settings.acpDisableTelemetry) ||
       draftCrew !== savedCrew ||
       draftSsh !== savedSsh ||
       draftPolicy !== savedPolicy ||
@@ -672,6 +680,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       autoCompactAt: settings.autoCompactAt ?? DEFAULT_COMPACT_AT,
       knownProjects: settings.knownProjects ?? [],
       antigravityBinPath: settings.antigravityBinPath ?? '',
+      acpSandbox: Boolean(settings.acpSandbox),
+      acpDisableTelemetry: Boolean(settings.acpDisableTelemetry),
       crewDefaults: normalizeCrewDefaults(settings.crewDefaults),
       remoteSsh: normalizeRemoteSsh(settings.remoteSsh),
       workflowPolicy: normalizeWorkflowPolicy(settings.workflowPolicy),
@@ -721,6 +731,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         maxConcurrentCrew: maxCrewVal,
         autoCompactAt: compactVal,
         antigravityBinPath: (draft.antigravityBinPath ?? '').trim(),
+        acpSandbox: Boolean(draft.acpSandbox),
+        acpDisableTelemetry: Boolean(draft.acpDisableTelemetry),
         crewDefaults: normalizeCrewDefaults(draft.crewDefaults),
         remoteSsh: cleanSsh,
         workflowPolicy: normalizeWorkflowPolicy(draft.workflowPolicy),
@@ -2290,7 +2302,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div>
                   <div style={{ fontWeight: 600 }}>当前 Antigravity CLI 未登录或会话已失效</div>
                   <div style={{ fontSize: 12, marginTop: 2 }}>
-                    请在终端运行 <code>antigravity login</code> 完成官方账号登录后，点击右上角「重新探测」。
+                    请在终端运行 <code>agy acp --login</code>（或{' '}
+                    <code>antigravity.exe acp --login</code>）完成官方账号登录后，点击右上角「重新探测」。
                   </div>
                 </div>
               </div>
@@ -2345,7 +2358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     updateField('antigravityBinPath', e.target.value);
                     setBinPathFeedback(null);
                   }}
-                  placeholder="例如：C:\AI\antigravity-cli\antigravity.exe"
+                  placeholder="例如：agy.exe 或 antigravity.exe 的绝对路径"
                 />
                 <button
                   type="button"
@@ -2369,6 +2382,70 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {binPathFeedback.text}
                 </div>
               )}
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label className="capy-policy-card">
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 550 }}>
+                    启用官方终端沙盒（<code>--sandbox</code>）
+                  </div>
+                  <div className="capy-settings-section-desc">
+                    向官方 <code>agy acp --stdio</code> 传入 <code>--sandbox</code>，限制代理终端命令的越界访问（保存后自动刷新后续官方会话）
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  checked={Boolean(draft.acpSandbox)}
+                  onChange={(e) => updateField('acpSandbox', e.target.checked)}
+                />
+              </label>
+
+              <label className="capy-policy-card">
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 550 }}>
+                    禁用 Antigravity 遥测上报（<code>--disable-telemetry</code>）
+                  </div>
+                  <div className="capy-settings-section-desc">
+                    向官方 <code>agy acp --stdio</code> 传入 <code>--disable-telemetry</code>（保存后自动刷新后续官方会话）
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  checked={Boolean(draft.acpDisableTelemetry)}
+                  onChange={(e) => updateField('acpDisableTelemetry', e.target.checked)}
+                />
+              </label>
+            </div>
+
+            <div
+              style={{
+                borderRadius: 8,
+                padding: '10px 12px',
+                background: 'var(--bg-elevated, var(--bg-secondary))',
+                border: '1px solid var(--border-secondary)',
+                fontSize: 12,
+                lineHeight: 1.55,
+                color: 'var(--fg-secondary)',
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+              }}
+            >
+              <span style={{ flexShrink: 0, marginTop: 2 }}>
+                <IconInfo size={14} />
+              </span>
+              <div>
+                <div style={{ fontWeight: 600, color: 'var(--fg-primary)', marginBottom: 2 }}>
+                  官方条款合规边界声明（antigravity.google/terms）
+                </div>
+                <div>
+                  本应用为独立第三方 ACP 桌面客户端，与 Google LLC 无隶属关系。仅调用未修改的官方{' '}
+                  <code>agy acp --stdio</code> 与标准 ACP/MCP/Prompt 扩展，不读取、提取、池化或代理 OAuth 凭证，也不作为原始模型代理；请根据自身场景对 AI Agent 操作与权限审批承担监督责任。
+                </div>
+              </div>
             </div>
 
             {/* 本机常用项目目录管理 */}

@@ -18,14 +18,13 @@ import (
 const (
 	bundledPiRelCLI = "node_modules/@mariozechner/pi-coding-agent/dist/cli.js"
 	bundledPiRelPkg = "node_modules/@mariozechner/pi-coding-agent/package.json"
-	defaultRepoRoot = `C:\Ai\agy-captain`
 )
 
 // DetectPiRuntime discovers the available Pi CLI runtime in strict priority order:
 //  1. PI_BIN_PATH environment variable
 //  2. Global `pi` executable in PATH
 //  3. Bundled `node` + `node_modules/@mariozechner/pi-coding-agent/dist/cli.js`
-//     (searching executable dir & parents, cwd & parents, and C:\Ai\agy-captain)
+//     (searching CAPTAIN_PI_ROOT, executable dir / runtime & parents, and cwd & parents)
 func DetectPiRuntime() PiRuntimeInfo {
 	// 1. Explicit PI_BIN_PATH override
 	if envBin := strings.TrimSpace(os.Getenv("PI_BIN_PATH")); envBin != "" {
@@ -148,13 +147,17 @@ func candidateBundledRoots() []string {
 		}
 	}
 
+	if customRoot := strings.TrimSpace(os.Getenv("CAPTAIN_PI_ROOT")); customRoot != "" {
+		addWithParents(customRoot, 0)
+	}
 	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
-		addWithParents(filepath.Dir(exe), 5)
+		exeDir := filepath.Dir(exe)
+		addWithParents(exeDir, 5)
+		addWithParents(filepath.Join(exeDir, "runtime"), 0)
 	}
 	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
 		addWithParents(cwd, 5)
 	}
-	addWithParents(defaultRepoRoot, 0)
 	return roots
 }
 

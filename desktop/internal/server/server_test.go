@@ -1217,7 +1217,7 @@ func TestCWDSystem32InterceptionProbeAuthAndDesktopGitRPCs(t *testing.T) {
 	defer func() { _ = srv.Shutdown() }()
 
 	rt, probeErr := srv.acpMgr.ProbeRuntime(context.Background(), true)
-	if probeErr == nil || !rt.AuthRequired || !strings.Contains(rt.Error, "antigravity login") {
+	if probeErr == nil || !rt.AuthRequired || !strings.Contains(rt.Error, "acp --login") {
 		t.Fatalf("expected AuthRequired=true with Chinese guidance, got rt=%+v err=%v", rt, probeErr)
 	}
 	// Verify probe used <dataDir>/probe-cwd (never System32 or os.Getwd).
@@ -2022,5 +2022,149 @@ func TestEnsureSessionPreservesUserModeAndCrewInheritsCaptainMode(t *testing.T) 
 	updatedCrew, _ := st.GetJam(crewJam.ID)
 	if updatedCrew.AcpMode != "accept-edits" {
 		t.Fatalf("expected active crew AcpMode to sync to 'accept-edits', got %q", updatedCrew.AcpMode)
+	}
+}
+
+func TestSettingsUpdateComplianceFlagsAndInvalidateOfficialSessions(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	ws := t.TempDir()
+
+	factory := &mockClientFactory{
+		setup: func(idx int, c *mockACPClient) {
+			c.onPrompt = func(ctx context.Context, cli *mockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+				if cli.opts.OnUpdate != nil {
+					txt := "ok-default"
+					if cli.opts.Sandbox && cli.opts.DisableTelemetry {
+						txt = "ok-hardened"
+					}
+					cli.opts.OnUpdate(sessionID, acp.SessionUpdate{
+						SessionUpdate: "agent_message_chunk",
+						Content:       json.RawMessage(fmt.Sprintf(`{"type":"text","text":%q}`, txt)),
+					})
+				}
+				return &acp.PromptResult{StopReason: "end_turn"}, nil
+			}
+		},
+	}
+
+	srv, err := New(Options{
+		Store:         st,
+		ClientFactory: factory,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	conn := subscribeWS(t, srv)
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+	// 1. Create a standalone official session and run one turn with default flags (false/false).
+	sessRes, _ := callRPC(t, conn, "sess-new", "session.create", map[string]any{
+		"title":         "合规开关测试会话",
+		"workspacePath": ws,
+		"model":         "gemini-4-neon-high",
+	})
+	if sessRes.Error != nil {
+		t.Fatalf("session.create failed: %+v", sessRes.Error)
+	}
+	rawSess, err := json.Marshal(sessRes.Result)
+	if err != nil {
+		t.Fatalf("marshal session.create result: %v", err)
+	}
+	var sessPayload struct {
+		Jam store.Jam `json:"jam"`
+	}
+	if err := json.Unmarshal(rawSess, &sessPayload); err != nil {
+		t.Fatalf("unmarshal session jam: %v", err)
+	}
+	sessJam := sessPayload.Jam
+
+	send1, _ := callRPC(t, conn, "send-1", "chat.send", map[string]any{
+		"jamId": sessJam.ID,
+		"text":  "first turn",
+	})
+	if send1.Error != nil {
+		t.Fatalf("chat.send 1 failed: %+v", send1.Error)
+	}
+	waitUntil(t, 5*time.Second, "session turn 1 idle", func() bool {
+		j, _ := st.GetJam(sessJam.ID)
+		return j.Status == store.JamStatusIdle && len(st.ListEvents(sessJam.ID, 20)) >= 2
+	})
+
+	clientsBefore := factory.allClients()
+	if len(clientsBefore) != 1 {
+		t.Fatalf("expected 1 official client before settings.update, got %d", len(clientsBefore))
+	}
+	if clientsBefore[0].opts.Sandbox || clientsBefore[0].opts.DisableTelemetry {
+		t.Fatalf("expected initial Sandbox=false DisableTelemetry=false, got %+v", clientsBefore[0].opts)
+	}
+
+	// 2. Enable acpSandbox & acpDisableTelemetry via settings.update -> persists and invalidates live official session.
+	updRes, _ := callRPC(t, conn, "upd-settings", "settings.update", map[string]any{
+		"acpSandbox":          true,
+		"acpDisableTelemetry": true,
+	})
+	if updRes.Error != nil {
+		t.Fatalf("settings.update failed: %+v", updRes.Error)
+	}
+	rawUpd, err := json.Marshal(updRes.Result)
+	if err != nil {
+		t.Fatalf("marshal settings.update result: %v", err)
+	}
+	var updatedSettings store.AppSettings
+	if err := json.Unmarshal(rawUpd, &updatedSettings); err != nil {
+		t.Fatalf("unmarshal updated settings: %v", err)
+	}
+	if !updatedSettings.AcpSandbox || !updatedSettings.AcpDisableTelemetry {
+		t.Fatalf("expected AcpSandbox=true & AcpDisableTelemetry=true, got %+v", updatedSettings)
+	}
+	persisted := st.GetSettings()
+	if !persisted.AcpSandbox || !persisted.AcpDisableTelemetry {
+		t.Fatalf("expected persisted settings flags true, got %+v", persisted)
+	}
+
+	clientsBefore[0].mu.Lock()
+	firstClosed := clientsBefore[0].closed
+	clientsBefore[0].mu.Unlock()
+	if !firstClosed {
+		t.Fatalf("expected existing official ACP client to be closed/invalidated after compliance flag update")
+	}
+
+	// 3. Subsequent chat.send & runtime.probe spawn fresh official clients with Sandbox=true & DisableTelemetry=true.
+	send2, _ := callRPC(t, conn, "send-2", "chat.send", map[string]any{
+		"jamId": sessJam.ID,
+		"text":  "second turn",
+	})
+	if send2.Error != nil {
+		t.Fatalf("chat.send 2 failed: %+v", send2.Error)
+	}
+	waitUntil(t, 5*time.Second, "session turn 2 idle", func() bool {
+		j, _ := st.GetJam(sessJam.ID)
+		return j.Status == store.JamStatusIdle && len(st.ListEvents(sessJam.ID, 20)) >= 4
+	})
+
+	probeRes, _ := callRPC(t, conn, "probe-1", "runtime.probe", map[string]any{
+		"fullAcp": true,
+	})
+	if probeRes.Error != nil {
+		t.Fatalf("runtime.probe failed: %+v", probeRes.Error)
+	}
+
+	clientsAfter := factory.allClients()
+	if len(clientsAfter) < 3 {
+		t.Fatalf("expected fresh official clients for turn 2 and runtime.probe, got total %d", len(clientsAfter))
+	}
+	if !clientsAfter[1].opts.Sandbox || !clientsAfter[1].opts.DisableTelemetry {
+		t.Fatalf("expected turn 2 client to receive Sandbox=true & DisableTelemetry=true, got %+v", clientsAfter[1].opts)
+	}
+	if !clientsAfter[2].opts.Sandbox || !clientsAfter[2].opts.DisableTelemetry {
+		t.Fatalf("expected runtime.probe client to receive Sandbox=true & DisableTelemetry=true, got %+v", clientsAfter[2].opts)
 	}
 }

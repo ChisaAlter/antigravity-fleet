@@ -3582,6 +3582,10 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 		}
 	}
 
+	if updated.AcpSandbox != prev.AcpSandbox || updated.AcpDisableTelemetry != prev.AcpDisableTelemetry {
+		s.acpMgr.InvalidateSessionsForEngine("official")
+	}
+
 	// Synchronize native MyGo theme immediately when themePreference changes.
 	if updated.ThemePreference != prev.ThemePreference && s.applyTheme != nil {
 		s.applyTheme(updated.ThemePreference)

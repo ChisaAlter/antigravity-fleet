@@ -686,6 +686,8 @@ type AppSettings struct {
 	AutoCompactAt       int                  `json:"autoCompactAt"`
 	KnownProjects       []WorkspaceOption    `json:"knownProjects"`
 	AntigravityBinPath  string               `json:"antigravityBinPath,omitempty"`
+	AcpSandbox          bool                 `json:"acpSandbox,omitempty"`
+	AcpDisableTelemetry bool                 `json:"acpDisableTelemetry,omitempty"`
 	CrewDefaults        *CrewDefaultsConfig  `json:"crewDefaults,omitempty"`
 	RemoteSSH           *RemoteSSHNodeConfig `json:"remoteSsh,omitempty"`
 	WorkflowPolicy      *WorkflowPolicy      `json:"workflowPolicy,omitempty"`

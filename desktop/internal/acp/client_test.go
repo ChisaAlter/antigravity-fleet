@@ -1328,6 +1328,23 @@ func TestBuildRemoteSSHArgsAndSecurity(t *testing.T) {
 		}
 	})
 
+	t.Run("with_sandbox_and_disable_telemetry", func(t *testing.T) {
+		args, err := BuildRemoteSSHACPArgs(RemoteSSHConfig{
+			Host:             "dev-box-01",
+			RemoteBin:        "agy",
+			Sandbox:          true,
+			DisableTelemetry: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildRemoteSSHACPArgs with flags failed: %v", err)
+		}
+		last := args[len(args)-1]
+		want := "'agy' acp --stdio --sandbox --disable-telemetry"
+		if last != want {
+			t.Fatalf("remote command = %q, want %q", last, want)
+		}
+	})
+
 	t.Run("rejects_injection_and_invalid_inputs", func(t *testing.T) {
 		badCases := []struct {
 			name string
@@ -1405,5 +1422,120 @@ func TestProbeRemoteSSHMocked(t *testing.T) {
 	}
 	if _, err := ProbeRemoteSSH(context.Background(), RemoteSSHConfig{Host: "dev@cloud.internal"}); err == nil {
 		t.Fatalf("expected error when ssh binary is missing")
+	}
+}
+
+func TestBuildLocalACPArgsCompliance(t *testing.T) {
+	base := BuildLocalACPArgs(ClientOptions{})
+	if len(base) != 2 || base[0] != "acp" || base[1] != "--stdio" {
+		t.Fatalf("default BuildLocalACPArgs = %v, want [acp --stdio]", base)
+	}
+
+	both := BuildLocalACPArgs(ClientOptions{
+		Sandbox:          true,
+		DisableTelemetry: true,
+	})
+	wantBoth := []string{"acp", "--stdio", "--sandbox", "--disable-telemetry"}
+	if len(both) != len(wantBoth) {
+		t.Fatalf("BuildLocalACPArgs(both) = %v, want %v", both, wantBoth)
+	}
+	for i := range wantBoth {
+		if both[i] != wantBoth[i] {
+			t.Fatalf("BuildLocalACPArgs(both)[%d] = %q, want %q", i, both[i], wantBoth[i])
+		}
+	}
+
+	forbiddenPrefixes := []string{
+		"--dangerously-skip-permissions",
+		"--override_user_agent_name",
+		"--cloud_code_endpoint",
+		"-p",
+		"--print",
+		"--use_stubby_auth",
+	}
+	for _, arg := range both {
+		for _, bad := range forbiddenPrefixes {
+			if arg == bad || strings.HasPrefix(arg, bad+"=") {
+				t.Fatalf("forbidden compliance flag emitted in BuildLocalACPArgs: %q", arg)
+			}
+		}
+	}
+}
+
+func TestFindAntigravityBinaryDiscoveryOrder(t *testing.T) {
+	origLookPath := lookPathFn
+	origProbe := probeVersionFn
+	t.Cleanup(func() {
+		lookPathFn = origLookPath
+		probeVersionFn = origProbe
+	})
+
+	tmpDir := t.TempDir()
+	localAppData := filepath.Join(tmpDir, "localappdata")
+	envBin := filepath.Join(tmpDir, "env", "agy.exe")
+	pathAgy := filepath.Join(tmpDir, "path", "agy.exe")
+	pathLegacy := filepath.Join(tmpDir, "path", "antigravity.exe")
+	localAgy := filepath.Join(localAppData, "Programs", "antigravity-cli", "agy.exe")
+
+	for _, p := range []string{envBin, pathAgy, pathLegacy, localAgy} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte("MZ"), 0o755); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	t.Setenv("LOCALAPPDATA", localAppData)
+	t.Setenv("AGY_CLI_PATH", envBin)
+
+	lookPathFn = func(name string) (string, error) {
+		switch name {
+		case "agy.exe":
+			return pathAgy, nil
+		case "antigravity.exe":
+			return pathLegacy, nil
+		default:
+			return "", errors.New("not found")
+		}
+	}
+	probeVersionFn = func(binPath string) (string, error) {
+		return "1.5.17-test", nil
+	}
+
+	candidates := collectAntigravityCandidates()
+	idxOf := func(target string) int {
+		for i, c := range candidates {
+			if strings.EqualFold(filepath.Clean(c), filepath.Clean(target)) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	iEnv := idxOf(envBin)
+	iPathAgy := idxOf(pathAgy)
+	iPathLegacy := idxOf(pathLegacy)
+	iLocalAgy := idxOf(localAgy)
+	iFallback := idxOf(legacyAntigravityCLIPath)
+	if iEnv < 0 || iPathAgy < 0 || iPathLegacy < 0 || iLocalAgy < 0 || iFallback < 0 {
+		t.Fatalf("missing expected candidates in %v", candidates)
+	}
+	if !(iEnv < iPathAgy && iPathAgy < iPathLegacy && iPathLegacy < iLocalAgy && iLocalAgy < iFallback) {
+		t.Fatalf("unexpected candidate priority order: env=%d pathAgy=%d pathAntigravity=%d localAgy=%d legacy=%d (%v)",
+			iEnv, iPathAgy, iPathLegacy, iLocalAgy, iFallback, candidates)
+	}
+
+	// Verify FindAntigravityBinary picks agy.exe in PATH before antigravity.exe when AGY_CLI_PATH is unset.
+	t.Setenv("AGY_CLI_PATH", "")
+	foundPath, foundVer, err := FindAntigravityBinary("")
+	if err != nil {
+		t.Fatalf("FindAntigravityBinary failed: %v", err)
+	}
+	if !strings.EqualFold(filepath.Clean(foundPath), filepath.Clean(pathAgy)) {
+		t.Fatalf("FindAntigravityBinary chose %q, want %q", foundPath, pathAgy)
+	}
+	if foundVer != "1.5.17-test" {
+		t.Fatalf("FindAntigravityBinary version = %q, want 1.5.17-test", foundVer)
 	}
 }
