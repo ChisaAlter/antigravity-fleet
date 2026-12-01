@@ -1,0 +1,8 @@
+# M3 skeleton overlay: insert the dsh-captain service plugin into the web profile.
+# Applied through the host boot repeatable `--patch` flag; the bare plugin name
+# resolves through the profile-local node_modules junction
+# (<DSH_HOME>/profiles/web/node_modules/dsh-captain).
+- insert:
+    - id: captain
+      name: dsh-captain
+      config: {}

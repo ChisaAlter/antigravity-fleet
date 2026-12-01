@@ -21,6 +21,19 @@ func main() {
 	os.Exit(run())
 }
 
+// stringListFlag collects a repeatable string flag into a slice.
+type stringListFlag []string
+
+func (f *stringListFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *stringListFlag) Set(value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("value must not be empty")
+	}
+	*f = append(*f, value)
+	return nil
+}
+
 func run() int {
 	hostFlag := flag.String("host", "127.0.0.1", "Host bind address")
 	portFlag := flag.Int("port", 3180, "first Host port to try; the supervisor scans 50 ports")
@@ -29,6 +42,11 @@ func run() int {
 	homeFlag := flag.String("home", "", "isolated DSH_HOME directory; default is a unique %TEMP%/captain-m1-home/run-* directory")
 	timeoutFlag := flag.Duration("timeout", 2*time.Minute, "overall Host ready timeout")
 	createSessionFlag := flag.Bool("create-session", true, "create one blank session after listing; no prompt or model invocation")
+	var patchFlags stringListFlag
+	flag.Var(&patchFlags, "patch", "cordis patch overlay file (repeatable); passed to Host boot as --patch")
+	var linkPluginFlags stringListFlag
+	flag.Var(&linkPluginFlags, "link-plugin", "built plugin source directory (repeatable); junctioned into the probe profile node_modules before boot")
+	captainProbeFlag := flag.Bool("captain-probe", false, "probe the dsh-captain plugin RPC surface (captain/create, captain/list, captain/reports)")
 	flag.Parse()
 
 	harnessRuntime, err := paths.ResolveHarnessRoot(*dshRootFlag)
@@ -67,6 +85,20 @@ func run() int {
 	fmt.Printf("hostprobe: host_version=%s\n", version)
 	fmt.Printf("hostprobe: dsh_home=%s\n", home)
 
+	// Plugin links must exist before the boot-time resolution scan, so they are
+	// created after the probe home exists but before the supervisor starts. The
+	// unlink defer is registered after the home-cleanup defer, so it runs first.
+	unlinkPlugins, err := linkPluginsIntoProfile(home, linkPluginFlags)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hostprobe: link plugins: %v\n", err)
+		return 1
+	}
+	defer func() {
+		if err := unlinkPlugins(); err != nil {
+			fmt.Fprintf(os.Stderr, "hostprobe: unlink plugins: %v\n", err)
+		}
+	}()
+
 	supervisor := harness.New(harness.Options{
 		Launch: harness.LaunchOptions{
 			HarnessRoot: harnessRuntime.Path,
@@ -74,6 +106,7 @@ func run() int {
 			Host:        *hostFlag,
 			Port:        *portFlag,
 			Home:        home,
+			PatchFiles:  patchFlags,
 			ExtraEnv: []string{
 				"DSH_TELEMETRY_DISABLED=1",
 				"NODE_NO_WARNINGS=1",
@@ -121,6 +154,7 @@ func run() int {
 	}
 	fmt.Printf("hostprobe: mux $events ready client_id=%s host_home=%s\n", eventsReady.ClientID, eventsReady.Host.Home)
 
+	createdSessionID := ""
 	if *createSessionFlag {
 		createCtx, createCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		created, err := client.CreateSession(createCtx, dshrpc.SessionCreateRequest{})
@@ -130,6 +164,7 @@ func run() int {
 			printRecentLogs(supervisor.Logs())
 			return 1
 		}
+		createdSessionID = created.SessionID
 		fmt.Printf("hostprobe: rpc session/create ok session_id=%s blank_no_model_invocation=true\n", created.SessionID)
 
 		listCtx, listCancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -147,6 +182,14 @@ func run() int {
 		}
 		fmt.Printf("hostprobe: rpc session/list after_create ok sessions=%d%s created_blank=%t created_running=%t\n",
 			len(sessions.Items), formatSessionIDs(sessions.Items, 5), createdItem.Blank, createdItem.Running)
+	}
+
+	if *captainProbeFlag {
+		if err := probeCaptain(client, createdSessionID); err != nil {
+			fmt.Fprintf(os.Stderr, "hostprobe: %v\n", err)
+			printRecentLogs(supervisor.Logs())
+			return 1
+		}
 	}
 
 	supervisor.Stop()

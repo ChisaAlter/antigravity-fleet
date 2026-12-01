@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["es2024"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "skipLibCheck": true,
+    "declaration": true,
+    "sourceMap": false,
+    "rootDir": "src",
+    "outDir": "lib",
+    "types": ["node"],
+    "typeRoots": ["../../node_modules/@types"],
+    "baseUrl": ".",
+    "paths": {
+      "@deepseek-ai/cordis": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/vendor/cordis/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-typert-protocol": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/packages/typert/protocol/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-tools": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/packages/core/tools/lib/types/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}
