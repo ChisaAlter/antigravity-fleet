@@ -2287,3 +2287,260 @@ func TestV7CrewWakeSuppressionAndArchiveToolDescription(t *testing.T) {
 		t.Fatalf("expected 1 urgent needs_you wake item, got %+v", items)
 	}
 }
+
+func TestDifficultyRoutingMCPDispatchConfirmAndListCrew(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, err = st.UpdateSettings(func(s *store.AppSettings) {
+		s.DispatchMode = "auto_async"
+		s.AutoWakeCaptain = false
+		s.MaxConcurrentCrew = 12
+		s.DefaultModel = store.DefaultModel // 4N
+		s.CustomModels = []store.CustomModelConfig{
+			{
+				ID:               "ds-enabled",
+				Name:             "DeepSeek Enabled",
+				Protocol:         store.CustomProtocolOpenAI,
+				BaseURL:          "http://127.0.0.1:1/v1",
+				APIKey:           "sk-test",
+				ModelID:          "deepseek-chat",
+				SupportsThinking: false,
+				Enabled:          true,
+			},
+			{
+				ID:       "ds-disabled",
+				Name:     "DeepSeek Disabled",
+				Protocol: store.CustomProtocolOpenAI,
+				BaseURL:  "http://127.0.0.1:1/v1",
+				APIKey:   "sk-test",
+				ModelID:  "deepseek-off",
+				Enabled:  false,
+			},
+		}
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias: "智能分档船长",
+		Model: store.DefaultModel,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: &mockClientFactory{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	conn := subscribeWS(t, srv)
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+	// 1. Validation rejections: invalid tier, unknown official model, disabled custom model, missing custom model.
+	if res, isErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
+		"title": "非法分档",
+		"brief": "测试非法 tier",
+		"tier":  "ultra",
+	}); !isErr || !strings.Contains(fmt.Sprintf("%v", res["errorText"]), "难度分档") {
+		t.Fatalf("expected invalid tier rejection, got isErr=%v res=%+v", isErr, res)
+	}
+
+	if res, isErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
+		"title": "未知官方模型",
+		"brief": "测试未知模型拦截",
+		"model": "unknown-model-99",
+	}); !isErr || !strings.Contains(fmt.Sprintf("%v", res["errorText"]), "不支持的模型") {
+		t.Fatalf("expected unknown model rejection, got isErr=%v res=%+v", isErr, res)
+	}
+
+	if res, isErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
+		"title": "禁用自定义模型",
+		"brief": "测试禁用 custom 模型拦截",
+		"model": "custom:ds-disabled",
+	}); !isErr || !strings.Contains(fmt.Sprintf("%v", res["errorText"]), "已禁用") {
+		t.Fatalf("expected disabled custom model rejection, got isErr=%v res=%+v", isErr, res)
+	}
+
+	if res, isErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
+		"title": "缺失自定义模型",
+		"brief": "测试缺失 custom 模型拦截",
+		"model": "custom:not-found",
+	}); !isErr || !strings.Contains(fmt.Sprintf("%v", res["errorText"]), "未找到自定义模型") {
+		t.Fatalf("expected missing custom model rejection, got isErr=%v res=%+v", isErr, res)
+	}
+
+	// 2. Batch dispatch: tier="standard", tier="complex", explicit custom model overriding tier, explicit official -max model overriding tier.
+	dRes, isErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
+		"tasks": []map[string]any{
+			{
+				"title":      "常规修复任务",
+				"brief":      "修复单文件边界条件",
+				"role":       "coder",
+				"tier":       "standard",
+				"tierReason": "单文件常规逻辑修复",
+			},
+			{
+				"title":      "高难架构排障",
+				"brief":      "跨模块并发状态机重构",
+				"role":       "coder",
+				"tier":       "complex",
+				"tierReason": "跨模块状态机与并发排障",
+			},
+			{
+				"title":      "显式自定义模型覆写",
+				"brief":      "测试自定义模型",
+				"role":       "explorer",
+				"tier":       "standard",
+				"tierReason": "会被显式模型清空",
+				"model":      "custom:ds-enabled",
+			},
+			{
+				"title":      "显式官方模型覆写",
+				"brief":      "测试 -max 归一化与覆写 tier",
+				"role":       "reviewer",
+				"tier":       "standard",
+				"tierReason": "会被显式模型清空",
+				"model":      "gemini-4-neon-MAX",
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("dispatch_crew batch failed: %+v", dRes)
+	}
+	dispatched := dRes["dispatched"].([]any)
+	if len(dispatched) != 4 {
+		t.Fatalf("expected 4 dispatched crews, got %d", len(dispatched))
+	}
+
+	stdJam, _ := st.GetJam(dispatched[0].(map[string]any)["jamId"].(string))
+	compJam, _ := st.GetJam(dispatched[1].(map[string]any)["jamId"].(string))
+	customJam, _ := st.GetJam(dispatched[2].(map[string]any)["jamId"].(string))
+	explicitOfficialJam, _ := st.GetJam(dispatched[3].(map[string]any)["jamId"].(string))
+
+	if stdJam.Model != store.DefaultCrewModel || stdJam.AcpThoughtLevel != "high" || stdJam.CrewTier != store.CrewTierStandard || stdJam.CrewTierReason != "单文件常规逻辑修复" {
+		t.Fatalf("unexpected standard tier crew jam: %+v", stdJam)
+	}
+	if compJam.Model != store.DefaultComplexCrewModel || compJam.AcpThoughtLevel != "high" || compJam.CrewTier != store.CrewTierComplex || compJam.CrewTierReason != "跨模块状态机与并发排障" {
+		t.Fatalf("unexpected complex tier crew jam: %+v", compJam)
+	}
+	if customJam.Model != "custom:ds-enabled" || customJam.AcpThoughtLevel != "" || customJam.CrewTier != "" || customJam.CrewTierReason != "" {
+		t.Fatalf("expected explicit custom model to override tier and keep empty thoughtLevel, got %+v", customJam)
+	}
+	if explicitOfficialJam.Model != "gemini-4-neon-xhigh" || explicitOfficialJam.AcpThoughtLevel != "xhigh" || explicitOfficialJam.CrewTier != "" || explicitOfficialJam.CrewTierReason != "" {
+		t.Fatalf("expected explicit official -MAX model normalized to -xhigh and overriding tier, got %+v", explicitOfficialJam)
+	}
+
+	// 3. list_crew returns crewTier and crewTierReason.
+	listRes, isErr := callMCPTool(t, srv, capJam.ID, "list_crew", map[string]any{})
+	if isErr {
+		t.Fatalf("list_crew failed: %+v", listRes)
+	}
+	crewList := listRes["crew"].([]any)
+	foundStdInList := false
+	for _, rawItem := range crewList {
+		item := rawItem.(map[string]any)
+		if item["jamId"] == stdJam.ID {
+			foundStdInList = true
+			if item["crewTier"] != store.CrewTierStandard || item["crewTierReason"] != "单文件常规逻辑修复" {
+				t.Fatalf("list_crew missing crewTier/crewTierReason: %+v", item)
+			}
+		}
+	}
+	if !foundStdInList {
+		t.Fatalf("standard crew %s not found in list_crew", stdJam.ID)
+	}
+
+	// 4. Confirm mode preserves tier & tierReason in DispatchConfirmTask and across ask.respond replay.
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.DispatchMode = "confirm"
+	})
+	confRes, _ := callRPC(t, conn, "confirm-tier-dispatch", "crew.dispatch", map[string]any{
+		"captainId":  capJam.ID,
+		"title":      "确认分档船员",
+		"brief":      "确认模式保留分档信息",
+		"role":       "coder",
+		"tier":       "standard",
+		"tierReason": "确认模式常规派发",
+	})
+	if confRes.Error != nil {
+		t.Fatalf("crew.dispatch confirm failed: %+v", confRes.Error)
+	}
+	askID := confRes.Result.(map[string]any)["ask"].(map[string]any)["id"].(string)
+	askRec, _ := st.GetAsk(askID)
+	if askRec.DispatchPayload == nil || len(askRec.DispatchPayload.Tasks) != 1 {
+		t.Fatalf("expected 1 DispatchConfirmTask, got %+v", askRec)
+	}
+	ct := askRec.DispatchPayload.Tasks[0]
+	if ct.Tier != store.CrewTierStandard || ct.TierReason != "确认模式常规派发" || ct.Model != store.DefaultCrewModel {
+		t.Fatalf("DispatchConfirmTask lost tier fields: %+v", ct)
+	}
+
+	approveRes, _ := callRPC(t, conn, "approve-tier-confirm", "ask.respond", map[string]any{
+		"askId":  askID,
+		"answer": map[string]any{"decision": "approve"},
+	})
+	if approveRes.Error != nil {
+		t.Fatalf("ask.respond approve failed: %+v", approveRes.Error)
+	}
+	dispIDs := approveRes.Result.(map[string]any)["dispatchedJamIds"].([]any)
+	replayedJam, _ := st.GetJam(dispIDs[0].(string))
+	if replayedJam.CrewTier != store.CrewTierStandard || replayedJam.CrewTierReason != "确认模式常规派发" || replayedJam.Model != store.DefaultCrewModel {
+		t.Fatalf("replayed confirm crew lost tier fields: %+v", replayedJam)
+	}
+
+	// 5. settings.update and captain.updateConfig preserve difficultyRouting & normalize "max" -> "xhigh".
+	setRes, _ := callRPC(t, conn, "set-tier-rpc", "settings.update", map[string]any{
+		"crewDefaults": map[string]any{
+			"difficultyRouting": map[string]any{
+				"enabled": true,
+				"standard": map[string]any{
+					"model":        "gemini-4-hydrogen-medium",
+					"thoughtLevel": "medium",
+				},
+				"complex": map[string]any{
+					"model":        "gemini-4-neon-xhigh",
+					"thoughtLevel": "max",
+				},
+			},
+		},
+	})
+	if setRes.Error != nil {
+		t.Fatalf("settings.update difficultyRouting failed: %+v", setRes.Error)
+	}
+	gotCD := st.GetSettings().CrewDefaults
+	if gotCD == nil || gotCD.DifficultyRouting == nil || !gotCD.DifficultyRouting.Enabled ||
+		gotCD.DifficultyRouting.Standard.Model != "gemini-4-hydrogen-medium" ||
+		gotCD.DifficultyRouting.Complex.ThoughtLevel != "xhigh" {
+		t.Fatalf("expected difficultyRouting persisted and normalized via settings.update, got %+v", gotCD)
+	}
+
+	capCfgRes, _ := callRPC(t, conn, "cap-tier-rpc", "captain.updateConfig", map[string]any{
+		"captainId": capJam.ID,
+		"crewOverrides": map[string]any{
+			"difficultyRouting": map[string]any{
+				"enabled": false,
+				"complex": map[string]any{
+					"model":        "gemini-4-neon-xhigh",
+					"thoughtLevel": "max",
+				},
+			},
+		},
+	})
+	if capCfgRes.Error != nil {
+		t.Fatalf("captain.updateConfig difficultyRouting failed: %+v", capCfgRes.Error)
+	}
+	gotCap, _ := st.GetCaptain(capJam.ID)
+	if gotCap.CrewOverrides == nil || gotCap.CrewOverrides.DifficultyRouting == nil ||
+		gotCap.CrewOverrides.DifficultyRouting.Enabled ||
+		gotCap.CrewOverrides.DifficultyRouting.Complex.ThoughtLevel != "xhigh" {
+		t.Fatalf("expected captain difficultyRouting persisted and normalized, got %+v", gotCap.CrewOverrides)
+	}
+}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ANTIGRAVITY_MODELS,
   DEFAULT_COMPACT_AT,
+  DEFAULT_COMPLEX_CREW_MODEL,
   DEFAULT_CREW_MODEL,
   DEFAULT_DISPATCH_MODE,
   DEFAULT_MAX_CREW,
@@ -11,6 +12,7 @@ import {
   EFFORT_LABELS,
   MAX_CONCURRENT_CREW_LIMIT,
   MODEL_GROUP_ORDER,
+  formatCustomModelId,
   getSupportedEfforts,
   isCustomModelId,
   mergeModelsWithCustom,
@@ -22,6 +24,8 @@ import {
   type AntigravityModelInfo,
   type AppSettings,
   type CrewDefaultsConfig,
+  type CrewDifficultyRouting,
+  type CrewDifficultyTier,
   type CrewExecutionTarget,
   type CrewModelProfile,
   type CrewRole,
@@ -334,6 +338,39 @@ function normalizeCrewProfile(raw?: CrewModelProfile | null): CrewModelProfile {
   return out;
 }
 
+function normalizeTierProfile(raw?: CrewModelProfile | null): CrewModelProfile {
+  const cleaned = normalizeCrewProfile(raw);
+  delete cleaned.mode;
+  delete cleaned.executionTarget;
+  if (cleaned.model && isCustomModelId(cleaned.model)) {
+    cleaned.model = formatCustomModelId(cleaned.model);
+  }
+  return cleaned;
+}
+
+function normalizeDifficultyRouting(raw?: CrewDifficultyRouting | null): CrewDifficultyRouting {
+  const standard = normalizeTierProfile(raw?.standard);
+  const rawComplex = normalizeTierProfile(raw?.complex);
+  const rawComplexModel = rawComplex.model?.trim() || DEFAULT_COMPLEX_CREW_MODEL;
+  const complexModel = isCustomModelId(rawComplexModel)
+    ? formatCustomModelId(rawComplexModel)
+    : rawComplexModel;
+  const complexThought = rawComplex.thoughtLevel
+    ? normalizeThoughtLevel(rawComplex.thoughtLevel)
+    : isCustomModelId(complexModel)
+      ? undefined
+      : DEFAULT_THOUGHT_LEVEL;
+
+  return {
+    enabled: raw?.enabled ?? true,
+    standard,
+    complex: {
+      model: complexModel,
+      ...(complexThought ? { thoughtLevel: complexThought } : {}),
+    },
+  };
+}
+
 function normalizeCrewDefaults(raw?: CrewDefaultsConfig | null): CrewDefaultsConfig {
   const def = raw?.defaultProfile;
   const roleProfiles: Partial<Record<CrewRole, CrewModelProfile>> = {};
@@ -350,6 +387,7 @@ function normalizeCrewDefaults(raw?: CrewDefaultsConfig | null): CrewDefaultsCon
       mode: (def?.mode as AcpMode) || 'auto',
       executionTarget: (def?.executionTarget as CrewExecutionTarget) || 'local',
     },
+    difficultyRouting: normalizeDifficultyRouting(raw?.difficultyRouting),
     roleProfiles,
   };
 }
@@ -564,6 +602,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const crewDefaults = normalizeCrewDefaults(draft.crewDefaults);
   const crewDefaultProfile = crewDefaults.defaultProfile!;
+  const difficultyRouting = crewDefaults.difficultyRouting!;
   const remoteSsh = normalizeRemoteSsh(draft.remoteSsh);
   const workflowPolicy = normalizeWorkflowPolicy(draft.workflowPolicy);
 
@@ -581,9 +620,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ...crewDefaultProfile,
         ...patch,
       },
+      difficultyRouting: crewDefaults.difficultyRouting,
       roleProfiles: { ...(crewDefaults.roleProfiles ?? {}) },
     };
     updateField('crewDefaults', next);
+  };
+
+  const resolveTierProfilePatch = (
+    tier: CrewDifficultyTier,
+    base: CrewModelProfile | undefined,
+    patch: Partial<CrewModelProfile>,
+  ): CrewModelProfile => {
+    const merged: CrewModelProfile = { ...(base ?? {}), ...patch };
+    delete merged.mode;
+    delete merged.executionTarget;
+    const trimmedModel = merged.model?.trim() || '';
+    if (trimmedModel) {
+      if (isCustomModelId(trimmedModel)) {
+        const canonical = formatCustomModelId(trimmedModel);
+        merged.model = canonical;
+        const fam = families.find((f) => f.id === canonical);
+        if (fam && !fam.supportsThinking) {
+          delete merged.thoughtLevel;
+        }
+      } else {
+        merged.model = trimmedModel;
+      }
+    } else {
+      delete merged.model;
+    }
+    if (tier === 'complex' && !merged.model) {
+      merged.model = DEFAULT_COMPLEX_CREW_MODEL;
+    }
+    if (tier === 'complex' && merged.model && !isCustomModelId(merged.model) && !merged.thoughtLevel) {
+      merged.thoughtLevel = DEFAULT_THOUGHT_LEVEL;
+    }
+    return merged;
+  };
+
+  const updateCrewDifficultyRouting = (patch: {
+    enabled?: boolean;
+    standard?: Partial<CrewModelProfile>;
+    complex?: Partial<CrewModelProfile>;
+  }) => {
+    const cur = difficultyRouting;
+    const nextRouting = normalizeDifficultyRouting({
+      enabled: patch.enabled !== undefined ? patch.enabled : cur.enabled,
+      standard:
+        patch.standard !== undefined
+          ? resolveTierProfilePatch('standard', cur.standard, patch.standard)
+          : cur.standard,
+      complex:
+        patch.complex !== undefined
+          ? resolveTierProfilePatch('complex', cur.complex, patch.complex)
+          : cur.complex,
+    });
+    updateField('crewDefaults', {
+      defaultProfile: { ...crewDefaultProfile },
+      difficultyRouting: nextRouting,
+      roleProfiles: { ...(crewDefaults.roleProfiles ?? {}) },
+    });
   };
 
   const updateCrewRoleProfile = (role: CrewRole, patch: Partial<CrewModelProfile>) => {
@@ -600,6 +696,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     updateField('crewDefaults', {
       defaultProfile: { ...crewDefaultProfile },
+      difficultyRouting: crewDefaults.difficultyRouting,
       roleProfiles: nextRoles,
     });
   };
@@ -1303,17 +1400,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </section>
 
-          {/* Block 4: 船员专属默认与角色分档模型（独立于船长默认） */}
+          {/* Block 4: 船员专属默认与智能难度分档 */}
           <section className="capy-settings-section">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <IconUsers size={15} />
-              <div className="capy-settings-section-title">4. 船员专属默认与角色分档模型</div>
+              <div className="capy-settings-section-title">4. 船员专属默认与智能难度分档</div>
               <span className="badge primary" style={{ marginLeft: 'auto' }}>
                 独立于船长默认
               </span>
             </div>
             <div className="capy-settings-section-desc">
-              为派发船员配置独立的默认模型、思考强度、权限模式与执行位置；支持按 Poteto 四类角色细粒度路由，实现强模型架构/审查 + 高性价比模型编码/探索。
+              为派发船员配置通用默认模型、思考强度、权限模式与执行位置；支持开启「船长智能难度分档」（在 4H 与 4N 间按任务复杂度自动选档以平衡质量与额度），并可按四类角色设置固定覆写。
             </div>
 
             <ModelFamilyEffortSelect
@@ -1387,7 +1484,224 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
-            {/* 可折叠：按船员角色分档模型（Poteto 角色路由） */}
+            {/* 船长按任务难度智能选档卡片 */}
+            <div className="capy-tier-routing-card">
+              <div className="capy-tier-toggle-row">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                  <IconSparkles size={14} />
+                  <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--fg-primary)' }}>
+                    船长按任务难度智能选档
+                  </span>
+                  <span className={`badge ${difficultyRouting.enabled ? 'primary' : ''}`}>
+                    {difficultyRouting.enabled ? '省额度推荐' : '已关闭'}
+                  </span>
+                </div>
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: 12,
+                    color: 'var(--fg-secondary)',
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={difficultyRouting.enabled}
+                    onChange={(e) => updateCrewDifficultyRouting({ enabled: e.target.checked })}
+                  />
+                  <span>启用难度分档</span>
+                </label>
+              </div>
+
+              {difficultyRouting.enabled && (
+                <div className="capy-crew-role-matrix">
+                  {(
+                    [
+                      {
+                        tier: 'standard' as CrewDifficultyTier,
+                        title: '常规高效档（standard）',
+                        desc: '常规编码、单文件修复、探索调研与单测（默认优先，节省额度）',
+                      },
+                      {
+                        tier: 'complex' as CrewDifficultyTier,
+                        title: '高难攻坚档（complex）',
+                        desc: '跨模块架构、复杂并发/状态机排障与严苛审查',
+                      },
+                    ] as const
+                  ).map(({ tier, title, desc }) => {
+                    const isComplex = tier === 'complex';
+                    const prof =
+                      (isComplex ? difficultyRouting.complex : difficultyRouting.standard) ?? {};
+                    const effectiveModel = isComplex
+                      ? prof.model?.trim() || DEFAULT_COMPLEX_CREW_MODEL
+                      : prof.model?.trim() || '';
+                    const hasModel = Boolean(effectiveModel);
+                    const split = hasModel ? splitModelId(effectiveModel, families) : null;
+                    const isCustomModel = Boolean(
+                      split && (split.family.isCustom || isCustomModelId(split.family.id)),
+                    );
+                    const customNoThinking = isCustomModel && !split?.family.supportsThinking;
+                    const supportedEfforts = split ? getSupportedEfforts(split.family) : [];
+                    const profEffort: EffortTier | undefined =
+                      prof.thoughtLevel === 'xhigh'
+                        ? 'max'
+                        : (prof.thoughtLevel as EffortTier | undefined);
+                    const effectiveEffort: EffortTier = isCustomModel
+                      ? (profEffort ?? split?.effort ?? 'high')
+                      : (split?.effort ?? profEffort ?? 'high');
+                    const showReset = isComplex
+                      ? effectiveModel !== DEFAULT_COMPLEX_CREW_MODEL ||
+                        (!isCustomModel &&
+                          Boolean(prof.thoughtLevel) &&
+                          normalizeThoughtLevel(prof.thoughtLevel) !== DEFAULT_THOUGHT_LEVEL)
+                      : Boolean(prof.model || prof.thoughtLevel);
+
+                    return (
+                      <div key={tier} className="capy-crew-role-row">
+                        <div className="capy-crew-role-head">
+                          <span className="capy-crew-role-title">{title}</span>
+                          <span className="capy-crew-role-desc">{desc}</span>
+                          {showReset && (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              style={{ marginLeft: 'auto', height: 22, fontSize: 11 }}
+                              onClick={() =>
+                                updateCrewDifficultyRouting({
+                                  [tier]: isComplex
+                                    ? {
+                                        model: DEFAULT_COMPLEX_CREW_MODEL,
+                                        thoughtLevel: DEFAULT_THOUGHT_LEVEL,
+                                      }
+                                    : { model: undefined, thoughtLevel: undefined },
+                                })
+                              }
+                            >
+                              {isComplex ? '恢复 4N 默认' : '恢复跟随默认'}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="capy-tier-fields">
+                          <label className="form-label" style={{ gap: 3, fontSize: 11 }}>
+                            <span>模型家族</span>
+                            <select
+                              className="field-select"
+                              style={{ height: 30, padding: '0 8px', fontSize: 12 }}
+                              value={split ? split.family.id : ''}
+                              onChange={(e) => {
+                                const famId = e.target.value;
+                                if (!famId) {
+                                  updateCrewDifficultyRouting({
+                                    standard: { model: undefined, thoughtLevel: undefined },
+                                  });
+                                  return;
+                                }
+                                const pickedFam = families.find((f) => f.id === famId);
+                                const nextId = resolveModelId(famId, effectiveEffort, families);
+                                if (pickedFam?.isCustom || isCustomModelId(nextId)) {
+                                  const nextThought = pickedFam?.supportsThinking
+                                    ? effortToThoughtLevel(
+                                        profEffort ?? pickedFam.defaultEffort ?? 'high',
+                                      )
+                                    : undefined;
+                                  updateCrewDifficultyRouting({
+                                    [tier]: { model: nextId, thoughtLevel: nextThought },
+                                  });
+                                  return;
+                                }
+                                const resolved = splitModelId(nextId, families);
+                                updateCrewDifficultyRouting({
+                                  [tier]: {
+                                    model: nextId,
+                                    thoughtLevel: effortToThoughtLevel(resolved.effort),
+                                  },
+                                });
+                              }}
+                            >
+                              {!isComplex && <option value="">跟随船员通用默认</option>}
+                              {groupedFamilies.map(({ group, items }) => (
+                                <optgroup key={group} label={group}>
+                                  {items.map((f) => (
+                                    <option key={f.id} value={f.id}>
+                                      {f.displayName}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="form-label" style={{ gap: 3, fontSize: 11 }}>
+                            <span>思考强度</span>
+                            <select
+                              className="field-select"
+                              style={{ height: 30, padding: '0 8px', fontSize: 12 }}
+                              value={
+                                customNoThinking
+                                  ? ''
+                                  : hasModel
+                                    ? effectiveEffort
+                                    : profEffort || ''
+                              }
+                              disabled={
+                                customNoThinking || (hasModel && supportedEfforts.length <= 1)
+                              }
+                              title={
+                                customNoThinking ? '该自定义模型不区分思考档位' : undefined
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value as '' | EffortTier;
+                                if (!val) {
+                                  updateCrewDifficultyRouting({
+                                    [tier]: { thoughtLevel: undefined },
+                                  });
+                                  return;
+                                }
+                                if (split) {
+                                  const nextId = resolveModelId(split.family.id, val, families);
+                                  updateCrewDifficultyRouting({
+                                    [tier]: {
+                                      model: nextId,
+                                      thoughtLevel: effortToThoughtLevel(val),
+                                    },
+                                  });
+                                } else {
+                                  updateCrewDifficultyRouting({
+                                    [tier]: { thoughtLevel: effortToThoughtLevel(val) },
+                                  });
+                                }
+                              }}
+                            >
+                              {customNoThinking ? (
+                                <option value="">不区分思考档位</option>
+                              ) : (
+                                <>
+                                  {!hasModel && <option value="">跟随默认</option>}
+                                  {(hasModel
+                                    ? supportedEfforts
+                                    : (['low', 'medium', 'high', 'max'] as EffortTier[])
+                                  ).map((t) => (
+                                    <option key={t} value={t}>
+                                      {EFFORT_LABELS[t].zh}
+                                    </option>
+                                  ))}
+                                </>
+                              )}
+                            </select>
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 可折叠：按船员角色固定覆写（高级 · 优先级高于难度分档） */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <button
                 type="button"
@@ -1395,7 +1709,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onClick={() => setRoleMatrixOpen((v) => !v)}
               >
                 {roleMatrixOpen ? <IconChevDown size={13} /> : <IconChevRight size={13} />}
-                <span>按船员角色分档模型（Poteto 角色路由）</span>
+                <span>按船员角色固定覆写（高级 · 优先级高于难度分档）</span>
                 <span className="badge" style={{ marginLeft: 'auto' }}>
                   {customizedRoleCount > 0 ? `已自定义 ${customizedRoleCount}/4` : '全部跟随默认'}
                 </span>
@@ -1473,7 +1787,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 });
                               }}
                             >
-                              <option value="">跟随船员默认</option>
+                              <option value="">自动（跟随难度分档 / 默认）</option>
                               {groupedFamilies.map(({ group, items }) => (
                                 <optgroup key={group} label={group}>
                                   {items.map((f) => (

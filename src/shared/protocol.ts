@@ -43,6 +43,9 @@ export type AcpThoughtLevel = 'low' | 'medium' | 'high' | 'xhigh';
 /** Specialized crew dispatch role (v5). */
 export type CrewRole = 'coder' | 'explorer' | 'reviewer' | 'architect';
 
+/** Dynamic difficulty tier for Captain crew dispatch routing. */
+export type CrewDifficultyTier = 'standard' | 'complex';
+
 /** Crew execution placement target (v5). */
 export type CrewExecutionTarget = 'local' | 'lightweight' | 'remote_ssh';
 
@@ -80,9 +83,33 @@ export interface CrewModelProfile {
   executionTarget?: CrewExecutionTarget;
 }
 
-/** Default crew profile and optional per-role profile overrides (v5). */
+/** Captain dynamic difficulty tier routing configuration. */
+export interface CrewDifficultyRouting {
+  enabled: boolean;
+  standard?: CrewModelProfile;
+  complex?: CrewModelProfile;
+}
+
+export const CREW_TIER_META: Record<
+  CrewDifficultyTier,
+  { label: string; short: string; desc: string }
+> = {
+  standard: {
+    label: '常规档',
+    short: '常规',
+    desc: '常规高效分档：优先节省额度与提升响应速度',
+  },
+  complex: {
+    label: '高难档',
+    short: '攻坚',
+    desc: '高难攻坚分档：用于复杂架构、并发排障与深度审查',
+  },
+};
+
+/** Default crew profile, difficulty routing, and optional per-role profile overrides (v5). */
 export interface CrewDefaultsConfig {
   defaultProfile?: CrewModelProfile;
+  difficultyRouting?: CrewDifficultyRouting;
   roleProfiles?: Partial<Record<CrewRole, CrewModelProfile>>;
 }
 
@@ -213,6 +240,7 @@ export const DEFAULT_COMPACT_AT = 400000;
 
 export const DEFAULT_CAPTAIN_MODEL = DEFAULT_MODEL;
 export const DEFAULT_CREW_MODEL = 'gemini-4-hydrogen-high';
+export const DEFAULT_COMPLEX_CREW_MODEL = 'gemini-4-neon-high';
 
 // ---------------------------------------------------------------------------
 // Custom Models (Pi Agent OpenAI / Anthropic Compatible Endpoints, v6)
@@ -1341,6 +1369,8 @@ export interface Jam {
   acpThoughtLevel?: string;
   acpMode?: AcpMode | string;
   crewRole?: CrewRole;
+  crewTier?: CrewDifficultyTier;
+  crewTierReason?: string;
   executionTarget?: CrewExecutionTarget;
   assignedSkills?: string[];
   reviewTargetWorktreeId?: WorktreeId;
@@ -1414,6 +1444,8 @@ export interface DispatchConfirmTask {
   brief: string;
   model?: string;
   role?: CrewRole;
+  tier?: CrewDifficultyTier;
+  tierReason?: string;
   thoughtLevel?: AcpThoughtLevel;
   mode?: AcpMode;
   executionTarget?: CrewExecutionTarget;
@@ -1430,6 +1462,8 @@ export interface DispatchTaskSpec {
   brief: string;
   model?: string;
   role?: CrewRole;
+  tier?: CrewDifficultyTier;
+  tierReason?: string;
   thoughtLevel?: AcpThoughtLevel;
   mode?: AcpMode;
   executionTarget?: CrewExecutionTarget;
@@ -1446,6 +1480,8 @@ export interface DispatchedCrewSummary {
   code: ThreadCode;
   title: string;
   role?: CrewRole;
+  tier?: CrewDifficultyTier;
+  tierReason?: string;
   workspacePath: string;
   worktreeId?: WorktreeId;
   taskId?: TaskId;
@@ -2045,6 +2081,8 @@ export interface RpcContracts {
       brief?: string;
       model?: string;
       role?: CrewRole;
+      tier?: CrewDifficultyTier;
+      tierReason?: string;
       thoughtLevel?: AcpThoughtLevel;
       mode?: AcpMode;
       executionTarget?: CrewExecutionTarget;

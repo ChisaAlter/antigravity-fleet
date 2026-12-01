@@ -59,6 +59,10 @@ func normalizeCrewDefaultsThoughtLevels(cfg *store.CrewDefaultsConfig) {
 		prof.ThoughtLevel = normalizeThoughtLevelValue(prof.ThoughtLevel)
 		cfg.RoleProfiles[role] = prof
 	}
+	if cfg.DifficultyRouting != nil {
+		cfg.DifficultyRouting.Standard.ThoughtLevel = normalizeThoughtLevelValue(cfg.DifficultyRouting.Standard.ThoughtLevel)
+		cfg.DifficultyRouting.Complex.ThoughtLevel = normalizeThoughtLevelValue(cfg.DifficultyRouting.Complex.ThoughtLevel)
+	}
 }
 
 func (s *Server) handleRPC(ctx context.Context, method string, rawParams json.RawMessage) (any, *RPCError) {
@@ -747,6 +751,8 @@ func (s *Server) rpcCrewDispatch(rawParams json.RawMessage) (any, *RPCError) {
 		Brief                  string             `json:"brief"`
 		Model                  string             `json:"model"`
 		Role                   string             `json:"role"`
+		Tier                   string             `json:"tier"`
+		TierReason             string             `json:"tierReason"`
 		ThoughtLevel           string             `json:"thoughtLevel"`
 		Mode                   string             `json:"mode"`
 		ExecutionTarget        string             `json:"executionTarget"`
@@ -774,6 +780,8 @@ func (s *Server) rpcCrewDispatch(rawParams json.RawMessage) (any, *RPCError) {
 			Brief:                  p.Brief,
 			Model:                  p.Model,
 			Role:                   p.Role,
+			Tier:                   p.Tier,
+			TierReason:             p.TierReason,
 			ThoughtLevel:           p.ThoughtLevel,
 			Mode:                   p.Mode,
 			ExecutionTarget:        p.ExecutionTarget,
@@ -2497,6 +2505,8 @@ func (s *Server) rpcAskRespond(rawParams json.RawMessage) (any, *RPCError) {
 					Brief:           t.Brief,
 					Model:           t.Model,
 					Role:            t.Role,
+					Tier:            t.Tier,
+					TierReason:      t.TierReason,
 					ThoughtLevel:    t.ThoughtLevel,
 					Mode:            t.Mode,
 					ExecutionTarget: t.ExecutionTarget,

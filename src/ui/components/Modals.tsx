@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ANTIGRAVITY_MODELS,
   AVATAR_PRESETS,
+  CREW_TIER_META,
+  DEFAULT_COMPLEX_CREW_MODEL,
   DEFAULT_CREW_MODEL,
   DEFAULT_MODEL,
+  DEFAULT_THOUGHT_LEVEL,
   EFFORT_LABELS,
   MODEL_GROUP_ORDER,
   getSupportedEfforts,
@@ -19,6 +22,8 @@ import {
   type CaptainId,
   type CaptainMeta,
   type CaptainTask,
+  type CrewDifficultyRouting,
+  type CrewDifficultyTier,
   type CrewExecutionTarget,
   type CrewRole,
   type DirtyStatus,
@@ -834,6 +839,68 @@ function resolveCrewProfileForRole(
   return { model, thoughtLevel, mode, executionTarget };
 }
 
+function resolveEffectiveDifficultyRouting(
+  settings: AppSettings | null,
+  captain: CaptainMeta | null,
+): CrewDifficultyRouting {
+  const raw =
+    captain?.crewOverrides?.difficultyRouting ?? settings?.crewDefaults?.difficultyRouting;
+  return {
+    enabled: raw?.enabled ?? true,
+    standard: raw?.standard,
+    complex: raw?.complex?.model?.trim()
+      ? raw.complex
+      : { model: DEFAULT_COMPLEX_CREW_MODEL, thoughtLevel: DEFAULT_THOUGHT_LEVEL },
+  };
+}
+
+function getLockedRoleModel(
+  role: CrewRole,
+  settings: AppSettings | null,
+  captain: CaptainMeta | null,
+): string {
+  return (
+    captain?.crewOverrides?.roleProfiles?.[role]?.model?.trim() ||
+    settings?.crewDefaults?.roleProfiles?.[role]?.model?.trim() ||
+    ''
+  );
+}
+
+function resolveTierPreviewProfile(
+  role: CrewRole,
+  tier: CrewDifficultyTier | undefined,
+  settings: AppSettings | null,
+  captain: CaptainMeta | null,
+  routing: CrewDifficultyRouting,
+): { model: string; thoughtLevel: AcpThoughtLevel } {
+  const base = resolveCrewProfileForRole(role, settings, captain);
+  const locked = Boolean(getLockedRoleModel(role, settings, captain));
+  if (!tier || !routing.enabled || locked) {
+    return { model: base.model, thoughtLevel: base.thoughtLevel };
+  }
+  const capDef = captain?.crewOverrides?.defaultProfile;
+  const globalDef = settings?.crewDefaults?.defaultProfile;
+  if (tier === 'standard') {
+    const model =
+      routing.standard?.model?.trim() ||
+      capDef?.model?.trim() ||
+      globalDef?.model?.trim() ||
+      DEFAULT_CREW_MODEL;
+    const thoughtLevel = normalizeThoughtForDispatch(
+      routing.standard?.thoughtLevel ||
+        capDef?.thoughtLevel ||
+        globalDef?.thoughtLevel ||
+        DEFAULT_THOUGHT_LEVEL,
+    );
+    return { model, thoughtLevel };
+  }
+  const model = routing.complex?.model?.trim() || DEFAULT_COMPLEX_CREW_MODEL;
+  const thoughtLevel = normalizeThoughtForDispatch(
+    routing.complex?.thoughtLevel || DEFAULT_THOUGHT_LEVEL,
+  );
+  return { model, thoughtLevel };
+}
+
 const DispatchCrewModal: React.FC<{
   captain: CaptainMeta | null;
   defaultTaskId?: TaskId;
@@ -872,9 +939,11 @@ const DispatchCrewModal: React.FC<{
     recentWorkspaces[0]?.path ||
     '';
   const initialProfile = resolveCrewProfileForRole('coder', settings, captain);
+  const difficultyRouting = resolveEffectiveDifficultyRouting(settings, captain);
   const remoteSshEnabled = Boolean(settings?.remoteSsh?.enabled && settings?.remoteSsh?.host?.trim());
 
   const [role, setRole] = useState<CrewRole>('coder');
+  const [selectedTier, setSelectedTier] = useState<CrewDifficultyTier | undefined>(undefined);
   const [title, setTitle] = useState(initialTask?.title ?? '');
   const [brief, setBrief] = useState(initialTask?.description ?? '');
   const [workspacePath, setWorkspacePath] = useState(initialWorkspace);
@@ -906,16 +975,44 @@ const DispatchCrewModal: React.FC<{
       !j.settledAt,
   );
   const openTasks = tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled');
+  const lockedRoleModel = getLockedRoleModel(role, settings, captain);
+  const isRoleLocked = Boolean(lockedRoleModel);
 
   const handleSelectRole = (nextRole: CrewRole) => {
     setRole(nextRole);
     const preset = CREW_ROLE_PRESETS.find((p) => p.role === nextRole);
     const prof = resolveCrewProfileForRole(nextRole, settings, captain);
-    setModel(prof.model);
-    setThoughtLevel(prof.thoughtLevel);
+    const nextLocked = Boolean(getLockedRoleModel(nextRole, settings, captain));
+    const effectiveTier = nextLocked ? undefined : selectedTier;
+    if (nextLocked && selectedTier !== undefined) {
+      setSelectedTier(undefined);
+    }
+    const preview = resolveTierPreviewProfile(
+      nextRole,
+      effectiveTier,
+      settings,
+      captain,
+      difficultyRouting,
+    );
+    setModel(preview.model);
+    setThoughtLevel(preview.thoughtLevel);
     setMode(prof.mode);
     setExecutionTarget(prof.executionTarget);
     setUseWorktree(prof.executionTarget === 'remote_ssh' ? false : Boolean(preset?.defaultWorktree));
+  };
+
+  const handleSelectTier = (nextTier: CrewDifficultyTier | undefined) => {
+    if (isRoleLocked) return;
+    setSelectedTier(nextTier);
+    const preview = resolveTierPreviewProfile(
+      role,
+      nextTier,
+      settings,
+      captain,
+      difficultyRouting,
+    );
+    setModel(preview.model);
+    setThoughtLevel(preview.thoughtLevel);
   };
 
   const toggleSkill = (name: string) => {
@@ -969,8 +1066,9 @@ const DispatchCrewModal: React.FC<{
         useWorktree: executionTarget === 'remote_ssh' ? false : useWorktree,
         taskId: taskId || undefined,
         role,
-        model,
-        thoughtLevel,
+        ...(selectedTier && !isRoleLocked
+          ? { tier: selectedTier }
+          : { model, thoughtLevel }),
         mode,
         executionTarget,
         skills: selectedSkills.length > 0 ? selectedSkills : undefined,
@@ -1035,6 +1133,89 @@ const DispatchCrewModal: React.FC<{
           })}
         </div>
       </div>
+
+      {/* 难度分档选择（未锁定角色且启用分档时可选） */}
+      {difficultyRouting.enabled && (
+        <div className="form-label">
+          <span>任务难度分档（智能选模 · 平衡质量与额度）</span>
+          {isRoleLocked ? (
+            <div
+              style={{
+                fontSize: 11.5,
+                color: 'var(--fg-secondary)',
+                padding: '6px 9px',
+                borderRadius: 8,
+                background: 'var(--bg-secondary)',
+                border: '1px solid var(--border-secondary)',
+                lineHeight: 1.45,
+              }}
+            >
+              当前角色已固定模型（{splitModelId(lockedRoleModel, families).family.displayName}），已自动忽略难度分档。
+            </div>
+          ) : (
+            <div className="capy-tier-pills">
+              {(() => {
+                const stdPreview = resolveTierPreviewProfile(
+                  role,
+                  'standard',
+                  settings,
+                  captain,
+                  difficultyRouting,
+                );
+                const cpxPreview = resolveTierPreviewProfile(
+                  role,
+                  'complex',
+                  settings,
+                  captain,
+                  difficultyRouting,
+                );
+                const stdLabel = splitModelId(stdPreview.model, families).family.displayName;
+                const cpxLabel = splitModelId(cpxPreview.model, families).family.displayName;
+                const options: Array<{
+                  tier: CrewDifficultyTier | undefined;
+                  name: string;
+                  sub: string;
+                  title: string;
+                }> = [
+                  {
+                    tier: undefined,
+                    name: '跟随角色/默认',
+                    sub: '按默认规则选模',
+                    title: '不显式指定分档，沿用角色或船员默认配置',
+                  },
+                  {
+                    tier: 'standard',
+                    name: CREW_TIER_META.standard.label,
+                    sub: stdLabel,
+                    title: CREW_TIER_META.standard.desc,
+                  },
+                  {
+                    tier: 'complex',
+                    name: CREW_TIER_META.complex.label,
+                    sub: cpxLabel,
+                    title: CREW_TIER_META.complex.desc,
+                  },
+                ];
+                return options.map((opt) => {
+                  const active = selectedTier === opt.tier;
+                  return (
+                    <button
+                      key={opt.tier ?? 'auto'}
+                      type="button"
+                      className={`capy-tier-pill ${opt.tier === 'complex' ? 'is-complex' : ''} ${active ? 'active' : ''}`}
+                      title={opt.title}
+                      onClick={() => handleSelectTier(opt.tier)}
+                    >
+                      <span className="capy-role-pill-name">{opt.name}</span>
+                      <span className="capy-role-pill-sub">{opt.sub}</span>
+                    </button>
+                  );
+                });
+              })()}
+            </div>
+          )}
+        </div>
+      )}
 
       <label className="form-label">
         <span>任务标题</span>
@@ -1252,7 +1433,9 @@ const DispatchCrewModal: React.FC<{
             >
               {advancedOpen ? <IconChevDown size={12} /> : <IconChevRight size={12} />}
               <span>
-                模型与权限覆盖（当前：{summaryModelLabel} · {summaryThoughtLabel} · {mode}）
+                模型与权限覆盖（当前：
+                {selectedTier && !isRoleLocked ? `${CREW_TIER_META[selectedTier].label} · ` : ''}
+                {summaryModelLabel} · {summaryThoughtLabel} · {mode}）
               </span>
             </button>
             {advancedOpen && (
@@ -1263,6 +1446,7 @@ const DispatchCrewModal: React.FC<{
                   thoughtLevel={thoughtLevel}
                   families={families}
                   onChange={(nextModel, effort) => {
+                    setSelectedTier(undefined);
                     setModel(nextModel);
                     setThoughtLevel(effort === 'max' ? 'xhigh' : effort);
                   }}

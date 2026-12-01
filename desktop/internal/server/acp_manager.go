@@ -3316,6 +3316,109 @@ func appendCaptainWorkflowPolicySection(sb *strings.Builder, policy store.Workfl
 	}
 }
 
+func stripTrailingThoughtDisplaySuffix(displayName string) string {
+	trimmed := strings.TrimSpace(displayName)
+	for _, suf := range []string{" (XHigh)", " (High)", " (Medium)", " (Low)", " (Max)"} {
+		if len(trimmed) > len(suf) && strings.EqualFold(trimmed[len(trimmed)-len(suf):], suf) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(suf)])
+		}
+	}
+	return trimmed
+}
+
+func chineseThoughtLevelLabel(tl string) string {
+	switch normalizeThoughtLevel(tl) {
+	case "xhigh":
+		return "极高思考"
+	case "high":
+		return "高思考"
+	case "medium":
+		return "中思考"
+	case "low":
+		return "低思考"
+	default:
+		return ""
+	}
+}
+
+func formatDifficultyProfileLabel(prof store.CrewModelProfile, models []store.AntigravityModelInfo, customModels []store.CustomModelConfig) string {
+	modelID := strings.TrimSpace(prof.Model)
+	if modelID == "" {
+		return "默认模型"
+	}
+	if store.IsCustomModelID(modelID) {
+		canonical := store.FormatCustomModelID(modelID)
+		cm, found := store.FindCustomModel(store.AppSettings{CustomModels: customModels}, canonical)
+		name := canonical
+		if found {
+			name = firstNonEmptyString(cm.Name, cm.ModelID, canonical)
+		}
+		if (!found || cm.SupportsThinking) && strings.TrimSpace(prof.ThoughtLevel) != "" {
+			if tl := chineseThoughtLevelLabel(prof.ThoughtLevel); tl != "" {
+				return fmt.Sprintf("%s（%s）", name, tl)
+			}
+		}
+		return name
+	}
+
+	family, splitThought := splitAndNormalizeModelThought(modelID, prof.ThoughtLevel)
+	effThought := normalizeThoughtLevel(prof.ThoughtLevel)
+	if effThought == "" {
+		effThought = splitThought
+	}
+	candidateID := acp.JoinModelAndThought(family, effThought)
+	baseName := ""
+	for _, m := range models {
+		if m.ID == candidateID || m.ID == modelID {
+			baseName = stripTrailingThoughtDisplaySuffix(m.DisplayName)
+			break
+		}
+	}
+	if baseName == "" && family != "" {
+		for _, m := range models {
+			mf, _ := acp.SplitModelAndThought(m.ID)
+			if mf == family {
+				baseName = stripTrailingThoughtDisplaySuffix(m.DisplayName)
+				break
+			}
+		}
+	}
+	if baseName == "" {
+		baseName = modelID
+	}
+	if tl := chineseThoughtLevelLabel(effThought); tl != "" {
+		return fmt.Sprintf("%s（%s）", baseName, tl)
+	}
+	return baseName
+}
+
+func appendCaptainDifficultyRoutingSection(sb *strings.Builder, routing store.ResolvedDifficultyRouting, models []store.AntigravityModelInfo, customModels []store.CustomModelConfig) {
+	if !routing.Enabled {
+		return
+	}
+	stdLabel := formatDifficultyProfileLabel(routing.Standard, models, customModels)
+	compLabel := formatDifficultyProfileLabel(routing.Complex, models, customModels)
+
+	sb.WriteString("\n---\n### 智能难度分档派发（省额度高效路由）\n")
+	sb.WriteString("派发船员调用 `dispatch_crew` 时，请按任务真实难度传入 `tier`（`\"standard\"` 或 `\"complex\"`）与简短中文判难理由 `tierReason`（**省略 `model` 参数**，由系统自动按用户配置与额度路由选型）：\n")
+	fmt.Fprintf(sb, "- **`tier: \"standard\"`（常规高效档 · %s）**：**默认推荐 / 不确定时优先选此档以节省额度**；适用于常规功能编码、单文件修复、补充单测、文档梳理与只读代码探查。\n", stdLabel)
+	fmt.Fprintf(sb, "- **`tier: \"complex\"`（高难攻坚档 · %s）**：适用于跨模块架构设计与重构、复杂并发/状态机/根因排障、严格独立审查（`/thermos` / `/interrogate`），以及 `standard` 档返工失败后的升级攻坚。\n", compLabel)
+	sb.WriteString("- **`tierReason`**：用简短中文说明选档依据（如 `单模块常规接口改造`、`跨模块状态机与并发排查`）；使用 `tier` 时请勿手动传 `model`，以免绕过用户的难度分档与额度设置。\n")
+
+	if len(routing.LockedRoles) > 0 {
+		roleOrder := []string{store.CrewRoleCoder, store.CrewRoleExplorer, store.CrewRoleReviewer, store.CrewRoleArchitect}
+		lockedParts := make([]string, 0, len(routing.LockedRoles))
+		for _, role := range roleOrder {
+			if prof, ok := routing.LockedRoles[role]; ok && strings.TrimSpace(prof.Model) != "" {
+				lockedParts = append(lockedParts, fmt.Sprintf("`%s` → %s", role, formatDifficultyProfileLabel(prof, models, customModels)))
+			}
+		}
+		if len(lockedParts) > 0 {
+			fmt.Fprintf(sb, "- **已固定模型角色（不受 `tier` 影响）**：%s（用户在配置中已为以上角色锁定专用模型，无论传入何种 `tier` 都将保持其固定模型）。\n", strings.Join(lockedParts, "、"))
+		}
+	}
+}
+
 func (m *ACPManager) buildCaptainSystemPromptAppend(jam store.Jam, capMeta store.CaptainMeta, hasCap bool) string {
 	alias := jam.Title
 	driveDir := ""
@@ -3354,6 +3457,8 @@ func (m *ACPManager) buildCaptainSystemPromptAppend(jam store.Jam, capMeta store
 	}
 
 	appendCaptainWorkflowPolicySection(&sb, policy)
+	routing := m.store.ResolveEffectiveDifficultyRouting(jam.ID)
+	appendCaptainDifficultyRoutingSection(&sb, routing, m.store.Models(), m.store.GetSettings().CustomModels)
 
 	if agentsMD, err := m.store.ReadDriveFile(jam.ID, "AGENTS.md"); err == nil && strings.TrimSpace(agentsMD) != "" {
 		sb.WriteString("\n---\n### 船长 Drive · AGENTS.md\n")

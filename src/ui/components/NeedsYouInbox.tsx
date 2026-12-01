@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  CREW_TIER_META,
   findAvatarPreset,
   type AskAnswer,
   type AskDiffPreview,
@@ -478,6 +479,15 @@ const AskInboxCard: React.FC<{
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 13, fontWeight: 600 }}>{t.title}</span>
+                {t.tier && CREW_TIER_META[t.tier] && (
+                  <span
+                    className={`badge ${t.tier === 'complex' ? 'warning' : 'primary'}`}
+                    title={CREW_TIER_META[t.tier].desc}
+                    style={{ fontSize: 10.5 }}
+                  >
+                    {CREW_TIER_META[t.tier].label}
+                  </span>
+                )}
                 {Boolean(t.useWorktree) && (
                   <span className="badge primary" style={{ fontSize: 10.5 }}>
                     <IconBranch size={10} />
@@ -490,6 +500,11 @@ const AskInboxCard: React.FC<{
                   </span>
                 )}
               </div>
+              {t.tierReason && (
+                <div style={{ fontSize: 11.5, color: 'var(--fg-secondary)' }}>
+                  派发判难：{t.tierReason}
+                </div>
+              )}
               {t.brief && (
                 <div style={{ fontSize: 12, color: 'var(--fg-secondary)', whiteSpace: 'pre-wrap' }}>
                   {t.brief}

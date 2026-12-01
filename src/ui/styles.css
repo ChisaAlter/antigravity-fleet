@@ -5925,6 +5925,31 @@ button.capy-code-wrap-active,
   min-width: 0;
 }
 
+.capy-tier-routing-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--card-bg);
+}
+.capy-tier-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.capy-tier-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.9fr);
+  gap: 8px;
+}
+.capy-tier-fields > * {
+  min-width: 0;
+}
+
 .capy-info-callout {
   display: flex;
   align-items: flex-start;
@@ -6054,6 +6079,43 @@ button.capy-code-wrap-active,
 }
 .capy-role-pill.active .capy-role-pill-sub {
   color: var(--primary);
+  opacity: 0.85;
+}
+
+.capy-tier-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.capy-tier-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  color: var(--fg-secondary);
+  text-align: left;
+  transition: border-color 110ms ease, background 110ms ease, color 110ms ease;
+}
+.capy-tier-pill:hover {
+  border-color: var(--border-primary);
+  color: var(--fg-primary);
+}
+.capy-tier-pill.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.capy-tier-pill.is-complex.active {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.capy-tier-pill.active .capy-role-pill-sub {
+  color: inherit;
   opacity: 0.85;
 }
 
@@ -6674,6 +6736,8 @@ button.capy-code-wrap-active,
   .settings-theme-grid,
   .capy-target-grid,
   .capy-crew-role-fields,
+  .capy-tier-fields,
+  .capy-tier-pills,
   .capy-ssh-grid,
   .capy-custom-model-grid,
   .capy-review-gate-grid,
