@@ -13,10 +13,10 @@
 - **设计文档**：`docs/DSH-REPLATFORM-REVIEW.md`（决策锁定）、`docs/DSH-CAPTAIN-DESIGN.md`（插件架构+M3 验证题）、`docs/RPC-BRIDGE-MAP.md`（64 方法桥分类）
 - **persona 移植稿**：`docs/personas/captain.md` + `crew.md`（反重力工具名已改 DSH 原生 bash/read/write/edit/apply_patch/glob/grep；crew 澄清改 blocked 上报制）
 
-## 进行中（两子代理并行，本检查点写入时）
+## 已完成（续）
 
-1. **Go 接线**（agent 42c62791）：harness 接入 `cmd/captain-desktop` 生命周期。已产出 `cmd/captain-desktop/dsh_host.go` + `internal/server/dsh_host.go`，构建过，冒烟验证中（`%TEMP%/agy-captain-m2-wire-smoke`）
-2. **M3 骨架**（agent 33306e70）：`plugins/dsh-captain/` TS 插件包（src/index.ts 11KB，已 build 出 lib/，overlay/ 有挂载 patch）。验证中
+- **M3 骨架**（commit d22827f）：plugins/dsh-captain/ 插件实证挂载——junction 进 profile node_modules + captain.patch.yml overlay，RPC captain/create/list/reports 端到端通，对照实验（无 patch=404）因果成立。机制闭环：裸 import 经宿主解析拦截、junction 由 linkedProfileRoots 收集无需 package.json 声明、cordis 服务键即 RPC 命名空间、@Remote 标准 TC39 装饰器 plain tsc 可编译、SRC wire args 键须与形参名精确对应
+- **Go 接线**（commit 389db17）：harness 接入 captain-desktop 生命周期（GUI+headless 双路径）。宿主异步启动不阻塞 UI、崩溃自动重启（实证 generation 1→2）、/healthz redacted 快照、DSH_HOME=<dataDir>/dsh-home 跟随 --data-dir 隔离。负路径实证：无效 runtime 明确报错但 UI 继续
 
 ## 待办（按优先级）
 
@@ -24,7 +24,6 @@
 - M2 收尾：captain profile 生产组合（DSH_HOME 用户态稳定路径、补丁层成品化、maxActiveSubagents/maxDepth 配置）
 - M3 全语义：wake buffer 防抖聚合（delivery:'caller' 模式）、冬眠冷恢复、原子回滚 dispatch、confirm 审批接线、worktree 桥（Go 层服务经 RPC 暴露）
 - M5：React UI 桥（按 RPC-BRIDGE-MAP 分类接线）
-- 整合提交：两子代理完成后统一 commit（它们被指示不 commit）
 
 ## 关键技术事实（防重查）
 
