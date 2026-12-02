@@ -56,14 +56,20 @@ const (
 	AskStatusDismissed = "dismissed"
 
 	// Settings defaults.
-	DefaultModel           = "gemini-4-neon-high"
-	DefaultThoughtLevel    = "high"
-	DefaultMode            = "auto"
-	DefaultDispatchMode    = "auto_async"
-	DefaultTheme           = "system"
-	DefaultMaxCrew         = 3
-	MaxConcurrentCrewLimit = 99
-	DefaultCompactAt       = 400000
+	DefaultModel            = "gemini-4-neon-high"
+	DefaultCrewModel        = "gemini-4-hydrogen-high"
+	DefaultComplexCrewModel = "gemini-4-neon-high"
+	DefaultThoughtLevel     = "high"
+	DefaultMode             = "auto"
+	DefaultDispatchMode     = "auto_async"
+	DefaultTheme            = "system"
+	DefaultMaxCrew          = 3
+	MaxConcurrentCrewLimit  = 99
+	DefaultCompactAt        = 400000
+
+	// Crew difficulty routing tiers.
+	CrewTierStandard = "standard"
+	CrewTierComplex  = "complex"
 
 	// Custom model identifier prefix and supported protocols.
 	CustomModelPrefix       = "custom:"
@@ -114,6 +120,16 @@ const (
 func IsValidCrewRole(role string) bool {
 	switch role {
 	case CrewRoleCoder, CrewRoleExplorer, CrewRoleReviewer, CrewRoleArchitect:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidCrewTier reports whether tier is a supported crew difficulty routing tier.
+func IsValidCrewTier(tier string) bool {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case CrewTierStandard, CrewTierComplex:
 		return true
 	default:
 		return false
@@ -250,10 +266,38 @@ type CrewModelProfile struct {
 	ExecutionTarget string `json:"executionTarget,omitempty"`
 }
 
-// CrewDefaultsConfig stores a default crew profile and optional per-role overrides.
+// CrewDifficultyRouting configures dynamic standard vs. complex tier model routing for crews.
+type CrewDifficultyRouting struct {
+	Enabled  bool             `json:"enabled"`
+	Standard CrewModelProfile `json:"standard,omitempty"`
+	Complex  CrewModelProfile `json:"complex,omitempty"`
+}
+
+// ResolvedDifficultyRouting holds effective tier profiles and role-pinned models for a Captain.
+type ResolvedDifficultyRouting struct {
+	Enabled     bool
+	Standard    CrewModelProfile
+	Complex     CrewModelProfile
+	LockedRoles map[string]CrewModelProfile
+}
+
+// DefaultCrewDifficultyRouting returns the default difficulty routing settings (4H standard / 4N complex).
+func DefaultCrewDifficultyRouting() CrewDifficultyRouting {
+	return CrewDifficultyRouting{
+		Enabled:  true,
+		Standard: CrewModelProfile{},
+		Complex: CrewModelProfile{
+			Model:        DefaultComplexCrewModel,
+			ThoughtLevel: DefaultThoughtLevel,
+		},
+	}
+}
+
+// CrewDefaultsConfig stores a default crew profile, optional per-role overrides, and difficulty routing.
 type CrewDefaultsConfig struct {
-	DefaultProfile CrewModelProfile            `json:"defaultProfile,omitempty"`
-	RoleProfiles   map[string]CrewModelProfile `json:"roleProfiles,omitempty"`
+	DefaultProfile    CrewModelProfile            `json:"defaultProfile,omitempty"`
+	RoleProfiles      map[string]CrewModelProfile `json:"roleProfiles,omitempty"`
+	DifficultyRouting *CrewDifficultyRouting      `json:"difficultyRouting,omitempty"`
 }
 
 // WorkflowPolicy controls Poteto-aligned engineering workflow orchestration and review gates.
@@ -420,6 +464,8 @@ type Jam struct {
 	AcpThoughtLevel        string                 `json:"acpThoughtLevel,omitempty"`
 	AcpMode                string                 `json:"acpMode,omitempty"`
 	CrewRole               string                 `json:"crewRole,omitempty"`
+	CrewTier               string                 `json:"crewTier,omitempty"`
+	CrewTierReason         string                 `json:"crewTierReason,omitempty"`
 	ExecutionTarget        string                 `json:"executionTarget,omitempty"`
 	AssignedSkills         []string               `json:"assignedSkills,omitempty"`
 	ReviewTargetWorktreeID string                 `json:"reviewTargetWorktreeId,omitempty"`
@@ -500,6 +546,8 @@ type DispatchConfirmTask struct {
 	Brief           string   `json:"brief"`
 	Model           string   `json:"model,omitempty"`
 	Role            string   `json:"role,omitempty"`
+	Tier            string   `json:"tier,omitempty"`
+	TierReason      string   `json:"tierReason,omitempty"`
 	ThoughtLevel    string   `json:"thoughtLevel,omitempty"`
 	Mode            string   `json:"mode,omitempty"`
 	ExecutionTarget string   `json:"executionTarget,omitempty"`

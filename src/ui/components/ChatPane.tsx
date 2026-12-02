@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  CREW_TIER_META,
   DEFAULT_MODEL,
   EFFORT_LABELS,
   MODEL_GROUP_ORDER,
@@ -4125,6 +4126,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         <span>{CREW_ROLE_META[jam.crewRole].label}</span>
                       </span>
                     )}
+                    {jam.crewTier && CREW_TIER_META[jam.crewTier] && (
+                      <span
+                        className={`badge ${jam.crewTier === 'complex' ? 'warning' : ''}`}
+                        title={
+                          jam.crewTierReason
+                            ? `${CREW_TIER_META[jam.crewTier].desc} · ${jam.crewTierReason}`
+                            : CREW_TIER_META[jam.crewTier].desc
+                        }
+                      >
+                        {CREW_TIER_META[jam.crewTier].label}
+                      </span>
+                    )}
                     {jam.executionTarget &&
                       jam.executionTarget !== 'local' &&
                       CREW_EXECUTION_TARGET_META[jam.executionTarget] && (
@@ -4440,6 +4453,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           <div key={idx} className="ask-dispatch-item">
                             <div className="ask-dispatch-item-head">
                               <span className="ask-dispatch-item-title">{t.title}</span>
+                              {t.tier && CREW_TIER_META[t.tier] && (
+                                <span
+                                  className={`badge ${t.tier === 'complex' ? 'warning' : ''}`}
+                                  title={CREW_TIER_META[t.tier].desc}
+                                >
+                                  {CREW_TIER_META[t.tier].label}
+                                </span>
+                              )}
                               <span className={`badge ${t.useWorktree ? 'primary' : ''}`}>
                                 {t.useWorktree ? '隔离 Worktree' : '共享目录'}
                               </span>
@@ -4447,6 +4468,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                 <span className="badge">{pathBasename(t.workspacePath)}</span>
                               )}
                             </div>
+                            {t.tierReason && (
+                              <div className="ask-dispatch-reason">
+                                派发判难：{t.tierReason}
+                              </div>
+                            )}
                             {t.brief && <div className="ask-dispatch-item-brief">{t.brief}</div>}
                           </div>
                         ))}
@@ -5289,6 +5315,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 >
                   {jam.crewRole === 'reviewer' && <IconShield size={10.5} />}
                   <span>{CREW_ROLE_META[jam.crewRole].label}</span>
+                </span>
+              )}
+
+              {isCrewView && jam.crewTier && CREW_TIER_META[jam.crewTier] && (
+                <span
+                  className={`badge ${jam.crewTier === 'complex' ? 'warning' : ''}`}
+                  title={
+                    jam.crewTierReason
+                      ? `${CREW_TIER_META[jam.crewTier].desc} · ${jam.crewTierReason}`
+                      : CREW_TIER_META[jam.crewTier].desc
+                  }
+                  style={{ flexShrink: 0 }}
+                >
+                  {CREW_TIER_META[jam.crewTier].label}
                 </span>
               )}
 

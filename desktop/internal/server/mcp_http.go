@@ -69,6 +69,8 @@ type dispatchTaskSpec struct {
 	Brief                  string   `json:"brief"`
 	Model                  string   `json:"model,omitempty"`
 	Role                   string   `json:"role,omitempty"`
+	Tier                   string   `json:"tier,omitempty"`
+	TierReason             string   `json:"tierReason,omitempty"`
 	ThoughtLevel           string   `json:"thoughtLevel,omitempty"`
 	Mode                   string   `json:"mode,omitempty"`
 	ExecutionTarget        string   `json:"executionTarget,omitempty"`
@@ -85,6 +87,8 @@ type dispatchedCrewSummary struct {
 	Code                   string   `json:"code"`
 	Title                  string   `json:"title"`
 	Role                   string   `json:"role,omitempty"`
+	Tier                   string   `json:"tier,omitempty"`
+	TierReason             string   `json:"tierReason,omitempty"`
 	WorkspacePath          string   `json:"workspacePath"`
 	WorktreeID             string   `json:"worktreeId,omitempty"`
 	TaskID                 string   `json:"taskId,omitempty"`
@@ -435,7 +439,9 @@ func captainMCPToolDefinitions() []mcpToolDef {
 								"title":                  map[string]any{"type": "string", "description": "简短中文任务标题（用于船员卡片展示）"},
 								"brief":                  map[string]any{"type": "string", "description": "清晰自包含的任务指令、调研/改动目标与交付要求"},
 								"role":                   map[string]any{"type": "string", "enum": []string{"coder", "explorer", "reviewer", "architect"}, "description": "可选：船员角色（coder 默认启用工作树；explorer/reviewer/architect 只读分析默认关闭工作树）"},
-								"model":                  map[string]any{"type": "string", "description": "可选：单次覆盖船员模型 ID"},
+								"tier":                   map[string]any{"type": "string", "enum": []string{"standard", "complex"}, "description": "可选：任务难度分档（standard 常规高效档，推荐默认/不确定时优先使用以省额度；complex 高难攻坚档，用于跨模块架构、深并发排障、严审或 standard 返工升级）。使用 tier 时请省略 model"},
+								"tierReason":             map[string]any{"type": "string", "description": "可选：简短中文判难理由（如：单模块接口修复 / 跨模块状态机与并发排查）"},
+								"model":                  map[string]any{"type": "string", "description": "可选：单次覆盖船员模型 ID（显式指定时将覆盖 tier 分档）"},
 								"thoughtLevel":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh"}, "description": "可选：单次覆盖思考深度（low/medium/high/xhigh）"},
 								"mode":                   map[string]any{"type": "string", "enum": []string{"auto", "accept-edits", "default", "plan"}, "description": "可选：单次覆盖执行权限模式"},
 								"executionTarget":        map[string]any{"type": "string", "enum": []string{"local", "lightweight", "remote_ssh"}, "description": "可选：执行位置（local 本机 / lightweight 低内存 / remote_ssh 云端 SSH；remote_ssh 强制不建本机 worktree）"},
@@ -452,7 +458,9 @@ func captainMCPToolDefinitions() []mcpToolDef {
 					"title":                  map[string]any{"type": "string", "description": "单条派发时的简短中文任务标题"},
 					"brief":                  map[string]any{"type": "string", "description": "单条派发时的清晰自包含任务指令与交付要求"},
 					"role":                   map[string]any{"type": "string", "enum": []string{"coder", "explorer", "reviewer", "architect"}, "description": "单条派发时可选船员角色（默认 coder）"},
-					"model":                  map[string]any{"type": "string", "description": "单条派发时可选模型 ID"},
+					"tier":                   map[string]any{"type": "string", "enum": []string{"standard", "complex"}, "description": "单条派发时可选任务难度分档（standard 常规高效档，推荐默认优先；complex 高难攻坚档）。使用 tier 时请省略 model"},
+					"tierReason":             map[string]any{"type": "string", "description": "单条派发时可选简短中文判难理由"},
+					"model":                  map[string]any{"type": "string", "description": "单条派发时可选模型 ID（显式指定时覆盖 tier）"},
 					"thoughtLevel":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh"}, "description": "单条派发时可选思考深度"},
 					"mode":                   map[string]any{"type": "string", "enum": []string{"auto", "accept-edits", "default", "plan"}, "description": "单条派发时可选执行权限模式"},
 					"executionTarget":        map[string]any{"type": "string", "enum": []string{"local", "lightweight", "remote_ssh"}, "description": "单条派发时可选执行位置"},
@@ -694,6 +702,8 @@ func (s *Server) mcpToolDispatchCrew(captainID string, rawArgs json.RawMessage) 
 		Brief                  string             `json:"brief"`
 		Model                  string             `json:"model"`
 		Role                   string             `json:"role"`
+		Tier                   string             `json:"tier"`
+		TierReason             string             `json:"tierReason"`
 		ThoughtLevel           string             `json:"thoughtLevel"`
 		Mode                   string             `json:"mode"`
 		ExecutionTarget        string             `json:"executionTarget"`
@@ -716,6 +726,8 @@ func (s *Server) mcpToolDispatchCrew(captainID string, rawArgs json.RawMessage) 
 			Brief:                  args.Brief,
 			Model:                  args.Model,
 			Role:                   args.Role,
+			Tier:                   args.Tier,
+			TierReason:             args.TierReason,
 			ThoughtLevel:           args.ThoughtLevel,
 			Mode:                   args.Mode,
 			ExecutionTarget:        args.ExecutionTarget,
@@ -809,6 +821,38 @@ func (s *Server) shouldDefaultUseWorktree(wsPath string, capMeta store.CaptainMe
 	return err == nil
 }
 
+func (s *Server) validateDispatchModel(rawModel string, settings store.AppSettings) (string, error) {
+	trimmed := strings.TrimSpace(rawModel)
+	if trimmed == "" {
+		return "", nil
+	}
+	if store.IsCustomModelID(trimmed) {
+		canonical := store.FormatCustomModelID(trimmed)
+		cm, ok := store.FindCustomModel(settings, canonical)
+		if !ok {
+			return "", fmt.Errorf("未找到自定义模型 %q：请在设置中配置或省略 model 参数以使用智能难度分档", canonical)
+		}
+		if !cm.Enabled {
+			return "", fmt.Errorf("自定义模型 %q 当前已禁用，请在设置中启用后再派发或省略 model 参数", canonical)
+		}
+		return canonical, nil
+	}
+	normalized := trimmed
+	if len(normalized) > 4 && strings.EqualFold(normalized[len(normalized)-4:], "-max") {
+		normalized = normalized[:len(normalized)-4] + "-xhigh"
+	}
+	for _, m := range s.store.Models() {
+		if normalized == m.ID {
+			return normalized, nil
+		}
+		family, _ := acp.SplitModelAndThought(m.ID)
+		if family != "" && normalized == family {
+			return normalized, nil
+		}
+	}
+	return "", fmt.Errorf("不支持的模型 %q：请从可用模型目录选择，或省略 model 参数以启用智能难度分档", rawModel)
+}
+
 // dispatchCrewTasks is shared by MCP dispatch_crew, RPC crew.dispatch, and ask.respond (dispatch_confirm).
 func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, reason string, bypassConfirm bool) (*dispatchOutcome, error) {
 	s.dispatchMu.Lock()
@@ -839,6 +883,8 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 		worktreeExplicit       bool
 		normalizedAddDirs      []string
 		role                   string
+		appliedTier            string
+		tierReason             string
 		model                  string
 		thoughtLevel           string
 		mode                   string
@@ -870,6 +916,12 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 			return nil, fmt.Errorf("非法的船员角色: %q（可选值：coder, explorer, reviewer, architect）", t.Role)
 		}
 
+		rawTier := strings.ToLower(strings.TrimSpace(t.Tier))
+		if rawTier != "" && !store.IsValidCrewTier(rawTier) {
+			return nil, fmt.Errorf("非法的任务难度分档: %q（可选值：standard, complex）", t.Tier)
+		}
+		cleanTierReason := compactSummary(strings.TrimSpace(t.TierReason), 120)
+
 		rawExecTarget := strings.ToLower(strings.TrimSpace(t.ExecutionTarget))
 		if rawExecTarget != "" && !store.IsValidExecutionTarget(rawExecTarget) {
 			return nil, fmt.Errorf("非法的执行位置: %q（可选值：local, lightweight, remote_ssh）", t.ExecutionTarget)
@@ -899,40 +951,58 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 			}
 		}
 
-		// Deterministic 3-level model/thought/mode/executionTarget resolution chain:
-		// ResolveCrewProfile (Captain crewOverrides > Global crewDefaults > Captain/Global defaults)
+		// Deterministic model/thought/mode/executionTarget resolution chain:
+		// Role lock > Difficulty tier (when enabled) > Captain/Global defaults > Captain/Settings defaults,
 		// overridden by explicit single-dispatch arguments.
-		profile := s.store.ResolveCrewProfile(captainID, role)
+		profile, appliedTier := s.store.ResolveCrewProfileWithTier(captainID, role, rawTier)
 
 		explicitModel := strings.TrimSpace(t.Model)
-		crewModel := explicitModel
-		if crewModel == "" {
+		var crewModel string
+		if explicitModel != "" {
+			validatedModel, err := s.validateDispatchModel(explicitModel, settings)
+			if err != nil {
+				return nil, err
+			}
+			crewModel = validatedModel
+			if !bypassConfirm {
+				appliedTier = ""
+			} else if rawTier != "" && store.IsValidCrewTier(rawTier) {
+				appliedTier = rawTier
+			}
+		} else {
 			crewModel = strings.TrimSpace(profile.Model)
+			if crewModel == "" {
+				crewModel = strings.TrimSpace(capJam.Model)
+			}
+			if crewModel == "" {
+				crewModel = strings.TrimSpace(settings.DefaultModel)
+			}
+			if store.IsCustomModelID(crewModel) {
+				crewModel = store.FormatCustomModelID(crewModel)
+			}
 		}
-		if crewModel == "" {
-			crewModel = strings.TrimSpace(capJam.Model)
-		}
-		if crewModel == "" {
-			crewModel = strings.TrimSpace(settings.DefaultModel)
-		}
-		if store.IsCustomModelID(crewModel) {
-			crewModel = store.FormatCustomModelID(crewModel)
+		if appliedTier == "" {
+			cleanTierReason = ""
 		}
 
 		explicitThought := normalizeThoughtLevelValue(t.ThoughtLevel)
 		crewThought := explicitThought
-		if crewThought == "" && explicitModel != "" && !store.IsCustomModelID(explicitModel) {
-			_, tl := acp.SplitModelAndThought(explicitModel)
+		if crewThought == "" && explicitModel != "" && !store.IsCustomModelID(crewModel) {
+			_, tl := acp.SplitModelAndThought(crewModel)
 			crewThought = normalizeThoughtLevelValue(tl)
 		}
-		if crewThought == "" {
+		if crewThought == "" && !(explicitModel != "" && store.IsCustomModelID(crewModel)) {
 			crewThought = normalizeThoughtLevelValue(profile.ThoughtLevel)
 		}
 		if crewThought == "" && !store.IsCustomModelID(crewModel) {
 			_, tl := acp.SplitModelAndThought(crewModel)
 			crewThought = normalizeThoughtLevelValue(tl)
 		}
-		if crewThought == "" {
+		if store.IsCustomModelID(crewModel) {
+			if cm, found := store.FindCustomModel(settings, crewModel); found && !cm.SupportsThinking {
+				crewThought = ""
+			}
+		} else if crewThought == "" {
 			crewThought = normalizeThoughtLevelValue(settings.DefaultThoughtLevel)
 		}
 
@@ -982,6 +1052,8 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 			worktreeExplicit:       wtExplicit,
 			normalizedAddDirs:      cleanAddDirs,
 			role:                   role,
+			appliedTier:            appliedTier,
+			tierReason:             cleanTierReason,
 			model:                  crewModel,
 			thoughtLevel:           crewThought,
 			mode:                   crewMode,
@@ -1026,6 +1098,8 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 				Brief:           pt.spec.Brief,
 				Model:           pt.model,
 				Role:            pt.role,
+				Tier:            pt.appliedTier,
+				TierReason:      pt.tierReason,
 				ThoughtLevel:    pt.thoughtLevel,
 				Mode:            pt.mode,
 				ExecutionTarget: pt.execTarget,
@@ -1109,6 +1183,8 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 			AcpThoughtLevel:        pt.thoughtLevel,
 			AcpMode:                pt.mode,
 			CrewRole:               pt.role,
+			CrewTier:               pt.appliedTier,
+			CrewTierReason:         pt.tierReason,
 			ExecutionTarget:        pt.execTarget,
 			AssignedSkills:         pt.skills,
 			ReviewTargetWorktreeID: pt.reviewTargetWorktreeID,
@@ -1221,6 +1297,8 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 			Code:                   jam.Code,
 			Title:                  jam.Title,
 			Role:                   jam.CrewRole,
+			Tier:                   jam.CrewTier,
+			TierReason:             jam.CrewTierReason,
 			WorkspacePath:          jam.WorkspacePath,
 			WorktreeID:             jam.WorktreeID,
 			TaskID:                 jam.TaskID,
@@ -1313,6 +1391,8 @@ func (s *Server) mcpToolListCrew(captainID string, rawArgs json.RawMessage) mcpC
 			"code":                   c.Code,
 			"title":                  c.Title,
 			"crewRole":               c.CrewRole,
+			"crewTier":               c.CrewTier,
+			"crewTierReason":         c.CrewTierReason,
 			"executionTarget":        c.ExecutionTarget,
 			"assignedSkills":         c.AssignedSkills,
 			"reviewTargetWorktreeId": c.ReviewTargetWorktreeID,

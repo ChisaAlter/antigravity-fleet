@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CREW_TIER_META,
   extractConfigOption,
   findAvatarPreset,
   type AcpMode,
@@ -113,6 +114,17 @@ const CREW_ROLE_LABELS: Record<CrewRole, string> = {
   reviewer: '审查',
   architect: '架构',
 };
+
+function formatCrewTabTitle(crew: Jam): string {
+  const crewTitle = crew.title && crew.title !== crew.code ? crew.title : '';
+  const isRemoteCloud = crew.executionTarget === 'remote_ssh';
+  const roleLabel = crew.crewRole ? CREW_ROLE_LABELS[crew.crewRole] : '';
+  const tierMeta = crew.crewTier ? CREW_TIER_META[crew.crewTier] : undefined;
+  const tierText = tierMeta
+    ? ` · ${tierMeta.label}${crew.crewTierReason ? `（${crew.crewTierReason}）` : ''}`
+    : '';
+  return `${crew.code}${roleLabel ? ` [${roleLabel}]` : ''}${tierText}${isRemoteCloud ? ' · 云端 SSH' : ''}${crewTitle ? ` · ${crewTitle}` : ''}`;
+}
 
 const WORKTREE_REVIEW_OPTIONS: Array<{
   kind: WorktreeReviewKind;
@@ -701,7 +713,6 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
               const crewTitle = crew.title && crew.title !== crew.code ? crew.title : '';
               const isRemoteCloud = crew.executionTarget === 'remote_ssh';
               const isReviewer = crew.crewRole === 'reviewer';
-              const roleLabel = crew.crewRole ? CREW_ROLE_LABELS[crew.crewRole] : '';
               return (
                 <button
                   key={crew.id}
@@ -709,7 +720,7 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
                   role="tab"
                   aria-selected={isActiveCrew}
                   className={`capy-pane-tab is-crew ${isActiveCrew ? 'active' : ''}`}
-                  title={`${crew.code}${roleLabel ? ` [${roleLabel}]` : ''}${isRemoteCloud ? ' · 云端 SSH' : ''}${crewTitle ? ` · ${crewTitle}` : ''}`}
+                  title={formatCrewTabTitle(crew)}
                   onClick={() => selectMainPinnedCrew(crew.id, false)}
                 >
                   {crewWorking ? (
@@ -791,6 +802,7 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
                           type="button"
                           role="menuitem"
                           className="capy-menu-item"
+                          title={formatCrewTabTitle(crew)}
                           onClick={() => {
                             setOverflowMenuOpen(false);
                             selectMainPinnedCrew(crew.id, false);

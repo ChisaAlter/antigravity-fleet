@@ -2647,3 +2647,81 @@ func TestV7TurnIdSilentGuardWakeDedupeAndNoAutoArchive(t *testing.T) {
 		}
 	}
 }
+
+func TestDifficultyRoutingCaptainSystemPrompt(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+
+	capJam, capMeta, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "分档提示词船长",
+		DefaultWorkspacePath: wsDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+
+	mgr := newACPManager(st, &richMockFactory{}, newFakeACPBus())
+	defer mgr.Shutdown()
+
+	// 1. Default enabled state emits 4H standard / 4N complex routing guidance without locked roles.
+	promptDefault := mgr.buildCaptainSystemPromptAppend(capJam, capMeta, true)
+	for _, want := range []string{
+		"### 智能难度分档派发（省额度高效路由）",
+		"`tier: \"standard\"`",
+		"Gemini 4 Hydrogen（高思考）",
+		"`tier: \"complex\"`",
+		"Gemini 4 Neon（高思考）",
+		"`tierReason`",
+		"省略 `model` 参数",
+	} {
+		if !strings.Contains(promptDefault, want) {
+			t.Fatalf("default captain prompt missing %q:\n%s", want, promptDefault)
+		}
+	}
+	if strings.Contains(promptDefault, "已固定模型角色") {
+		t.Fatalf("did not expect locked role note when no roles are locked:\n%s", promptDefault)
+	}
+
+	// 2. Role locks appear deterministically in coder -> explorer -> reviewer -> architect order.
+	_, err = st.UpdateSettings(func(s *store.AppSettings) {
+		s.CrewDefaults = &store.CrewDefaultsConfig{
+			RoleProfiles: map[string]store.CrewModelProfile{
+				store.CrewRoleReviewer: {
+					Model:        "claude-opus-5-5-high",
+					ThoughtLevel: "high",
+				},
+				store.CrewRoleCoder: {
+					Model: "gemini-4-neon-xhigh",
+				},
+			},
+		}
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	promptLocked := mgr.buildCaptainSystemPromptAppend(capJam, capMeta, true)
+	if !strings.Contains(promptLocked, "已固定模型角色") {
+		t.Fatalf("expected locked role note in captain prompt:\n%s", promptLocked)
+	}
+	coderPos := strings.Index(promptLocked, "`coder` → Gemini 4 Neon（极高思考）")
+	reviewerPos := strings.Index(promptLocked, "`reviewer` → Claude Opus 5.5（高思考）")
+	if coderPos < 0 || reviewerPos < 0 || coderPos >= reviewerPos {
+		t.Fatalf("expected deterministic coder before reviewer locked role order, got coderPos=%d reviewerPos=%d\n%s", coderPos, reviewerPos, promptLocked)
+	}
+
+	// 3. Disabling difficultyRouting omits the section completely.
+	updatedCap, err := st.UpdateCaptainConfig(capJam.ID, &store.CrewDefaultsConfig{
+		DifficultyRouting: &store.CrewDifficultyRouting{Enabled: false},
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdateCaptainConfig: %v", err)
+	}
+	promptDisabled := mgr.buildCaptainSystemPromptAppend(capJam, updatedCap, true)
+	if strings.Contains(promptDisabled, "智能难度分档派发") {
+		t.Fatalf("expected difficulty routing section omitted when enabled=false:\n%s", promptDisabled)
+	}
+}
