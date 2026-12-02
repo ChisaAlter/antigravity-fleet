@@ -99,8 +99,10 @@ function sanitizeSidebarPrefs(raw: unknown): SidebarViewPrefs {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const rec = raw as Record<string, unknown>;
   const out: SidebarViewPrefs = {};
-  if (rec.mode === 'list' || rec.mode === 'grid' || rec.mode === 'rail') {
+  if (rec.mode === 'list' || rec.mode === 'grid') {
     out.mode = rec.mode;
+  } else if (rec.mode === 'rail') {
+    out.mode = 'list';
   }
   if (rec.density === 'comfortable' || rec.density === 'compact') {
     out.density = rec.density;
@@ -240,7 +242,6 @@ const AppInner: React.FC = () => {
   const [localSidebarPrefs, setLocalSidebarPrefs] = useState<SidebarViewPrefs>(() =>
     loadLocalSidebarPrefs(),
   );
-  const [sidebarFullyHidden, setSidebarFullyHidden] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1360,
   );
@@ -290,7 +291,6 @@ const AppInner: React.FC = () => {
   const inFlightSidebarPrefsRef = useRef(0);
   const sidebarPrefsWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastServerSidebarPrefsKeyRef = useRef<string | null>(null);
-  const lastExpandedSidebarModeRef = useRef<'list' | 'grid'>('list');
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const settingsDirtyRef = useRef(settingsDirty);
@@ -409,29 +409,21 @@ const AppInner: React.FC = () => {
 
   const sidebarPrefs = localSidebarPrefs;
 
-  useEffect(() => {
-    if (sidebarPrefs.mode === 'list' || sidebarPrefs.mode === 'grid') {
-      lastExpandedSidebarModeRef.current = sidebarPrefs.mode;
-    }
-  }, [sidebarPrefs.mode]);
-
-  const sidebarCollapsed = !sidebarOpen || sidebarPrefs.mode === 'rail';
   const effectiveSidebarWidth =
-    isNarrowViewport || sidebarFullyHidden
+    !sidebarOpen || isNarrowViewport
       ? 0
-      : sidebarCollapsed
-        ? 60
-        : Math.min(380, Math.max(196, sidebarPrefs.widthPx ?? 244));
+      : Math.min(380, Math.max(196, sidebarPrefs.widthPx ?? 244));
   const canSplitSideBySide =
     viewportWidth >= 1040 && viewportWidth - effectiveSidebarWidth >= 700;
   const isCompactBridgeViewport = !canSplitSideBySide;
 
   const handleSidebarPrefsChange = useCallback((patch: Partial<SidebarViewPrefs>) => {
-    if (patch.mode && patch.mode !== 'rail') {
-      setSidebarFullyHidden(false);
+    const normalizedPatch: Partial<SidebarViewPrefs> =
+      patch.mode === 'rail' ? { ...patch, mode: 'list' } : patch;
+    if (normalizedPatch.mode) {
       setSidebarOpen(true);
     }
-    const next: SidebarViewPrefs = { ...latestSidebarPrefsRef.current, ...patch };
+    const next: SidebarViewPrefs = { ...latestSidebarPrefsRef.current, ...normalizedPatch };
     latestSidebarPrefsRef.current = next;
     const seq = ++sidebarPrefsSeqRef.current;
     inFlightSidebarPrefsRef.current += 1;
@@ -461,52 +453,14 @@ const AppInner: React.FC = () => {
   }, []);
 
   const handleToggleSidebar = useCallback(() => {
-    if (isNarrowViewport) {
-      setSidebarFullyHidden(false);
-      setSidebarOpen((v) => !v);
-      return;
-    }
-    if (sidebarFullyHidden) {
-      setSidebarFullyHidden(false);
-      setSidebarOpen(true);
-      if (sidebarPrefs.mode === 'rail') {
-        handleSidebarPrefsChange({ mode: lastExpandedSidebarModeRef.current });
-      }
-      return;
-    }
-    if (sidebarOpen && sidebarPrefs.mode !== 'rail') {
-      setSidebarOpen(false);
-      return;
-    }
-    setSidebarOpen(true);
-    if (sidebarPrefs.mode === 'rail') {
-      handleSidebarPrefsChange({ mode: lastExpandedSidebarModeRef.current });
-    }
-  }, [
-    handleSidebarPrefsChange,
-    isNarrowViewport,
-    sidebarFullyHidden,
-    sidebarOpen,
-    sidebarPrefs.mode,
-  ]);
-
-  const handleToggleSidebarHidden = useCallback(() => {
-    setSidebarFullyHidden((prev) => {
-      const next = !prev;
-      if (!next) {
-        setSidebarOpen(true);
-        toast.info('已恢复左侧栏显示');
-      } else {
-        toast.info('已彻底隐藏左侧栏，按 Ctrl+B 或通过 Ctrl+K 可随时恢复');
-      }
-      return next;
-    });
-  }, [toast]);
+    setSidebarOpen((v) => !v);
+  }, []);
 
   const handleSetSidebarViewMode = useCallback(
     (mode: SidebarLayoutMode) => {
-      handleSidebarPrefsChange({ mode });
-      const label = mode === 'grid' ? '图标网格' : mode === 'rail' ? '图标轨' : '列表';
+      const targetMode = mode === 'rail' ? 'list' : mode;
+      handleSidebarPrefsChange({ mode: targetMode });
+      const label = targetMode === 'grid' ? '图标网格' : '列表';
       toast.success(`侧栏已切换为「${label}」视图`);
     },
     [handleSidebarPrefsChange, toast],
@@ -1950,17 +1904,13 @@ const AppInner: React.FC = () => {
         <div className="capy-strip-left no-drag">
           <button
             type="button"
-            className={`capy-strip-icon-btn ${!sidebarFullyHidden && !sidebarCollapsed ? 'active' : ''}`}
+            className={`capy-strip-icon-btn ${sidebarOpen ? 'active' : ''}`}
             title={
-              sidebarFullyHidden
-                ? `恢复显示左侧栏 (${formatShortcut('B')})`
-                : sidebarCollapsed
-                  ? `展开左侧栏 (${formatShortcut('B')})`
-                  : `收起为 60px 图标轨 (${formatShortcut('B')})`
+              sidebarOpen
+                ? `收起左侧栏 (${formatShortcut('B')})`
+                : `展开左侧栏 (${formatShortcut('B')})`
             }
-            aria-label={
-              sidebarFullyHidden || sidebarCollapsed ? '展开左侧栏' : '收起为图标轨'
-            }
+            aria-label={sidebarOpen ? '收起左侧栏' : '展开左侧栏'}
             onClick={handleToggleSidebar}
           >
             <IconSidebar size={15} />
@@ -2259,11 +2209,11 @@ const AppInner: React.FC = () => {
         </div>
       )}
 
-      {/* Canvas Body: Left Sidebar (or 60px collapsed rail) + Floating Rounded White Panels */}
+      {/* Canvas Body: Left Sidebar (completely hidden when collapsed) + Floating Rounded White Panels */}
       <div
-        className={`capy-body-row ${sidebarFullyHidden || isNarrowViewport ? 'sidebar-closed' : ''} ${!sidebarFullyHidden && !isNarrowViewport && sidebarCollapsed ? 'sidebar-is-rail' : ''}`}
+        className={`capy-body-row ${!sidebarOpen || isNarrowViewport ? 'sidebar-closed' : ''}`}
       >
-        {sidebarOpen && !sidebarFullyHidden && isNarrowViewport && (
+        {sidebarOpen && isNarrowViewport && (
           <div
             className="sidebar-backdrop"
             onClick={() => setSidebarOpen(false)}
@@ -2271,7 +2221,7 @@ const AppInner: React.FC = () => {
           />
         )}
 
-        {!sidebarFullyHidden && (!isNarrowViewport || sidebarOpen) && (
+        {sidebarOpen && (
           <Sidebar
             captains={captains}
             jams={jams}
@@ -2286,7 +2236,7 @@ const AppInner: React.FC = () => {
             prefs={sidebarPrefs}
             onPrefsChange={handleSidebarPrefsChange}
             onEditCaptain={handleEditCaptain}
-            collapsed={!isNarrowViewport && sidebarCollapsed}
+            collapsed={false}
             onToggleCollapse={handleToggleSidebar}
             onSelectTask={handleSelectTask}
             onSelectNeedsYou={handleSelectNeedsYou}
@@ -2311,7 +2261,7 @@ const AppInner: React.FC = () => {
                 captains={captains}
                 jams={jams}
                 asks={asks}
-                sidebarOpen={!sidebarFullyHidden && !sidebarCollapsed}
+                sidebarOpen={sidebarOpen}
                 onToggleSidebar={handleToggleSidebar}
                 onOpenJam={handleOpenInboxJam}
                 onPreviewImage={handlePreviewImage}
@@ -2629,9 +2579,8 @@ const AppInner: React.FC = () => {
         tasks={tasks}
         liveAskCount={liveAskCount}
         themePreference={themePreference}
-        sidebarOpen={!sidebarFullyHidden && !sidebarCollapsed}
+        sidebarOpen={sidebarOpen}
         sidebarViewMode={sidebarPrefs.mode ?? 'list'}
-        sidebarFullyHidden={sidebarFullyHidden}
         bridgeOpen={bridgeOpen}
         canToggleBridge={viewMode === 'captain' && Boolean(activeCaptain)}
         models={allModels}
@@ -2646,7 +2595,6 @@ const AppInner: React.FC = () => {
         onOpenNeedsYou={handleSelectNeedsYou}
         onOpenSettings={handleOpenSettings}
         onToggleSidebar={handleToggleSidebar}
-        onToggleSidebarHidden={handleToggleSidebarHidden}
         onSetSidebarViewMode={handleSetSidebarViewMode}
         onSetDefaultModel={handleSetDefaultModel}
         onToggleBridge={() => setBridgeOpen((v) => !v)}

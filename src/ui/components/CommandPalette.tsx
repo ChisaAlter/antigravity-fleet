@@ -44,7 +44,6 @@ export interface CommandPaletteProps {
   themePreference: ThemePreference;
   sidebarOpen: boolean;
   sidebarViewMode?: SidebarViewMode;
-  sidebarFullyHidden?: boolean;
   bridgeOpen: boolean;
   canToggleBridge?: boolean;
   models?: AntigravityModelInfo[];
@@ -59,7 +58,6 @@ export interface CommandPaletteProps {
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
   onToggleSidebar: () => void;
-  onToggleSidebarHidden?: () => void;
   onSetSidebarViewMode?: (mode: SidebarViewMode) => void;
   onSetDefaultModel?: (modelId: string, thoughtLevel?: AcpThoughtLevel) => void;
   onToggleBridge: () => void;
@@ -278,7 +276,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   themePreference,
   sidebarOpen,
   sidebarViewMode,
-  sidebarFullyHidden = false,
   bridgeOpen,
   canToggleBridge = true,
   models,
@@ -293,7 +290,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenNeedsYou,
   onOpenSettings,
   onToggleSidebar,
-  onToggleSidebarHidden,
   onSetSidebarViewMode,
   onSetDefaultModel,
   onToggleBridge,
@@ -421,29 +417,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     list.push({
       id: 'act:toggle-sidebar',
       group: '快捷操作',
-      title: sidebarOpen ? '折叠侧栏为图标轨' : '展开左侧边栏',
+      title: sidebarOpen ? '收起左侧边栏' : '展开左侧边栏',
       shortcut: formatShortcut('B'),
-      searchText: '侧栏 sidebar toggle collapse rail',
+      searchText: '侧栏 sidebar toggle collapse hide',
       icon: <IconSidebar size={14} />,
       action: () => {
         onClose();
         onToggleSidebar();
       },
     });
-    if (onToggleSidebarHidden) {
-      list.push({
-        id: 'act:toggle-sidebar-hidden',
-        group: '快捷操作',
-        title: sidebarFullyHidden ? '恢复显示左侧栏' : '彻底隐藏左侧栏',
-        subtitle: sidebarFullyHidden ? '重新显示侧栏或图标轨' : '完全释放左侧宽度空间',
-        searchText: '隐藏侧栏 hide sidebar zen focus 彻底隐藏',
-        icon: <IconSidebar size={14} />,
-        action: () => {
-          onClose();
-          onToggleSidebarHidden();
-        },
-      });
-    }
     list.push({
       id: 'act:settings',
       group: '快捷操作',
@@ -463,7 +445,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       const viewChoices: Array<{ mode: SidebarViewMode; title: string; desc: string; kw: string }> = [
         { mode: 'list', title: '列表视图', desc: '经典船长与船员层次列表', kw: 'list 列表 视图 sidebar view' },
         { mode: 'grid', title: '图标网格视图', desc: '大头像卡片网格 + 下方船员列表', kw: 'grid 网格 图标 视图 sidebar view' },
-        { mode: 'rail', title: '图标轨视图', desc: '60px 极简头像图标轨', kw: 'rail 图标轨 极简 视图 sidebar view' },
       ];
       for (const vc of viewChoices) {
         list.push({
@@ -655,7 +636,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     themePreference,
     sidebarOpen,
     sidebarViewMode,
-    sidebarFullyHidden,
     bridgeOpen,
     canToggleBridge,
     modelFamilies,
@@ -670,7 +650,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenNeedsYou,
     onOpenSettings,
     onToggleSidebar,
-    onToggleSidebarHidden,
     onSetSidebarViewMode,
     onSetDefaultModel,
     onToggleBridge,

@@ -191,26 +191,6 @@ const IconViewGrid: React.FC<IconProps> = ({ size = 13, className }) => (
   </svg>
 );
 
-const IconViewRail: React.FC<IconProps> = ({ size = 13, className }) => (
-  <svg
-    className={className}
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.8"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <rect x="3.5" y="4" width="17" height="16" rx="2.5" />
-    <path d="M8.5 4.5V19.5" />
-    <circle cx="6" cy="8.5" r="0.9" fill="currentColor" stroke="none" />
-    <circle cx="6" cy="12" r="0.9" fill="currentColor" stroke="none" />
-    <circle cx="6" cy="15.5" r="0.9" fill="currentColor" stroke="none" />
-  </svg>
-);
-
 const IconSliders: React.FC<IconProps> = ({ size = 13.5, className }) => (
   <svg
     className={className}
@@ -1125,11 +1105,12 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const lastExpandedModeRef = useRef<'list' | 'grid'>('list');
 
   const resolvedPrefs = useMemo<ResolvedSidebarPrefs>(() => {
-    const mode: ProtocolSidebarViewMode = isValidMode(propsPrefs?.mode)
+    const rawMode = isValidMode(propsPrefs?.mode)
       ? propsPrefs.mode
       : isValidMode(localPrefs.mode)
         ? localPrefs.mode
         : DEFAULT_RESOLVED_PREFS.mode;
+    const mode: ProtocolSidebarViewMode = rawMode === 'rail' ? 'list' : rawMode;
     const density: SidebarDensity = isValidDensity(propsPrefs?.density)
       ? propsPrefs.density
       : isValidDensity(localPrefs.density)
@@ -3677,19 +3658,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
               >
                 <IconViewGrid size={12} />
                 <span>网格</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={false}
-                className="sidebar-popover-seg-btn"
-                onClick={() => {
-                  setDisplayMenuPos(null);
-                  updatePrefs({ mode: 'rail' });
-                }}
-              >
-                <IconViewRail size={12} />
-                <span>图标轨</span>
               </button>
             </div>
           </div>
