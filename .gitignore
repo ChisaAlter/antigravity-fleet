@@ -18,3 +18,4 @@ dist/
 .DS_Store
 Thumbs.db
 desktop/third_party/mygo/.git/
+desktop/cmd/captain-desktop/ui_embed/assets/

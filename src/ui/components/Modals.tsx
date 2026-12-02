@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ANTIGRAVITY_MODELS,
   AVATAR_PRESETS,
+  CAPTAIN_ALIAS_MAX_LEN,
   CREW_TIER_META,
   DEFAULT_COMPLEX_CREW_MODEL,
   DEFAULT_CREW_MODEL,
@@ -37,7 +38,9 @@ import {
   type WorktreeReviewKind,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
-import { formatAltShortcut, formatShortcut } from '../platform';
+import { formatShortcut } from '../platform';
+import { getShortcutHelpSections } from '../shortcuts';
+import { AvatarStudio } from './AvatarStudio';
 import {
   CaptainAvatar,
   IconAlertTriangle,
@@ -112,7 +115,7 @@ export const ModelFamilyEffortSelect: React.FC<{
   thoughtLevel?: AcpThoughtLevel | string;
   families: AntigravityModelFamily[];
   onChange: (modelId: string, effort: EffortTier) => void;
-}> = ({ label, value, thoughtLevel, families, onChange }) => {
+}> = React.memo(({ label, value, thoughtLevel, families, onChange }) => {
   const { family, effort: splitEffort } = splitModelId(value, families);
   const isCustom = Boolean(family.isCustom || isCustomModelId(family.id));
   const customNoThinking = isCustom && !family.supportsThinking;
@@ -188,7 +191,7 @@ export const ModelFamilyEffortSelect: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 export const Modals: React.FC<ModalsProps> = ({
   modal,
@@ -379,10 +382,11 @@ const NewCaptainModal: React.FC<{
   );
 
   const initialName = initialWorkspacePath
-    ? initialWorkspacePath.split(/[\\/]/).filter(Boolean).pop()?.slice(0, 32) || ''
+    ? initialWorkspacePath.split(/[\\/]/).filter(Boolean).pop()?.slice(0, CAPTAIN_ALIAS_MAX_LEN) || ''
     : '';
 
   const [avatar, setAvatar] = useState<string>(AVATAR_PRESETS[0].id);
+  const [accentColor, setAccentColor] = useState<string>('');
   const [alias, setAlias] = useState(initialName);
   const [aliasTouched, setAliasTouched] = useState(Boolean(initialName));
   const [description, setDescription] = useState('');
@@ -393,15 +397,18 @@ const NewCaptainModal: React.FC<{
     return raw === 'max' ? 'xhigh' : raw;
   });
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [avatarUploading, setAvatarUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const anyBusy = busy || avatarUploading;
+
   useEffect(() => {
-    onBusyChange(busy);
-  }, [busy, onBusyChange]);
+    onBusyChange(anyBusy);
+  }, [anyBusy, onBusyChange]);
 
   const handlePickFolder = async () => {
-    if (pickingFolder || busy) return;
+    if (pickingFolder || anyBusy) return;
     setPickingFolder(true);
     setError(null);
     try {
@@ -413,7 +420,7 @@ const NewCaptainModal: React.FC<{
         setWorkspacePath(picked);
         if (!aliasTouched) {
           const folderName = picked.split(/[\\/]/).filter(Boolean).pop();
-          if (folderName) setAlias(folderName.slice(0, 32));
+          if (folderName) setAlias(Array.from(folderName).slice(0, CAPTAIN_ALIAS_MAX_LEN).join(''));
         }
       }
     } catch (err) {
@@ -424,8 +431,8 @@ const NewCaptainModal: React.FC<{
   };
 
   const submit = async () => {
-    if (busy) return;
-    const cleanAlias = alias.trim().slice(0, 32);
+    if (anyBusy) return;
+    const cleanAlias = Array.from(alias.trim()).slice(0, CAPTAIN_ALIAS_MAX_LEN).join('');
     if (!cleanAlias) {
       setError('请输入船长名称');
       return;
@@ -433,9 +440,11 @@ const NewCaptainModal: React.FC<{
     setBusy(true);
     setError(null);
     try {
+      const cleanAccent = accentColor.trim();
       const res = await bridge.createCaptain({
         alias: cleanAlias,
         avatar,
+        ...(cleanAccent ? { accentColor: cleanAccent } : {}),
         description: description.trim() || undefined,
         defaultWorkspacePath: workspacePath.trim() || undefined,
         model,
@@ -465,55 +474,41 @@ const NewCaptainModal: React.FC<{
     >
       <div className="modal-header">
         <span>新建船长</span>
-        <button type="button" className="icon-btn sm" disabled={busy} onClick={onClose}>
+        <button type="button" className="icon-btn sm" disabled={anyBusy} onClick={onClose}>
           <IconClose size={13} />
         </button>
       </div>
 
-      {/* 头像色板 + 名称 */}
-      <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-        <label className="form-label" style={{ flex: '1 1 200px' }}>
-          <span>船长名称</span>
-          <input
-            className="field-input"
-            autoFocus
-            maxLength={32}
-            value={alias}
-            onChange={(e) => {
-              setAliasTouched(true);
-              setAlias(e.target.value);
-            }}
-            placeholder="例如：架构总管 / 前端船长 / agy-captain"
-          />
-        </label>
+      {/* 名称 */}
+      <label className="form-label">
+        <span>船长名称</span>
+        <input
+          className="field-input"
+          autoFocus
+          maxLength={CAPTAIN_ALIAS_MAX_LEN}
+          value={alias}
+          disabled={busy}
+          onChange={(e) => {
+            setAliasTouched(true);
+            setAlias(e.target.value);
+          }}
+          placeholder="例如：架构总管 / 前端船长 / agy-captain"
+        />
+      </label>
 
-        <div className="form-label">
-          <span>徽章色板</span>
-          <div style={{ display: 'flex', gap: 5 }}>
-            {AVATAR_PRESETS.map((preset) => {
-              const active = avatar === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`avatar-pick-btn ${active ? 'active' : ''}`}
-                  style={{
-                    borderRadius: 9,
-                    padding: 2,
-                    border: active ? `1.5px solid ${preset.color}` : '1.5px solid transparent',
-                    background: active ? preset.bg : 'transparent',
-                  }}
-                  title={preset.label}
-                  onClick={() => setAvatar(preset.id)}
-                >
-                  <span style={{ display: 'inline-flex', color: preset.color }}>
-                    <CaptainAvatar avatar={preset.id} name={alias || preset.label} size={28} />
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+      {/* 头像工坊（图标 / Emoji / 文字 / 自定义图片 + 主题色） */}
+      <div className="form-label">
+        <span>船长头像与主题色</span>
+        <AvatarStudio
+          avatar={avatar}
+          accentColor={accentColor}
+          captainName={alias}
+          mode="compact"
+          disabled={busy}
+          onAvatarChange={setAvatar}
+          onAccentColorChange={setAccentColor}
+          onUploadingChange={setAvatarUploading}
+        />
       </div>
 
       {/* 职责定位（可选，写入 AGENTS.md） */}
@@ -541,7 +536,7 @@ const NewCaptainModal: React.FC<{
           <button
             type="button"
             className="btn-pick-folder"
-            disabled={busy || pickingFolder}
+            disabled={anyBusy || pickingFolder}
             onClick={() => void handlePickFolder()}
           >
             <IconFolder size={13} />
@@ -563,7 +558,7 @@ const NewCaptainModal: React.FC<{
                     const next = active ? '' : ws.path;
                     setWorkspacePath(next);
                     if (!aliasTouched && next) {
-                      setAlias(ws.name.slice(0, 32));
+                      setAlias(Array.from(ws.name).slice(0, CAPTAIN_ALIAS_MAX_LEN).join(''));
                     }
                   }}
                 >
@@ -594,11 +589,11 @@ const NewCaptainModal: React.FC<{
         <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
           Esc 关闭 · {formatShortcut('Enter')} 创建
         </span>
-        <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
+        <button type="button" className="btn ghost" disabled={anyBusy} onClick={onClose}>
           取消
         </button>
-        <button type="submit" className="btn primary" disabled={busy}>
-          {busy ? '创建中…' : '创建船长'}
+        <button type="submit" className="btn primary" disabled={anyBusy}>
+          {busy ? '创建中…' : avatarUploading ? '头像保存中…' : '创建船长'}
         </button>
       </div>
     </form>
@@ -615,20 +610,26 @@ const PromoteSessionModal: React.FC<{
   onClose: () => void;
   onPromoted: (captainId: CaptainId) => void;
 }> = ({ sessionJam, onBusyChange, onClose, onPromoted }) => {
-  const defaultAlias = (sessionJam.title || sessionJam.code || '新船长').trim().slice(0, 32);
+  const defaultAlias = Array.from((sessionJam.title || sessionJam.code || '新船长').trim())
+    .slice(0, CAPTAIN_ALIAS_MAX_LEN)
+    .join('');
   const [alias, setAlias] = useState(defaultAlias);
   const [avatar, setAvatar] = useState<string>(AVATAR_PRESETS[0].id);
+  const [accentColor, setAccentColor] = useState<string>('');
   const [description, setDescription] = useState('');
+  const [avatarUploading, setAvatarUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const anyBusy = busy || avatarUploading;
+
   useEffect(() => {
-    onBusyChange(busy);
-  }, [busy, onBusyChange]);
+    onBusyChange(anyBusy);
+  }, [anyBusy, onBusyChange]);
 
   const submit = async () => {
-    if (busy) return;
-    const cleanAlias = alias.trim().slice(0, 32);
+    if (anyBusy) return;
+    const cleanAlias = Array.from(alias.trim()).slice(0, CAPTAIN_ALIAS_MAX_LEN).join('');
     if (!cleanAlias) {
       setError('请输入船长名称');
       return;
@@ -642,6 +643,15 @@ const PromoteSessionModal: React.FC<{
         description: description.trim() || undefined,
         avatar,
       });
+      const cleanAccent = accentColor.trim();
+      if (cleanAccent) {
+        await bridge
+          .updateCaptain({
+            captainId: res.captain.jamId,
+            accentColor: cleanAccent,
+          })
+          .catch(() => undefined);
+      }
       onPromoted(res.captain.jamId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -669,7 +679,7 @@ const PromoteSessionModal: React.FC<{
           <IconSparkles size={15} />
           <span>将独立会话升级为船长</span>
         </span>
-        <button type="button" className="icon-btn sm" disabled={busy} onClick={onClose}>
+        <button type="button" className="icon-btn sm" disabled={anyBusy} onClick={onClose}>
           <IconClose size={13} />
         </button>
       </div>
@@ -682,47 +692,33 @@ const PromoteSessionModal: React.FC<{
         </div>
       </div>
 
-      {/* 头像色板 + 船长名称 */}
-      <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-        <label className="form-label" style={{ flex: '1 1 200px' }}>
-          <span>船长名称</span>
-          <input
-            className="field-input"
-            autoFocus
-            maxLength={32}
-            value={alias}
-            onChange={(e) => setAlias(e.target.value)}
-            placeholder="例如：架构总管 / 前端船长"
-          />
-        </label>
+      {/* 船长名称 */}
+      <label className="form-label">
+        <span>船长名称</span>
+        <input
+          className="field-input"
+          autoFocus
+          maxLength={CAPTAIN_ALIAS_MAX_LEN}
+          value={alias}
+          disabled={busy}
+          onChange={(e) => setAlias(e.target.value)}
+          placeholder="例如：架构总管 / 前端船长"
+        />
+      </label>
 
-        <div className="form-label">
-          <span>徽章色板</span>
-          <div style={{ display: 'flex', gap: 5 }}>
-            {AVATAR_PRESETS.map((preset) => {
-              const active = avatar === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`avatar-pick-btn ${active ? 'active' : ''}`}
-                  style={{
-                    borderRadius: 9,
-                    padding: 2,
-                    border: active ? `1.5px solid ${preset.color}` : '1.5px solid transparent',
-                    background: active ? preset.bg : 'transparent',
-                  }}
-                  title={preset.label}
-                  onClick={() => setAvatar(preset.id)}
-                >
-                  <span style={{ display: 'inline-flex', color: preset.color }}>
-                    <CaptainAvatar avatar={preset.id} name={alias || preset.label} size={28} />
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+      {/* 头像工坊（图标 / Emoji / 文字 / 自定义图片 + 主题色） */}
+      <div className="form-label">
+        <span>船长头像与主题色</span>
+        <AvatarStudio
+          avatar={avatar}
+          accentColor={accentColor}
+          captainName={alias}
+          mode="compact"
+          disabled={busy}
+          onAvatarChange={setAvatar}
+          onAccentColorChange={setAccentColor}
+          onUploadingChange={setAvatarUploading}
+        />
       </div>
 
       {/* 职责定位（写入 AGENTS.md） */}
@@ -730,7 +726,7 @@ const PromoteSessionModal: React.FC<{
         <span>职责定位（可选，自动写入船长 AGENTS.md）</span>
         <textarea
           className="field-textarea"
-          rows={3}
+          rows={2}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           placeholder="例如：负责该项目的需求拆解与并行船员调度，交付前必须运行类型检查与单测"
@@ -743,11 +739,11 @@ const PromoteSessionModal: React.FC<{
         <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
           Esc 关闭 · {formatShortcut('Enter')} 升级
         </span>
-        <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
+        <button type="button" className="btn ghost" disabled={anyBusy} onClick={onClose}>
           取消
         </button>
-        <button type="submit" className="btn primary" disabled={busy || !alias.trim()}>
-          {busy ? '升级中…' : '升级为船长'}
+        <button type="submit" className="btn primary" disabled={anyBusy || !alias.trim()}>
+          {busy ? '升级中…' : avatarUploading ? '头像保存中…' : '升级为船长'}
         </button>
       </div>
     </form>
@@ -1106,7 +1102,12 @@ const DispatchCrewModal: React.FC<{
     >
       <div className="modal-header">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          <CaptainAvatar avatar={captain.avatar} name={captain.alias} size={22} />
+          <CaptainAvatar
+            avatar={captain.avatar}
+            name={captain.alias}
+            accentColor={captain.accentColor}
+            size={22}
+          />
           <span>{captain.alias} · 派发船员</span>
         </span>
         <button type="button" className="icon-btn sm" disabled={busy} onClick={onClose}>
@@ -1385,21 +1386,15 @@ const DispatchCrewModal: React.FC<{
 
       {/* 隔离 Worktree 开关 */}
       <label
+        className="capy-modal-switch-row"
         style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          fontSize: 12.5,
           cursor: executionTarget === 'remote_ssh' ? 'not-allowed' : 'pointer',
           opacity: executionTarget === 'remote_ssh' ? 0.6 : 1,
-          padding: '6px 8px',
-          borderRadius: 8,
-          background: 'var(--bg-secondary)',
-          border: '1px solid var(--border-secondary)',
         }}
       >
         <input
           type="checkbox"
+          className="toggle-switch"
           checked={executionTarget === 'remote_ssh' ? false : useWorktree}
           disabled={executionTarget === 'remote_ssh'}
           onChange={(e) => setUseWorktree(e.target.checked)}
@@ -1996,16 +1991,7 @@ const ConfirmDirtyArchiveModal: React.FC<{
    ========================================================================== */
 
 const ShortcutsHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
-  const rows: Array<[string, string]> = [
-    [formatShortcut('K'), '打开 / 关闭全局命令面板'],
-    [formatShortcut('N'), '新建船长'],
-    [formatShortcut('B'), '收起 / 展开左侧栏'],
-    [formatShortcut(','), '打开设置'],
-    [formatShortcut('/'), '打开 / 关闭快捷键指南'],
-    [`${formatAltShortcut('1')} / Esc`, '快捷批准 / 拒绝当前聚焦审批卡'],
-    ['Enter / Shift + Enter', 'Enter 排队待发 / Shift+Enter 换行'],
-    [formatShortcut('S'), '在 Drive 编辑器中保存文档'],
-  ];
+  const sections = useMemo(() => getShortcutHelpSections(true), []);
 
   return (
     <>
@@ -2015,23 +2001,47 @@ const ShortcutsHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           <IconClose size={13} />
         </button>
       </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        {rows.map(([keys, desc]) => (
-          <div
-            key={keys}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              padding: '6px 8px',
-              borderRadius: 8,
-              background: 'var(--bg-secondary)',
-              fontSize: 12.5,
-            }}
-          >
-            <span style={{ color: 'var(--fg-secondary)' }}>{desc}</span>
-            <kbd className="cmd-palette-kbd">{keys}</kbd>
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          maxHeight: '62vh',
+          overflowY: 'auto',
+          paddingRight: 2,
+        }}
+      >
+        {sections.map((section) => (
+          <div key={section.category} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                color: 'var(--fg-tertiary)',
+                paddingLeft: 2,
+              }}
+            >
+              {section.label}
+            </div>
+            {section.items.map((item) => (
+              <div
+                key={item.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '6px 8px',
+                  borderRadius: 8,
+                  background: 'var(--bg-secondary)',
+                  fontSize: 12.5,
+                  opacity: item.reserved ? 0.78 : 1,
+                }}
+              >
+                <span style={{ color: 'var(--fg-secondary)' }}>{item.description}</span>
+                <kbd className="cmd-palette-kbd">{item.keys}</kbd>
+              </div>
+            ))}
           </div>
         ))}
       </div>

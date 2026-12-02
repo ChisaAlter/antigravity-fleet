@@ -340,6 +340,10 @@ func (s *Server) BroadcastStatePatch(patch store.StatePatch) {
 
 func (s *Server) broadcastFrame(frame serverFrame, targetJamID string, eventSeq int64) {
 	s.mu.RLock()
+	if len(s.clients) == 0 {
+		s.mu.RUnlock()
+		return
+	}
 	clients := make([]*wsClient, 0, len(s.clients))
 	for c := range s.clients {
 		clients = append(clients, c)
@@ -385,6 +389,16 @@ func wsScopeKeyForJam(j store.Jam) string {
 	return captainIDForJam(j)
 }
 
+func (s *Server) getCachedJamCaptain(jamID string) (string, bool) {
+	if jamID == "" {
+		return "", false
+	}
+	s.captainCacheMu.RLock()
+	val, ok := s.jamCaptainCache[jamID]
+	s.captainCacheMu.RUnlock()
+	return val, ok && val != ""
+}
+
 func (s *Server) setCachedJamCaptain(jamID, captainID string) {
 	if jamID == "" || captainID == "" {
 		return
@@ -398,6 +412,9 @@ func (s *Server) cacheJamCaptainFromStore(jamID string) {
 	if jamID == "" {
 		return
 	}
+	if _, ok := s.getCachedJamCaptain(jamID); ok {
+		return
+	}
 	if j, ok := s.store.GetJam(jamID); ok {
 		s.setCachedJamCaptain(jamID, wsScopeKeyForJam(j))
 	}
@@ -407,23 +424,19 @@ func (s *Server) matchesCaptainScope(jamID, captainID string) bool {
 	if jamID == captainID {
 		return true
 	}
-	if j, ok := s.store.GetJam(jamID); ok {
-		if j.Role == store.JamRoleSession {
-			s.setCachedJamCaptain(jamID, standaloneSessionScope)
+	if cached, ok := s.getCachedJamCaptain(jamID); ok {
+		if cached == standaloneSessionScope {
 			return true
 		}
-		cid := captainIDForJam(j)
-		s.setCachedJamCaptain(jamID, cid)
-		return cid == captainID
-	}
-	s.captainCacheMu.RLock()
-	cached := s.jamCaptainCache[jamID]
-	s.captainCacheMu.RUnlock()
-	if cached == standaloneSessionScope {
-		return true
-	}
-	if cached != "" {
 		return cached == captainID
+	}
+	if j, ok := s.store.GetJam(jamID); ok {
+		key := wsScopeKeyForJam(j)
+		s.setCachedJamCaptain(jamID, key)
+		if key == standaloneSessionScope {
+			return true
+		}
+		return key == captainID
 	}
 	return false
 }

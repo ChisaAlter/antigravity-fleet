@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	stateFileName = "state.json"
-	ulidAlphabet  = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	gitCacheTTL   = 5 * time.Second
+	stateFileName  = "state.json"
+	avatarsDirName = "avatars"
+	ulidAlphabet   = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	gitCacheTTL    = 5 * time.Second
 )
 
 var (
@@ -55,6 +56,11 @@ type persistedState struct {
 type CreateCaptainParams struct {
 	Alias                string
 	Avatar               string
+	AccentColor          string
+	Pinned               bool
+	SortOrder            int
+	GroupTag             string
+	Archived             bool
 	Description          string
 	DefaultWorkspacePath string
 	AdditionalDirs       []string
@@ -128,7 +134,7 @@ type UpdateTaskInput struct {
 }
 
 // DeleteJamResult reports everything removed or unbound by DeleteJamDetailed so callers
-// can construct accurate StatePatch broadcasts (including RemovedWorktreeIDs and UpdatedTasks).
+// can construct accurate StatePatch broadcasts (including RemovedWorktreeIDs, UpdatedWorktrees, and UpdatedTasks).
 type DeleteJamResult struct {
 	Found              bool
 	DeletedJam         Jam
@@ -136,6 +142,7 @@ type DeleteJamResult struct {
 	RemovedCaptainIDs  []string
 	RemovedTaskIDs     []string
 	RemovedWorktreeIDs []string
+	UpdatedWorktrees   []WorktreeRecord
 	UpdatedTasks       []CaptainTask
 }
 
@@ -312,8 +319,13 @@ func (s *Store) DataDir() string {
 	return s.dataDir
 }
 
+// AvatarsDir returns the directory storing locally uploaded captain avatar assets.
+func (s *Store) AvatarsDir() string {
+	return filepath.Join(s.dataDir, avatarsDirName)
+}
+
 func (s *Store) sweepTempFilesLocked() {
-	for _, d := range []string{s.dataDir, s.sessionsDir()} {
+	for _, d := range []string{s.dataDir, s.sessionsDir(), s.AvatarsDir()} {
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			continue
@@ -428,6 +440,15 @@ func (s *Store) healOnStartupLocked(st *persistedState) bool {
 			changed = true
 		}
 	}
+	for i := range st.Worktrees {
+		if st.Worktrees[i].ReviewStatus == WorktreeReviewRunning {
+			st.Worktrees[i].ReviewStatus = WorktreeReviewNone
+			st.Worktrees[i].ReviewCrewID = ""
+			st.Worktrees[i].ReviewSummary = "应用重启时检测到上次独立审查中断，请重新发起审查"
+			st.Worktrees[i].ReviewUpdatedAt = now
+			changed = true
+		}
+	}
 	s.interruptedNotices = notices
 	return changed
 }
@@ -487,6 +508,8 @@ func (s *Store) normalizeStateLocked(st *persistedState) {
 }
 
 func normalizeCaptain(c *CaptainMeta) {
+	c.AccentColor = strings.TrimSpace(c.AccentColor)
+	c.GroupTag = strings.TrimSpace(c.GroupTag)
 	if c.AdditionalDirs == nil {
 		c.AdditionalDirs = []string{}
 	}
@@ -602,6 +625,7 @@ func mergeMissingSettingDefaults(cur AppSettings) AppSettings {
 	cur.CrewDefaults = normalizeCrewDefaultsConfig(cur.CrewDefaults)
 	cur.RemoteSSH = normalizeRemoteSSHNodeConfig(cur.RemoteSSH)
 	cur.CustomModels = normalizeCustomModels(cur.CustomModels)
+	cur.SidebarPrefs = normalizeSidebarViewPrefs(cur.SidebarPrefs)
 	if cur.WorkflowPolicy == nil {
 		cur.WorkflowPolicy = cloneWorkflowPolicy(def.WorkflowPolicy)
 	} else {
@@ -926,6 +950,11 @@ func (s *Store) CreateCaptain(params CreateCaptainParams) (Jam, CaptainMeta, err
 		JamID:                id,
 		Alias:                alias,
 		Avatar:               avatar,
+		AccentColor:          strings.TrimSpace(params.AccentColor),
+		Pinned:               params.Pinned,
+		SortOrder:            params.SortOrder,
+		GroupTag:             strings.TrimSpace(params.GroupTag),
+		Archived:             params.Archived,
 		Description:          description,
 		DefaultWorkspacePath: wsPath,
 		AdditionalDirs:       cloneStringSlice(additionalDirs),
@@ -1967,10 +1996,23 @@ func (s *Store) DeleteJamDetailed(jamID string) (DeleteJamResult, error) {
 	}
 
 	removedWorktreeIDs := []string{}
+	updatedWorktrees := []WorktreeRecord{}
 	worktrees := make([]WorktreeRecord, 0, len(s.state.Worktrees))
 	for _, w := range s.state.Worktrees {
 		if removeIDs[w.JamID] || (target.Role == RoleCaptain && w.CaptainID == jamID) {
 			removedWorktreeIDs = append(removedWorktreeIDs, w.ID)
+			continue
+		}
+		if removeIDs[w.ReviewCrewID] {
+			cur := cloneWorktree(w)
+			cur.ReviewCrewID = ""
+			if cur.ReviewStatus == WorktreeReviewRunning {
+				cur.ReviewStatus = WorktreeReviewNone
+				cur.ReviewSummary = "独立审查船员已删除，请重新发起审查"
+				cur.ReviewUpdatedAt = now
+			}
+			worktrees = append(worktrees, cur)
+			updatedWorktrees = append(updatedWorktrees, cloneWorktree(cur))
 			continue
 		}
 		worktrees = append(worktrees, w)
@@ -2020,6 +2062,7 @@ func (s *Store) DeleteJamDetailed(jamID string) (DeleteJamResult, error) {
 		RemovedCaptainIDs:  removedCaptainIDs,
 		RemovedTaskIDs:     removedTaskIDs,
 		RemovedWorktreeIDs: removedWorktreeIDs,
+		UpdatedWorktrees:   updatedWorktrees,
 		UpdatedTasks:       updatedTasks,
 	}, nil
 }
@@ -2183,6 +2226,89 @@ func (s *Store) UpdateCaptainConfig(captainID string, crewOverrides *CrewDefault
 		}
 	}
 	return CaptainMeta{}, fmt.Errorf("captain not found: %s", captainID)
+}
+
+// ReorderCaptains atomically updates SortOrder across Captains according to ids
+// (any remaining captains preserve their relative order after ids) and persists state.json.
+func (s *Store) ReorderCaptains(ids []string) ([]CaptainMeta, error) {
+	cleanIDs := normalizeStringList(ids)
+	if len(cleanIDs) == 0 {
+		return nil, errors.New("captainIds cannot be empty")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idxByID := make(map[string]int, len(s.state.Captains))
+	for i, c := range s.state.Captains {
+		idxByID[c.JamID] = i
+	}
+	for _, id := range cleanIDs {
+		if _, ok := idxByID[id]; !ok {
+			return nil, fmt.Errorf("captain not found: %s", id)
+		}
+	}
+
+	prevCaptains := make([]CaptainMeta, len(s.state.Captains))
+	for i, c := range s.state.Captains {
+		prevCaptains[i] = cloneCaptain(c)
+	}
+
+	now := nowISO()
+	reordered := make([]CaptainMeta, 0, len(s.state.Captains))
+	seen := make(map[string]bool, len(cleanIDs))
+
+	appendWithOrder := func(c CaptainMeta) {
+		order := len(reordered) + 1
+		cp := cloneCaptain(c)
+		if cp.SortOrder != order {
+			cp.SortOrder = order
+			cp.UpdatedAt = now
+		}
+		reordered = append(reordered, cp)
+	}
+
+	for _, id := range cleanIDs {
+		seen[id] = true
+		appendWithOrder(s.state.Captains[idxByID[id]])
+	}
+	for _, c := range s.state.Captains {
+		if !seen[c.JamID] {
+			appendWithOrder(c)
+		}
+	}
+
+	s.state.Captains = reordered
+	if err := s.saveLocked(); err != nil {
+		s.state.Captains = prevCaptains
+		return nil, err
+	}
+
+	out := make([]CaptainMeta, len(reordered))
+	for i, c := range reordered {
+		out[i] = cloneCaptain(c)
+	}
+	return out, nil
+}
+
+// IsAvatarAssetReferenced reports whether any CaptainMeta currently references
+// the given local avatar asset filename (accepting "<filename>" or "asset:<filename>").
+func (s *Store) IsAvatarAssetReferenced(filename string) bool {
+	target := strings.TrimSpace(filename)
+	if parsed, ok := ParseAvatarAssetFilename(target); ok {
+		target = parsed
+	}
+	if target == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.state.Captains {
+		if assetName, ok := ParseAvatarAssetFilename(c.Avatar); ok && strings.EqualFold(assetName, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func inferThoughtLevelFromModelID(modelID string) string {
@@ -3980,6 +4106,7 @@ func cloneSettings(st AppSettings) AppSettings {
 	st.RemoteSSH = cloneRemoteSSHNodeConfig(st.RemoteSSH)
 	st.WorkflowPolicy = cloneWorkflowPolicy(st.WorkflowPolicy)
 	st.CustomModels = cloneCustomModels(st.CustomModels)
+	st.SidebarPrefs = cloneSidebarViewPrefs(st.SidebarPrefs)
 	return st
 }
 
@@ -4150,5 +4277,59 @@ func normalizeRemoteSSHNodeConfig(in *RemoteSSHNodeConfig) *RemoteSSHNodeConfig 
 	if out.Port < 0 || out.Port > 65535 {
 		out.Port = 22
 	}
+	return &out
+}
+
+func cloneSidebarViewPrefs(in *SidebarViewPrefs) *SidebarViewPrefs {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.CollapsedCaptainIds != nil {
+		cp.CollapsedCaptainIds = cloneStringSlice(in.CollapsedCaptainIds)
+	} else {
+		cp.CollapsedCaptainIds = []string{}
+	}
+	return &cp
+}
+
+func normalizeSidebarViewPrefs(in *SidebarViewPrefs) *SidebarViewPrefs {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	mode := strings.ToLower(strings.TrimSpace(out.Mode))
+	if !IsValidSidebarViewMode(mode) {
+		mode = SidebarModeList
+	}
+	out.Mode = mode
+
+	density := strings.ToLower(strings.TrimSpace(out.Density))
+	if !IsValidSidebarDensity(density) {
+		density = SidebarDensityComfortable
+	}
+	out.Density = density
+
+	sortBy := strings.ToLower(strings.TrimSpace(out.SortBy))
+	if !IsValidCaptainSortBy(sortBy) {
+		sortBy = CaptainSortManual
+	}
+	out.SortBy = sortBy
+
+	groupBy := strings.ToLower(strings.TrimSpace(out.GroupBy))
+	if !IsValidCaptainGroupBy(groupBy) {
+		groupBy = CaptainGroupNone
+	}
+	out.GroupBy = groupBy
+
+	if out.WidthPx < 0 {
+		out.WidthPx = 0
+	}
+
+	collapsed := normalizeStringList(out.CollapsedCaptainIds)
+	if collapsed == nil {
+		collapsed = []string{}
+	}
+	out.CollapsedCaptainIds = collapsed
 	return &out
 }

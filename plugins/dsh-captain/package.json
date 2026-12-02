@@ -1,0 +1,30 @@
+{
+  "name": "dsh-captain",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native in-memory captain registry, crew_list/report_to_captain/crew_dispatch tools, real in-process crew spawning, and captain/* RPC projection for the agy-captain refactor.",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "files": [
+    "lib"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"fs.rmSync('lib',{recursive:true,force:true})\""
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0-alpha.1",
+    "@deepseek-ai/dsh-agent": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-subagent": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-tools": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.3-alpha.2"
+  }
+}

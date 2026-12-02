@@ -9,9 +9,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"agy-captain-desktop/internal/acp"
 	"agy-captain-desktop/internal/store"
@@ -21,10 +26,21 @@ import (
 const (
 	mcpProtocolVersion = "2025-11-25"
 	maxMCPBodyBytes    = 4 * 1024 * 1024
+
+	defaultWorktreeDiffMaxChars = 32000
+	minWorktreeDiffMaxChars     = 1000
+	maxWorktreeDiffMaxChars     = 120000
+
+	defaultGitInspectMaxCount = 10
+	minGitInspectMaxCount     = 1
+	maxGitInspectMaxCount     = 30
+	maxGitInspectOutputBytes  = 32768
+	gitInspectCommandTimeout  = 15 * time.Second
 )
 
 var (
 	errArchiveWorktreeDirty = errors.New("crew worktree has uncommitted changes")
+	errReviewAlreadyRunning = errors.New("该 Worktree 已有独立审查船员正在运行")
 )
 
 type mcpRPCRequest struct {
@@ -75,6 +91,7 @@ type dispatchTaskSpec struct {
 	Mode                   string   `json:"mode,omitempty"`
 	ExecutionTarget        string   `json:"executionTarget,omitempty"`
 	Skills                 []string `json:"skills,omitempty"`
+	ReviewKind             string   `json:"reviewKind,omitempty"`
 	ReviewTargetWorktreeID string   `json:"reviewTargetWorktreeId,omitempty"`
 	WorkspacePath          string   `json:"workspacePath,omitempty"`
 	AdditionalDirs         []string `json:"additionalDirs,omitempty"`
@@ -853,6 +870,26 @@ func (s *Server) validateDispatchModel(rawModel string, settings store.AppSettin
 	return "", fmt.Errorf("不支持的模型 %q：请从可用模型目录选择，或省略 model 参数以启用智能难度分档", rawModel)
 }
 
+func (s *Server) isWorktreeReviewActivelyRunning(wtID string) (store.WorktreeRecord, store.Jam, bool) {
+	id := strings.TrimSpace(wtID)
+	if id == "" || s == nil || s.store == nil {
+		return store.WorktreeRecord{}, store.Jam{}, false
+	}
+	wt, ok := s.store.GetWorktree(id)
+	if !ok || wt.ReviewStatus != store.WorktreeReviewRunning {
+		return store.WorktreeRecord{}, store.Jam{}, false
+	}
+	revID := strings.TrimSpace(wt.ReviewCrewID)
+	if revID == "" {
+		return store.WorktreeRecord{}, store.Jam{}, false
+	}
+	revJam, jOk := s.store.GetJam(revID)
+	if !jOk || (revJam.Status != store.JamStatusWorking && revJam.Status != store.JamStatusWaiting) {
+		return store.WorktreeRecord{}, store.Jam{}, false
+	}
+	return wt, revJam, true
+}
+
 // dispatchCrewTasks is shared by MCP dispatch_crew, RPC crew.dispatch, and ask.respond (dispatch_confirm).
 func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, reason string, bypassConfirm bool) (*dispatchOutcome, error) {
 	s.dispatchMu.Lock()
@@ -1030,6 +1067,11 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 
 		cleanSkills := normalizeCrewSkills(t.Skills)
 		reviewTargetWtID := strings.TrimSpace(t.ReviewTargetWorktreeID)
+		if reviewTargetWtID != "" {
+			if _, activeRev, running := s.isWorktreeReviewActivelyRunning(reviewTargetWtID); running {
+				return nil, fmt.Errorf("%w（%s 正在审查中），请等待当前审查完成或先停止该审查员", errReviewAlreadyRunning, firstNonEmptyString(activeRev.Code, activeRev.ID))
+			}
+		}
 
 		wsPath := s.resolveDispatchWorkspace(t.WorkspacePath, capJam, capMeta)
 		useWt := false
@@ -1274,6 +1316,27 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 			j.ActiveRunStartedAt = now
 		}); ok {
 			jam = workingJam
+		}
+		// Atomically bind WorktreeReviewRunning BEFORE unlocking and calling EnqueuePrompt so fast-failing
+		// reviewer turns never race with caller post-dispatch updates.
+		if wtID := strings.TrimSpace(jam.ReviewTargetWorktreeID); wtID != "" {
+			initSummary := fmt.Sprintf("正在由独立审查船员 %s 执行审查", jam.Code)
+			if rk := strings.TrimSpace(spec.ReviewKind); rk != "" {
+				initSummary = fmt.Sprintf("正在由独立审查船员 %s 执行 /%s 审查", jam.Code, rk)
+			}
+			if updatedWt, wtErr := s.store.UpdateWorktreeReview(wtID, store.WorktreeReviewRunning, jam.ID, initSummary); wtErr == nil {
+				replaced := false
+				for wi := range createdWorktrees {
+					if createdWorktrees[wi].ID == updatedWt.ID {
+						createdWorktrees[wi] = updatedWt
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					createdWorktrees = append(createdWorktrees, updatedWt)
+				}
+			}
 		}
 		card, _ := s.store.BuildThreadCard(jam.ID)
 
@@ -1647,21 +1710,44 @@ func (s *Server) archiveCrewJam(jamID string, discardWorktree bool, force bool) 
 		}
 	}
 
-	s.acpMgr.StopJam(jam.ID)
-	s.acpMgr.InvalidateSession(jam.ID)
+	if activeWt != nil {
+		s.acpMgr.ReleaseWorktreeSessions(*activeWt)
+	} else {
+		s.acpMgr.StopJam(jam.ID)
+		s.acpMgr.InvalidateSession(jam.ID)
+	}
 
 	var removedWorktreeIDs []string
+	var updatedWorktrees []store.WorktreeRecord
 	clearWtID := false
 	if activeWt != nil {
 		// Always clean up active worktree (whether clean or explicitly discarded/forced) so no orphan dirs/branches leak.
 		if err := worktree.Discard(activeWt); err != nil {
 			return store.Jam{}, "", fmt.Errorf("清理船员隔离 Worktree (%s) 失败: %w", activeWt.Branch, err)
 		}
+		if latestWt, ok := s.store.GetWorktree(activeWt.ID); ok {
+			activeWt.ReviewStatus = latestWt.ReviewStatus
+			activeWt.ReviewCrewID = latestWt.ReviewCrewID
+			activeWt.ReviewSummary = latestWt.ReviewSummary
+			activeWt.ReviewUpdatedAt = latestWt.ReviewUpdatedAt
+		}
+		if activeWt.ReviewStatus == store.WorktreeReviewRunning {
+			activeWt.ReviewStatus = store.WorktreeReviewNone
+			activeWt.ReviewCrewID = ""
+			activeWt.ReviewSummary = "编码船员已归档，独立审查已中止"
+			activeWt.ReviewUpdatedAt = nowISO()
+		}
 		if err := s.store.SaveWorktree(*activeWt); err != nil {
-			return store.Jam{}, "", fmt.Errorf("保存 Worktree 清理状态失败: %w", err)
+			return store.Jam{}, "", fmt.Errorf("保存 Worktree 清理状态失败: %v", err)
 		}
 		removedWorktreeIDs = append(removedWorktreeIDs, activeWt.ID)
 		clearWtID = true
+	}
+
+	if strings.TrimSpace(jam.ReviewTargetWorktreeID) != "" {
+		if resetWT, reset := s.acpMgr.resetRunningWorktreeReview(jam.ReviewTargetWorktreeID, jam.ID, "独立审查船员已归档，请重新发起审查"); reset {
+			updatedWorktrees = append(updatedWorktrees, resetWT)
+		}
 	}
 
 	settledAt := nowISO()
@@ -1696,6 +1782,7 @@ func (s *Server) archiveCrewJam(jamID string, discardWorktree bool, force bool) 
 	s.BroadcastStatePatch(store.StatePatch{
 		Jams:               []store.Jam{updatedJam},
 		Cards:              cards,
+		Worktrees:          updatedWorktrees,
 		RemovedWorktreeIDs: removedWorktreeIDs,
 	})
 	s.SyncTaskbar()
@@ -2318,6 +2405,31 @@ func crewMCPToolDefinitions() []mcpToolDef {
 				"required": []string{"title", "question"},
 			},
 		},
+		{
+			Name:        "worktree_diff",
+			Description: "只读获取当前船员关联 Worktree（优先目标被审 Worktree）或工作区 Git 仓库的完整变更 Diff 与文件清单；在只读 plan 模式下也可安全调用。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ignoreWhitespace": map[string]any{"type": "boolean", "description": "可选：是否忽略空白字符差异（默认 false）"},
+					"maxDiffChars":     map[string]any{"type": "integer", "description": "可选：返回 unifiedDiff 的最大字符数（默认 32000，限制在 1000..120000）"},
+				},
+			},
+		},
+		{
+			Name:        "git_inspect",
+			Description: "只读执行白名单 Git 巡检命令（status / log / diff / show），用于查看仓库状态、提交历史及指定提交或相对路径变更；在只读 plan 模式下也可安全调用。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":   map[string]any{"type": "string", "enum": []string{"status", "log", "diff", "show"}, "description": "必填：只读 Git 巡检动作（status / log / diff / show）"},
+					"rev":      map[string]any{"type": "string", "description": "可选（action=show 时必填）：提交哈希、分支/标签或范围（如 HEAD~1、main..HEAD），严禁以 '-' 开头"},
+					"path":     map[string]any{"type": "string", "description": "可选：工作区内相对路径，禁止绝对路径、'-' 开头或 '..' 逃逸"},
+					"maxCount": map[string]any{"type": "integer", "description": "可选（action=log 时生效）：最多返回的提交条数（默认 10，限制在 1..30）"},
+				},
+				"required": []string{"action"},
+			},
+		},
 	}
 }
 
@@ -2336,6 +2448,10 @@ func (s *Server) executeCrewMCPTool(crewJamID, toolName string, rawArgs json.Raw
 		return s.crewToolIssueUpdate(crewJam, rawArgs)
 	case "clarify_questions":
 		return s.crewToolClarifyQuestions(crewJam, rawArgs)
+	case "worktree_diff":
+		return s.crewToolWorktreeDiff(crewJam, rawArgs)
+	case "git_inspect":
+		return s.crewToolGitInspect(crewJam, rawArgs)
 	default:
 		return mcpToolError(fmt.Sprintf("船员无权调用或未知的 MCP 工具: %s", toolName))
 	}
@@ -2387,10 +2503,12 @@ func (s *Server) crewToolReportToCaptain(crew store.Jam, rawArgs json.RawMessage
 	var updatedWorktrees []store.WorktreeRecord
 	var reviewedWt *store.WorktreeRecord
 	if targetWtID := strings.TrimSpace(crew.ReviewTargetWorktreeID); targetWtID != "" && verdict != "" {
-		if wt, wtErr := s.store.UpdateWorktreeReview(targetWtID, verdict, crew.ID, shortSummary); wtErr == nil {
-			wtCopy := wt
-			reviewedWt = &wtCopy
-			updatedWorktrees = append(updatedWorktrees, wt)
+		if curWt, ok := s.store.GetWorktree(targetWtID); ok && (strings.TrimSpace(curWt.ReviewCrewID) == "" || strings.TrimSpace(curWt.ReviewCrewID) == crew.ID) {
+			if wt, wtErr := s.store.UpdateWorktreeReview(targetWtID, verdict, crew.ID, shortSummary); wtErr == nil {
+				wtCopy := wt
+				reviewedWt = &wtCopy
+				updatedWorktrees = append(updatedWorktrees, wt)
+			}
 		}
 	}
 
@@ -2643,5 +2761,398 @@ func (s *Server) crewToolClarifyQuestions(crew store.Jam, rawArgs json.RawMessag
 		"status": "awaiting_user_answer",
 		"askId":  ask.ID,
 		"ask":    ask,
+	})
+}
+
+type crewDiffFileSummary struct {
+	Path      string `json:"path"`
+	OldPath   string `json:"oldPath,omitempty"`
+	Status    string `json:"status"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	Binary    bool   `json:"binary,omitempty"`
+}
+
+func summarizeCrewDiffFiles(files []store.WorktreeDiffFile) []crewDiffFileSummary {
+	out := make([]crewDiffFileSummary, 0, len(files))
+	for _, f := range files {
+		out = append(out, crewDiffFileSummary{
+			Path:      f.Path,
+			OldPath:   f.OldPath,
+			Status:    f.Status,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+			Binary:    f.Binary,
+		})
+	}
+	return out
+}
+
+func clampInt(val, minVal, maxVal int) int {
+	if val < minVal {
+		return minVal
+	}
+	if val > maxVal {
+		return maxVal
+	}
+	return val
+}
+
+func truncateStringByRunes(s string, maxRunes int) (string, bool) {
+	if maxRunes <= 0 {
+		if s == "" {
+			return "", false
+		}
+		return "", true
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s, false
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i], true
+		}
+		count++
+	}
+	return s, false
+}
+
+func trimTrailingIncompleteUTF8(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	start := len(b) - 1
+	minIdx := len(b) - 4
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	for start >= minIdx && (b[start]&0xC0) == 0x80 {
+		start--
+	}
+	if start >= minIdx && (b[start]&0x80) != 0 && !utf8.FullRune(b[start:]) {
+		return b[:start]
+	}
+	return b
+}
+
+type limitedCaptureBuffer struct {
+	limit     int
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (b *limitedCaptureBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		n := len(p)
+		if n > rem {
+			n = rem
+			b.truncated = true
+		}
+		b.buf.Write(p[:n])
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (s *Server) resolveCrewTargetWorktreeAndDir(crew store.Jam) (*store.WorktreeRecord, string, error) {
+	if reviewTargetID := strings.TrimSpace(crew.ReviewTargetWorktreeID); reviewTargetID != "" {
+		wt, ok := s.store.GetWorktree(reviewTargetID)
+		if !ok {
+			return nil, "", fmt.Errorf("未找到目标 Worktree 记录: %s", reviewTargetID)
+		}
+		return &wt, wt.WtPath, nil
+	}
+	if wtID := strings.TrimSpace(crew.WorktreeID); wtID != "" {
+		wt, ok := s.store.GetWorktree(wtID)
+		if !ok {
+			return nil, "", fmt.Errorf("未找到关联 Worktree 记录: %s", wtID)
+		}
+		return &wt, wt.WtPath, nil
+	}
+	wsDir := strings.TrimSpace(crew.WorkspacePath)
+	if wsDir == "" {
+		return nil, "", errors.New("当前船员未绑定 Worktree 或工作区目录")
+	}
+	return nil, wsDir, nil
+}
+
+func (s *Server) crewToolWorktreeDiff(crew store.Jam, rawArgs json.RawMessage) mcpCallToolResult {
+	var args struct {
+		IgnoreWhitespace bool `json:"ignoreWhitespace"`
+		MaxDiffChars     *int `json:"maxDiffChars"`
+	}
+	if err := decodeMCPArgs(rawArgs, &args); err != nil {
+		return mcpToolError(fmt.Sprintf("worktree_diff 参数解析失败: %v", err))
+	}
+
+	maxDiffChars := defaultWorktreeDiffMaxChars
+	if args.MaxDiffChars != nil {
+		maxDiffChars = clampInt(*args.MaxDiffChars, minWorktreeDiffMaxChars, maxWorktreeDiffMaxChars)
+	}
+
+	wt, targetDir, err := s.resolveCrewTargetWorktreeAndDir(crew)
+	if err != nil {
+		return mcpToolError(err.Error())
+	}
+
+	var (
+		worktreeID     string
+		repoRoot       string
+		branch         string
+		baseRef        string
+		rawFiles       []store.WorktreeDiffFile
+		totalAdditions int
+		totalDeletions int
+		unifiedDiff    string
+		hasConflicts   bool
+		conflictFiles  []string
+	)
+
+	if wt != nil {
+		diff, diffErr := worktree.Diff(wt, args.IgnoreWhitespace)
+		if diffErr != nil {
+			return mcpToolError(fmt.Sprintf("计算 Worktree Diff 失败: %v", diffErr))
+		}
+		worktreeID = wt.ID
+		branch = diff.Branch
+		baseRef = diff.BaseRef
+		rawFiles = diff.Files
+		totalAdditions = diff.TotalAdditions
+		totalDeletions = diff.TotalDeletions
+		unifiedDiff = diff.UnifiedDiff
+		hasConflicts = diff.HasConflicts
+		conflictFiles = diff.ConflictFiles
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), gitInspectCommandTimeout)
+		defer cancel()
+		repoDiff, diffErr := worktree.GetRepoDiff(ctx, targetDir, args.IgnoreWhitespace)
+		if diffErr != nil {
+			return mcpToolError(fmt.Sprintf("计算仓库 Diff 失败: %v", diffErr))
+		}
+		repoRoot = repoDiff.RepoRoot
+		branch = repoDiff.Branch
+		baseRef = repoDiff.BaseRef
+		rawFiles = repoDiff.Files
+		totalAdditions = repoDiff.TotalAdditions
+		totalDeletions = repoDiff.TotalDeletions
+		unifiedDiff = repoDiff.UnifiedDiff
+	}
+
+	truncatedDiff, truncated := truncateStringByRunes(unifiedDiff, maxDiffChars)
+	res := map[string]any{
+		"ok":             true,
+		"worktreeId":     worktreeID,
+		"branch":         branch,
+		"baseRef":        baseRef,
+		"files":          summarizeCrewDiffFiles(rawFiles),
+		"totalAdditions": totalAdditions,
+		"totalDeletions": totalDeletions,
+		"unifiedDiff":    truncatedDiff,
+		"truncated":      truncated,
+	}
+	if repoRoot != "" {
+		res["repoRoot"] = repoRoot
+	}
+	if hasConflicts {
+		res["hasConflicts"] = true
+		res["conflictFiles"] = conflictFiles
+	}
+	return mcpToolSuccess(res)
+}
+
+func validateGitInspectRev(raw string) (string, error) {
+	rev := strings.TrimSpace(raw)
+	if rev == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(rev, "-") {
+		return "", fmt.Errorf("非法的 rev 参数（禁止以 '-' 开头）: %q", raw)
+	}
+	if strings.HasPrefix(rev, ":") || strings.HasPrefix(rev, "/") || strings.HasPrefix(rev, "..") || strings.HasSuffix(rev, "..") || filepath.VolumeName(rev) != "" {
+		return "", fmt.Errorf("非法的 rev 参数: %q", raw)
+	}
+	if strings.Contains(rev, ":/") || strings.Contains(rev, "../") || strings.Contains(rev, `..\`) || strings.Contains(rev, "/..") || strings.Contains(rev, `\..`) || strings.Contains(rev, "....") {
+		return "", fmt.Errorf("非法的 rev 参数（包含路径穿越或无效范围语法）: %q", raw)
+	}
+	for _, r := range rev {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("非法的 rev 参数（禁止包含空白或控制字符）: %q", raw)
+		}
+		switch r {
+		case '\\', '$', '`', ';', '|', '&', '<', '>', '(', ')', '"', '\'', '*', '?', '[', ']':
+			return "", fmt.Errorf("非法的 rev 参数（包含禁止字符 %q）: %q", r, raw)
+		}
+	}
+	return rev, nil
+}
+
+func validateGitInspectPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("非法的 path 参数（包含控制字符）: %q", raw)
+		}
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, ":") {
+		return "", fmt.Errorf("非法的 path 参数（禁止以 '-' 或 ':' 开头）: %q", raw)
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) || filepath.VolumeName(trimmed) != "" {
+		return "", fmt.Errorf("非法的 path 参数（禁止绝对路径）: %q", raw)
+	}
+	osCleaned := filepath.Clean(filepath.FromSlash(trimmed))
+	slashCleaned := path.Clean(strings.ReplaceAll(trimmed, `\`, "/"))
+	if osCleaned == ".." || strings.HasPrefix(osCleaned, ".."+string(filepath.Separator)) ||
+		slashCleaned == ".." || strings.HasPrefix(slashCleaned, "../") {
+		return "", fmt.Errorf("非法的 path 参数（禁止路径穿越）: %q", raw)
+	}
+	if strings.HasPrefix(slashCleaned, "-") || strings.HasPrefix(slashCleaned, ":") {
+		return "", fmt.Errorf("非法的 path 参数（规范化后禁止以 '-' 或 ':' 开头）: %q", raw)
+	}
+	if filepath.IsAbs(osCleaned) || filepath.VolumeName(osCleaned) != "" {
+		return "", fmt.Errorf("非法的 path 参数（规范化后为绝对路径）: %q", raw)
+	}
+	return slashCleaned, nil
+}
+
+func (s *Server) crewToolGitInspect(crew store.Jam, rawArgs json.RawMessage) mcpCallToolResult {
+	var args struct {
+		Action   string `json:"action"`
+		Rev      string `json:"rev"`
+		Path     string `json:"path"`
+		MaxCount *int   `json:"maxCount"`
+	}
+	if err := decodeMCPArgs(rawArgs, &args); err != nil {
+		return mcpToolError(fmt.Sprintf("git_inspect 参数解析失败: %v", err))
+	}
+
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	rev, err := validateGitInspectRev(args.Rev)
+	if err != nil {
+		return mcpToolError(err.Error())
+	}
+	cleanPath, err := validateGitInspectPath(args.Path)
+	if err != nil {
+		return mcpToolError(err.Error())
+	}
+
+	maxCount := defaultGitInspectMaxCount
+	if args.MaxCount != nil {
+		maxCount = clampInt(*args.MaxCount, minGitInspectMaxCount, maxGitInspectMaxCount)
+	}
+
+	gitArgs := []string{"-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "color.ui=false"}
+	switch action {
+	case "status":
+		if rev != "" {
+			return mcpToolError("git_inspect 当 action=status 时不支持 rev 参数")
+		}
+		gitArgs = append(gitArgs, "status", "--short", "--branch")
+		if cleanPath != "" {
+			gitArgs = append(gitArgs, "--", cleanPath)
+		}
+	case "log":
+		gitArgs = append(gitArgs, "log", "--oneline", "-n", strconv.Itoa(maxCount))
+		if rev != "" {
+			gitArgs = append(gitArgs, rev)
+		}
+		if cleanPath != "" {
+			gitArgs = append(gitArgs, "--", cleanPath)
+		}
+	case "diff":
+		gitArgs = append(gitArgs, "diff")
+		if rev != "" {
+			gitArgs = append(gitArgs, rev)
+		}
+		if cleanPath != "" {
+			gitArgs = append(gitArgs, "--", cleanPath)
+		}
+	case "show":
+		if rev == "" {
+			return mcpToolError("git_inspect 当 action=show 时必须提供 rev 参数")
+		}
+		gitArgs = append(gitArgs, "show", "--stat", "--patch", rev)
+		if cleanPath != "" {
+			gitArgs = append(gitArgs, "--", cleanPath)
+		}
+	default:
+		return mcpToolError(fmt.Sprintf("非法的 git_inspect action: %q（仅支持 status / log / diff / show）", args.Action))
+	}
+
+	_, targetDir, err := s.resolveCrewTargetWorktreeAndDir(crew)
+	if err != nil {
+		return mcpToolError(err.Error())
+	}
+	absDir, err := filepath.Abs(targetDir)
+	if err != nil {
+		return mcpToolError(fmt.Sprintf("解析目标目录失败: %v", err))
+	}
+	absDir = filepath.Clean(absDir)
+	info, err := os.Stat(absDir)
+	if err != nil || !info.IsDir() {
+		return mcpToolError(fmt.Sprintf("目标目录不存在: %s", absDir))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), gitInspectCommandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", gitArgs...)
+	cmd.Dir = absDir
+	applyHideWindow(cmd)
+
+	stdoutBuf := &limitedCaptureBuffer{limit: maxGitInspectOutputBytes}
+	stderrBuf := &limitedCaptureBuffer{limit: maxGitInspectOutputBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	runErr := cmd.Run()
+	if runErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return mcpToolError("git_inspect 命令执行超时（15s）")
+		}
+		errMsg := strings.TrimSpace(stderrBuf.buf.String())
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(stdoutBuf.buf.String())
+		}
+		if errMsg == "" {
+			errMsg = runErr.Error()
+		}
+		return mcpToolError(fmt.Sprintf("git %s 执行失败: %s", action, errMsg))
+	}
+
+	outBytes := append([]byte(nil), stdoutBuf.buf.Bytes()...)
+	stderrBytes := stderrBuf.buf.Bytes()
+	truncated := stdoutBuf.truncated || stderrBuf.truncated
+	if len(stderrBytes) > 0 {
+		if len(outBytes) > 0 && outBytes[len(outBytes)-1] != '\n' {
+			outBytes = append(outBytes, '\n')
+		}
+		outBytes = append(outBytes, stderrBytes...)
+	}
+	if len(outBytes) > maxGitInspectOutputBytes {
+		outBytes = outBytes[:maxGitInspectOutputBytes]
+		truncated = true
+	}
+	if truncated {
+		outBytes = trimTrailingIncompleteUTF8(outBytes)
+	}
+
+	return mcpToolSuccess(map[string]any{
+		"ok":        true,
+		"action":    action,
+		"dir":       absDir,
+		"output":    string(outBytes),
+		"truncated": truncated,
 	})
 }

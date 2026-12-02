@@ -97,6 +97,9 @@ type Client struct {
 
 	mu           sync.Mutex
 	runtime      PiRuntimeInfo
+	hostInfo     PiHostRuntimeInfo
+	host         *Host
+	useHost      bool
 	tempAgentDir string
 	extPath      string
 	permModeFile string
@@ -140,6 +143,13 @@ type Client struct {
 
 // NewClient constructs a Pi RPC-backed client compatible with ACPManager's ACPClient interface.
 func NewClient(cfg Config, opts acp.ClientOptions) *Client {
+	return NewClientWithHost(cfg, opts, nil)
+}
+
+// NewClientWithHost constructs a Pi client backed by a shared persistent Host process when
+// available (or SharedHost() if host is nil), falling back to standalone subprocess mode when
+// PI_BIN_PATH or PI_HOST_DISABLED=1 is configured.
+func NewClientWithHost(cfg Config, opts acp.ClientOptions, host *Host) *Client {
 	if cfg.ContextWindow <= 0 {
 		cfg.ContextWindow = defaultContextWindow
 	}
@@ -147,9 +157,20 @@ func NewClient(cfg Config, opts acp.ClientOptions) *Client {
 	if cfg.SupportsThinking {
 		defaultThinking = "medium"
 	}
+	hostInfo := DetectPiHostRuntime()
+	useHost := hostInfo.Available
+	if useHost && host == nil {
+		host = SharedHost()
+	}
+	if !useHost {
+		host = nil
+	}
 	c := &Client{
 		cfg:          cfg,
 		opts:         opts,
+		host:         host,
+		hostInfo:     hostInfo,
+		useHost:      useHost,
 		mode:         "default",
 		thoughtLevel: defaultThinking,
 		pending:      make(map[string]chan piRPCResponse),
@@ -159,7 +180,16 @@ func NewClient(cfg Config, opts acp.ClientOptions) *Client {
 	return c
 }
 
-// Start validates the Pi runtime and initializes the isolated PI_CODING_AGENT_DIR workspace.
+// HostPID returns the OS PID of the backing persistent Host process, or 0 in subprocess mode.
+func (c *Client) HostPID() int {
+	if c == nil || !c.useHost || c.host == nil {
+		return 0
+	}
+	return c.host.PID()
+}
+
+// Start validates the Pi runtime and initializes the isolated PI_CODING_AGENT_DIR workspace
+// (or lightweight session directory binding when backed by the persistent multi-session Host).
 func (c *Client) Start(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -175,11 +205,6 @@ func (c *Client) Start(ctx context.Context) error {
 		return errors.New("piagent client already started")
 	}
 
-	rt := DetectPiRuntime()
-	if !rt.Available {
-		return errors.New("未检测到可用的 Pi 运行时（请确认已安装 node 及 @mariozechner/pi-coding-agent，或在 PATH 中提供 pi）")
-	}
-
 	if strings.TrimSpace(c.cfg.BaseURL) == "" {
 		return errors.New("自定义模型 BaseURL 不能为空")
 	}
@@ -188,6 +213,23 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 	if normalizeProtocol(c.cfg.Protocol) == "" {
 		return fmt.Errorf("不支持的模型协议：%s", c.cfg.Protocol)
+	}
+
+	if c.useHost && c.host != nil {
+		sessionsDir, ownSessions, err := c.resolveOrCreateSessionsDir("")
+		if err != nil {
+			return err
+		}
+		c.sessionsDir = sessionsDir
+		c.ownSessions = ownSessions
+		c.started = true
+		c.startUpdateDispatcher()
+		return nil
+	}
+
+	rt := DetectPiRuntime()
+	if !rt.Available {
+		return errors.New("未检测到可用的 Pi 运行时（请确认已安装 node 及 @mariozechner/pi-coding-agent，或在 PATH 中提供 pi）")
 	}
 
 	tempDir, err := os.MkdirTemp("", "agy-pi-agent-*")
@@ -216,15 +258,10 @@ func (c *Client) Start(ctx context.Context) error {
 		return fmt.Errorf("写入权限模式文件失败：%w", err)
 	}
 
-	sessionsDir := strings.TrimSpace(os.Getenv("PI_SESSIONS_DIR"))
-	ownSessions := false
-	if sessionsDir == "" {
-		sessionsDir = filepath.Join(tempDir, "sessions")
-		ownSessions = true
-	}
-	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
+	sessionsDir, ownSessions, err := c.resolveOrCreateSessionsDir(filepath.Join(tempDir, "sessions"))
+	if err != nil {
 		cleanupOnErr()
-		return fmt.Errorf("创建 Pi 会话目录失败：%w", err)
+		return err
 	}
 
 	c.runtime = rt
@@ -237,6 +274,34 @@ func (c *Client) Start(ctx context.Context) error {
 
 	c.startUpdateDispatcher()
 	return nil
+}
+
+func (c *Client) resolveOrCreateSessionsDir(fallback string) (string, bool, error) {
+	sessionsDir := strings.TrimSpace(os.Getenv("PI_SESSIONS_DIR"))
+	if sessionsDir == "" {
+		sessionsDir = strings.TrimSpace(c.cfg.SessionsDir)
+	}
+	ownSessions := false
+	if sessionsDir == "" {
+		if fallback != "" {
+			sessionsDir = fallback
+			ownSessions = true
+		} else {
+			tmpSess, err := os.MkdirTemp("", "agy-pi-sess-*")
+			if err != nil {
+				return "", false, fmt.Errorf("创建 Pi 会话目录失败：%w", err)
+			}
+			sessionsDir = tmpSess
+			ownSessions = true
+		}
+	}
+	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
+		if ownSessions && fallback == "" {
+			_ = os.RemoveAll(sessionsDir)
+		}
+		return "", false, fmt.Errorf("创建 Pi 会话目录失败：%w", err)
+	}
+	return sessionsDir, ownSessions, nil
 }
 
 func (c *Client) writeModelsJSON(agentDir string) error {
@@ -320,6 +385,9 @@ func (c *Client) Initialize(ctx context.Context) (*acp.InitializeResult, error) 
 	started := c.started
 	closed := c.closed
 	version := c.runtime.Version
+	if c.useHost && c.hostInfo.Version != "" {
+		version = c.hostInfo.Version
+	}
 	c.mu.Unlock()
 
 	if closed {
@@ -390,13 +458,8 @@ func (c *Client) launchSession(ctx context.Context, sessionID string, opts acp.S
 		c.mu.Unlock()
 		return nil, errors.New("piagent client not started")
 	}
-	rt := c.runtime
-	tempDir := c.tempAgentDir
-	extPath := c.extPath
-	permModeFile := c.permModeFile
+	useHost := c.useHost && c.host != nil
 	sessionsDir := c.sessionsDir
-	currentMode := c.mode
-	currentThinking := c.thoughtLevel
 	c.mu.Unlock()
 
 	trimmedID := strings.TrimSpace(sessionID)
@@ -410,10 +473,137 @@ func (c *Client) launchSession(ctx context.Context, sessionID string, opts acp.S
 		}
 	}
 
+	if useHost {
+		return c.launchHostSession(ctx, trimmedID, sessionFile, sessionsDir, opts, mustExist)
+	}
+	return c.launchSubprocessSession(ctx, trimmedID, sessionFile, sessionsDir, opts)
+}
+
+func (c *Client) launchHostSession(ctx context.Context, trimmedID, sessionFile, sessionsDir string, opts acp.SessionOptions, mustExist bool) (*acp.SessionNewResult, error) {
+	c.mu.Lock()
+	prevSID := c.sessionID
+	host := c.host
+	currentMode := c.mode
+	currentThinking := c.thoughtLevel
+	c.mu.Unlock()
+
+	if prevSID != "" {
+		c.disposeHostSession(prevSID)
+	}
+
+	initCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		initCtx, cancel = context.WithTimeout(ctx, defaultRPCInitTimeout)
+		defer cancel()
+	}
+
+	if err := host.EnsureRunning(initCtx); err != nil {
+		return nil, fmt.Errorf("启动 Pi Host 失败：%w", err)
+	}
+
+	host.RegisterSession(trimmedID, c)
+
+	var skillDirs []string
+	if pstackSkillsDir := detectPstackSkillsDir(); pstackSkillsDir != "" {
+		skillDirs = []string{pstackSkillsDir}
+	}
+
+	mcpServers := opts.MCPServers
+	if mcpServers == nil {
+		mcpServers = []acp.MCPServerConfig{}
+	}
+
+	apiKeyVal := strings.TrimSpace(c.cfg.APIKey)
+	if apiKeyVal == "" {
+		apiKeyVal = "dummy-key"
+	}
+	ctxWindow := c.cfg.ContextWindow
+	if ctxWindow <= 0 {
+		ctxWindow = defaultContextWindow
+	}
+
+	cmdPayload := map[string]any{
+		"type":               "create_session",
+		"sessionId":          trimmedID,
+		"sessionFile":        sessionFile,
+		"sessionsDir":        sessionsDir,
+		"cwd":                strings.TrimSpace(opts.Cwd),
+		"mustExist":          mustExist,
+		"thinkingLevel":      currentThinking,
+		"permissionMode":     currentMode,
+		"systemPromptAppend": strings.TrimSpace(opts.SystemPromptAppend),
+		"mcpServers":         mcpServers,
+		"skillDirs":          skillDirs,
+		"model": map[string]any{
+			"name":             strings.TrimSpace(c.cfg.Name),
+			"protocol":         normalizeProtocol(c.cfg.Protocol),
+			"baseUrl":          strings.TrimSpace(c.cfg.BaseURL),
+			"apiKey":           apiKeyVal,
+			"modelId":          strings.TrimSpace(c.cfg.ModelID),
+			"contextWindow":    ctxWindow,
+			"supportsThinking": c.cfg.SupportsThinking,
+		},
+	}
+
+	resp, err := host.SendCommand(initCtx, cmdPayload)
+	if err != nil {
+		host.UnregisterSession(trimmedID, c)
+		return nil, fmt.Errorf("Pi RPC 初始化握手失败：%w", err)
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.disposeHostSession(trimmedID)
+		return nil, errors.New("piagent client already closed")
+	}
+	c.sessionID = trimmedID
+	c.sessionFile = sessionFile
+	c.cwd = strings.TrimSpace(opts.Cwd)
+	c.mu.Unlock()
+
+	if len(bytes.TrimSpace(resp.Data)) > 0 {
+		var state struct {
+			SessionFile   string `json:"sessionFile"`
+			ThinkingLevel string `json:"thinkingLevel"`
+		}
+		if json.Unmarshal(resp.Data, &state) == nil {
+			c.mu.Lock()
+			if strings.TrimSpace(state.SessionFile) != "" {
+				c.sessionFile = strings.TrimSpace(state.SessionFile)
+			}
+			if strings.TrimSpace(state.ThinkingLevel) != "" {
+				c.thoughtLevel = strings.TrimSpace(state.ThinkingLevel)
+			}
+			c.mu.Unlock()
+		}
+	}
+
+	if err := c.FlushUpdates(initCtx); err != nil {
+		return nil, err
+	}
+
+	return &acp.SessionNewResult{
+		SessionID:     trimmedID,
+		ConfigOptions: c.buildConfigOptions(),
+	}, nil
+}
+
+func (c *Client) launchSubprocessSession(ctx context.Context, trimmedID, sessionFile, sessionsDir string, opts acp.SessionOptions) (*acp.SessionNewResult, error) {
+	c.mu.Lock()
+	rt := c.runtime
+	tempDir := c.tempAgentDir
+	extPath := c.extPath
+	permModeFile := c.permModeFile
+	currentMode := c.mode
+	currentThinking := c.thoughtLevel
+	c.mu.Unlock()
+
 	// If an older Pi subprocess is already running on this Client, stop it cleanly first.
 	c.stopProcess(false)
 
-	args := make([]string, 0, 20)
+	args := make([]string, 0, 24)
 	args = append(args, rt.Args...)
 	args = append(args,
 		"--mode", "rpc",
@@ -421,6 +611,8 @@ func (c *Client) launchSession(ctx context.Context, sessionID string, opts acp.S
 		"--model", strings.TrimSpace(c.cfg.ModelID),
 		"--session", sessionFile,
 		"--no-extensions",
+		"--no-themes",
+		"--no-prompt-templates",
 		"-e", extPath,
 		"--offline",
 	)
@@ -563,8 +755,25 @@ func (c *Client) launchSession(ctx context.Context, sessionID string, opts acp.S
 	}, nil
 }
 
-// CloseSession terminates the active Pi subprocess while keeping the persisted session file on disk.
+// CloseSession terminates the active Pi session while keeping the persisted session file on disk.
 func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
+	c.mu.Lock()
+	useHost := c.useHost && c.host != nil
+	activeSID := c.sessionID
+	c.mu.Unlock()
+
+	if useHost {
+		sid := strings.TrimSpace(sessionID)
+		if sid == "" {
+			sid = activeSID
+		}
+		c.disposeHostSession(sid)
+		if ctx != nil {
+			_ = c.FlushUpdates(ctx)
+		}
+		return nil
+	}
+
 	c.stopProcess(false)
 	if ctx != nil {
 		_ = c.FlushUpdates(ctx)
@@ -626,14 +835,19 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 	case "thought_level", "thinking_level":
 		level := mapThoughtLevel(val, c.cfg.SupportsThinking)
 		c.mu.Lock()
-		hasProc := c.stdin != nil && !c.closed
+		hasActive := !c.closed && ((c.useHost && c.host != nil && c.sessionID != "") || (!c.useHost && c.stdin != nil))
+		sid := c.sessionID
 		c.thoughtLevel = level
 		c.mu.Unlock()
-		if hasProc {
-			if _, err := c.sendCommand(ctx, map[string]any{
+		if hasActive {
+			cmd := map[string]any{
 				"type":  "set_thinking_level",
 				"level": level,
-			}); err != nil {
+			}
+			if sid != "" {
+				cmd["sessionId"] = sid
+			}
+			if _, err := c.sendSessionCommand(ctx, cmd); err != nil {
 				return nil, fmt.Errorf("切换 Pi 思考深度失败：%w", err)
 			}
 		}
@@ -642,9 +856,20 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 		normMode := normalizePermissionMode(val)
 		c.mu.Lock()
 		c.mode = normMode
+		useHost := c.useHost && c.host != nil
+		hasHostSess := useHost && !c.closed && c.sessionID != ""
+		sid := c.sessionID
 		modeFile := c.permModeFile
 		c.mu.Unlock()
-		if modeFile != "" {
+		if hasHostSess {
+			if _, err := c.sendSessionCommand(ctx, map[string]any{
+				"type":      "set_permission_mode",
+				"sessionId": sid,
+				"mode":      normMode,
+			}); err != nil {
+				return nil, fmt.Errorf("同步 Pi 权限模式失败：%w", err)
+			}
+		} else if !useHost && modeFile != "" {
 			if err := writeFileAtomic(modeFile, []byte(normMode)); err != nil {
 				return nil, fmt.Errorf("同步 Pi 权限模式失败：%w", err)
 			}
@@ -681,7 +906,8 @@ func (c *Client) PromptBlocks(ctx context.Context, sessionID string, blocks []ac
 		c.mu.Unlock()
 		return nil, errors.New("piagent client already closed")
 	}
-	if c.stdin == nil {
+	hasSession := (c.useHost && c.host != nil && c.sessionID != "") || (!c.useHost && c.stdin != nil)
+	if !hasSession {
 		c.mu.Unlock()
 		return nil, errors.New("piagent 会话尚未启动，请先调用 NewSessionWithOptions")
 	}
@@ -719,14 +945,15 @@ func (c *Client) PromptBlocks(ctx context.Context, sessionID string, blocks []ac
 	}()
 
 	cmdPayload := map[string]any{
-		"type":    "prompt",
-		"message": message,
+		"type":      "prompt",
+		"sessionId": activeSessionID,
+		"message":   message,
 	}
 	if len(images) > 0 {
 		cmdPayload["images"] = images
 	}
 
-	if _, err := c.sendCommand(ctx, cmdPayload); err != nil {
+	if _, err := c.sendSessionCommand(ctx, cmdPayload); err != nil {
 		turn.finish("cancelled", err.Error(), nil)
 		return nil, err
 	}
@@ -788,9 +1015,17 @@ func (c *Client) Cancel(sessionID string) error {
 
 	c.cancelAllPendingPermissions()
 
-	return c.writeJSONLine(map[string]any{
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = c.currentSessionID()
+	}
+	cmd := map[string]any{
 		"type": "abort",
-	})
+	}
+	if sid != "" {
+		cmd["sessionId"] = sid
+	}
+	return c.writeSessionJSONLine(cmd)
 }
 
 // CancelAndWait cancels the active turn, waits for it to settle, and drains queued updates.
@@ -841,11 +1076,13 @@ func (c *Client) RespondPermission(rawID json.RawMessage, optionID string, cance
 		}
 	}
 
+	sid := c.currentSessionID()
 	var resp map[string]any
 	if cancelled {
 		resp = map[string]any{
 			"type":      "extension_ui_response",
 			"id":        uiID,
+			"uiId":      uiID,
 			"cancelled": true,
 		}
 	} else if method == "confirm" {
@@ -853,6 +1090,7 @@ func (c *Client) RespondPermission(rawID json.RawMessage, optionID string, cance
 		resp = map[string]any{
 			"type":      "extension_ui_response",
 			"id":        uiID,
+			"uiId":      uiID,
 			"confirmed": confirmed,
 		}
 	} else {
@@ -860,10 +1098,14 @@ func (c *Client) RespondPermission(rawID json.RawMessage, optionID string, cance
 		resp = map[string]any{
 			"type":  "extension_ui_response",
 			"id":    uiID,
+			"uiId":  uiID,
 			"value": val,
 		}
 	}
-	return c.writeJSONLine(resp)
+	if sid != "" {
+		resp["sessionId"] = sid
+	}
+	return c.writeSessionJSONLine(resp)
 }
 
 // FlushUpdates blocks until all session updates queued prior to this call have been delivered to OnUpdate.
@@ -889,8 +1131,8 @@ func (c *Client) FlushUpdates(ctx context.Context) error {
 	}
 }
 
-// Close safely terminates the Pi subprocess tree (with timeouts so it never hangs),
-// drains goroutines, and removes the isolated temporary PI_CODING_AGENT_DIR.
+// Close safely terminates the Pi session (disposing from shared Host or terminating subprocess)
+// and removes any client-owned temporary directories.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -898,11 +1140,22 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	useHost := c.useHost && c.host != nil
+	sid := c.sessionID
 	tempDir := c.tempAgentDir
+	sessionsDir := c.sessionsDir
+	ownSessions := c.ownSessions
 	c.tempAgentDir = ""
 	c.mu.Unlock()
 
-	c.stopProcess(true)
+	if useHost {
+		c.cancelAllPendingPermissions()
+		c.failAllPending(errors.New("piagent client closed"))
+		c.failActiveTurn(errors.New("piagent client closed"))
+		c.disposeHostSession(sid)
+	} else {
+		c.stopProcess(true)
+	}
 
 	c.updateMu.Lock()
 	if c.updateStarted {
@@ -915,7 +1168,70 @@ func (c *Client) Close() error {
 	if tempDir != "" {
 		_ = os.RemoveAll(tempDir)
 	}
+	if ownSessions && sessionsDir != "" && (tempDir == "" || !strings.EqualFold(filepath.Dir(sessionsDir), tempDir)) {
+		_ = os.RemoveAll(sessionsDir)
+	}
 	return nil
+}
+
+func (c *Client) sendSessionCommand(ctx context.Context, cmd map[string]any) (piRPCResponse, error) {
+	c.mu.Lock()
+	useHost := c.useHost && c.host != nil
+	host := c.host
+	c.mu.Unlock()
+	if useHost {
+		return host.SendCommand(ctx, cmd)
+	}
+	return c.sendCommand(ctx, cmd)
+}
+
+func (c *Client) writeSessionJSONLine(v any) error {
+	c.mu.Lock()
+	useHost := c.useHost && c.host != nil
+	host := c.host
+	c.mu.Unlock()
+	if useHost {
+		return host.WriteRaw(v)
+	}
+	return c.writeJSONLine(v)
+}
+
+func (c *Client) disposeHostSession(sessionID string) {
+	c.mu.Lock()
+	host := c.host
+	if sessionID == "" {
+		sessionID = c.sessionID
+	}
+	if sessionID != "" && c.sessionID == sessionID {
+		c.sessionID = ""
+	}
+	c.mu.Unlock()
+
+	if host == nil || sessionID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCloseGraceTimeout)
+	_, _ = host.SendCommand(ctx, map[string]any{
+		"type":      "dispose_session",
+		"sessionId": sessionID,
+	})
+	cancel()
+	host.UnregisterSession(sessionID, c)
+}
+
+func (c *Client) handleHostCrash(err error) {
+	c.cancelAllPendingPermissions()
+	c.failAllPending(err)
+	c.failActiveTurn(err)
+
+	c.mu.Lock()
+	closed := c.closed
+	c.sessionID = ""
+	c.mu.Unlock()
+
+	if !closed && c.opts.OnExit != nil {
+		c.opts.OnExit(err)
+	}
 }
 
 func (c *Client) stopProcess(closingClient bool) {
@@ -936,29 +1252,7 @@ func (c *Client) stopProcess(closingClient bool) {
 		_ = stdin.Close()
 	}
 
-	if cmd != nil {
-		waitCh := make(chan error, 1)
-		go func() {
-			waitCh <- cmd.Wait()
-		}()
-
-		select {
-		case <-waitCh:
-		case <-time.After(defaultCloseGraceTimeout):
-			killProcessTree(cmd)
-			select {
-			case <-waitCh:
-			case <-time.After(defaultKillWaitTimeout):
-			}
-		}
-	}
-
-	if procDone != nil {
-		select {
-		case <-procDone:
-		case <-time.After(defaultKillWaitTimeout):
-		}
-	}
+	waitCmdProcess(cmd, procDone, defaultCloseGraceTimeout, defaultKillWaitTimeout)
 	c.procWG.Wait()
 
 	if closingClient {
@@ -1556,12 +1850,18 @@ func (c *Client) cancelAllPendingPermissions() {
 	}
 	c.permMu.Unlock()
 
+	sid := c.currentSessionID()
 	for _, item := range items {
-		_ = c.writeJSONLine(map[string]any{
+		resp := map[string]any{
 			"type":      "extension_ui_response",
 			"id":        item.id,
+			"uiId":      item.id,
 			"cancelled": true,
-		})
+		}
+		if sid != "" {
+			resp["sessionId"] = sid
+		}
+		_ = c.writeSessionJSONLine(resp)
 	}
 }
 

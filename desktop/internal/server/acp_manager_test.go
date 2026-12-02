@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,9 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"agy-captain-desktop/internal/acp"
 	"agy-captain-desktop/internal/piagent"
 	"agy-captain-desktop/internal/store"
+	"agy-captain-desktop/internal/worktree"
 )
 
 type recordedDelta struct {
@@ -136,6 +140,7 @@ type richMockACPClient struct {
 	permResponses      []mockPermResp
 	closed             bool
 
+	onStart          func(ctx context.Context, c *richMockACPClient) error
 	onNewSession     func(ctx context.Context, c *richMockACPClient, opts acp.SessionOptions) (*acp.SessionNewResult, error)
 	onResumeSession  func(ctx context.Context, c *richMockACPClient, sessionID string, opts acp.SessionOptions) (*acp.SessionNewResult, error)
 	onSetConfig      func(ctx context.Context, c *richMockACPClient, sessionID, configID, value string) (*acp.SetConfigOptionResult, error)
@@ -146,7 +151,15 @@ type richMockACPClient struct {
 	defaultCfgOption []acp.ConfigOption
 }
 
-func (c *richMockACPClient) Start(ctx context.Context) error { return nil }
+func (c *richMockACPClient) Start(ctx context.Context) error {
+	c.mu.Lock()
+	fn := c.onStart
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, c)
+	}
+	return nil
+}
 
 func (c *richMockACPClient) Initialize(ctx context.Context) (*acp.InitializeResult, error) {
 	return &acp.InitializeResult{
@@ -792,6 +805,8 @@ func TestCrewMCPMountStrictAllowlistDriveHotReloadAndSkillsCatalog(t *testing.T)
 		{Name: "drive_write"},
 		{Name: "clarify_questions"},
 		{Name: "report_to_captain"},
+		{Name: "worktree_diff"},
+		{Name: "git_inspect"},
 		{Name: "mcp_external_dispatch_crew"},
 	} {
 		if isBuiltInCaptainMCPTool(bare) {
@@ -815,6 +830,10 @@ func TestCrewMCPMountStrictAllowlistDriveHotReloadAndSkillsCatalog(t *testing.T)
 		{Name: "crew__issue_update"},
 		{Name: "mcp__crew__issue_read"},
 		{Name: "mcp_crew_clarify_questions"},
+		{Name: "mcp_crew_worktree_diff"},
+		{Name: "mcp_crew_git_inspect"},
+		{Name: "crew__worktree_diff"},
+		{Name: "mcp__crew__git_inspect"},
 	} {
 		if !isBuiltInCrewMCPTool(validCrew) {
 			t.Fatalf("expected valid prefixed crew tool to match: %+v", validCrew)
@@ -1540,6 +1559,11 @@ func TestWorkflowPolicyCaptainMappingAndCrewSkillsInjection(t *testing.T) {
 		wt.ID,
 		wtDir,
 		"crew/coder-1",
+		"worktree_diff",
+		"mcp_crew_worktree_diff",
+		"git_inspect",
+		"mcp_crew_git_inspect",
+		"report_to_captain",
 		"[VERDICT: PASSED]",
 		"[VERDICT: ISSUES]",
 		"thermos",
@@ -1785,6 +1809,10 @@ func TestIndependentReviewCrewAutoWritebackWorktreeStatus(t *testing.T) {
 	wtIssues := mkWT("wt_auto_issues", "crew/issues")
 	wtPreserved := mkWT("wt_already_final", "crew/preserved")
 	wtErr := mkWT("wt_auto_err", "crew/err")
+	wtEmpty := mkWT("wt_auto_empty", "crew/empty")
+	wtWhitespace := mkWT("wt_auto_whitespace", "crew/whitespace")
+	wtPreservedEmpty := mkWT("wt_preserved_empty", "crew/preserved-empty")
+	wtStaleThenEmpty := mkWT("wt_stale_then_empty", "crew/stale-empty")
 
 	revPass, _, _ := st.CreateCrew(store.CreateCrewParams{
 		CaptainID: capJam.ID, Title: "通过审查员", WorkspacePath: wsDir,
@@ -1801,6 +1829,22 @@ func TestIndependentReviewCrewAutoWritebackWorktreeStatus(t *testing.T) {
 	revErr, _, _ := st.CreateCrew(store.CreateCrewParams{
 		CaptainID: capJam.ID, Title: "异常审查员", WorkspacePath: wsDir,
 		CrewRole: store.CrewRoleReviewer, ReviewTargetWorktreeID: wtErr.ID,
+	})
+	revEmpty, _, _ := st.CreateCrew(store.CreateCrewParams{
+		CaptainID: capJam.ID, Title: "空响应审查员", WorkspacePath: wsDir,
+		CrewRole: store.CrewRoleReviewer, ReviewTargetWorktreeID: wtEmpty.ID,
+	})
+	revWhitespace, _, _ := st.CreateCrew(store.CreateCrewParams{
+		CaptainID: capJam.ID, Title: "空白响应审查员", WorkspacePath: wsDir,
+		CrewRole: store.CrewRoleReviewer, ReviewTargetWorktreeID: wtWhitespace.ID,
+	})
+	revPreservedEmpty, _, _ := st.CreateCrew(store.CreateCrewParams{
+		CaptainID: capJam.ID, Title: "提前写回但空正文审查员", WorkspacePath: wsDir,
+		CrewRole: store.CrewRoleReviewer, ReviewTargetWorktreeID: wtPreservedEmpty.ID,
+	})
+	revStaleThenEmpty, _, _ := st.CreateCrew(store.CreateCrewParams{
+		CaptainID: capJam.ID, Title: "首轮通过次轮空响应审查员", WorkspacePath: wsDir,
+		CrewRole: store.CrewRoleReviewer, ReviewTargetWorktreeID: wtStaleThenEmpty.ID,
 	})
 
 	factory := &richMockFactory{
@@ -1830,6 +1874,17 @@ func TestIndependentReviewCrewAutoWritebackWorktreeStatus(t *testing.T) {
 					return &acp.PromptResult{StopReason: "end_turn"}, nil
 				case "RUN-ERR":
 					return nil, errors.New("remote review timeout")
+				case "RUN-EMPTY":
+					return &acp.PromptResult{StopReason: "end_turn"}, nil
+				case "RUN-WHITESPACE":
+					mc.opts.OnUpdate(sessionID, acp.SessionUpdate{
+						SessionUpdate: "agent_message_chunk",
+						Content:       json.RawMessage(`{"type":"text","text":"   \n\t  "}`),
+					})
+					return &acp.PromptResult{StopReason: "end_turn"}, nil
+				case "RUN-PRESERVED-EMPTY":
+					_, _ = st.UpdateWorktreeReview(wtPreservedEmpty.ID, store.WorktreeReviewPassed, revPreservedEmpty.ID, "已由 report_to_captain 显式通过")
+					return &acp.PromptResult{StopReason: "end_turn"}, nil
 				default:
 					return &acp.PromptResult{StopReason: "end_turn"}, nil
 				}
@@ -1853,6 +1908,24 @@ func TestIndependentReviewCrewAutoWritebackWorktreeStatus(t *testing.T) {
 	if err := mgr.RunPrompt(revErr.ID, "RUN-ERR"); err == nil {
 		t.Fatalf("expected revErr to return error")
 	}
+	if err := mgr.RunPrompt(revEmpty.ID, "RUN-EMPTY"); err != nil {
+		t.Fatalf("revEmpty: %v", err)
+	}
+	if err := mgr.RunPrompt(revWhitespace.ID, "RUN-WHITESPACE"); err != nil {
+		t.Fatalf("revWhitespace: %v", err)
+	}
+	if err := mgr.RunPrompt(revPreservedEmpty.ID, "RUN-PRESERVED-EMPTY"); err != nil {
+		t.Fatalf("revPreservedEmpty: %v", err)
+	}
+	if err := mgr.RunPrompt(revStaleThenEmpty.ID, "RUN-PASS"); err != nil {
+		t.Fatalf("revStaleThenEmpty turn 1: %v", err)
+	}
+	if _, err := st.UpdateWorktreeReview(wtStaleThenEmpty.ID, store.WorktreeReviewRunning, revStaleThenEmpty.ID, "re-running"); err != nil {
+		t.Fatalf("reset wtStaleThenEmpty running: %v", err)
+	}
+	if err := mgr.RunPrompt(revStaleThenEmpty.ID, "RUN-EMPTY"); err != nil {
+		t.Fatalf("revStaleThenEmpty turn 2: %v", err)
+	}
 
 	gotPass, _ := st.GetWorktree(wtPass.ID)
 	if gotPass.ReviewStatus != store.WorktreeReviewPassed || gotPass.ReviewCrewID != revPass.ID {
@@ -1874,6 +1947,36 @@ func TestIndependentReviewCrewAutoWritebackWorktreeStatus(t *testing.T) {
 		t.Fatalf("expected errored review crew to mark worktree issues, got %+v", gotErr)
 	}
 
+	for _, emptyCheck := range []struct {
+		name string
+		wtID string
+		crew string
+	}{
+		{"empty", wtEmpty.ID, revEmpty.ID},
+		{"whitespace", wtWhitespace.ID, revWhitespace.ID},
+		{"stale-then-empty", wtStaleThenEmpty.ID, revStaleThenEmpty.ID},
+	} {
+		got, _ := st.GetWorktree(emptyCheck.wtID)
+		if got.ReviewStatus != store.WorktreeReviewIssues || got.ReviewCrewID != emptyCheck.crew {
+			t.Fatalf("%s empty review MUST mark issues (never auto-pass), got %+v", emptyCheck.name, got)
+		}
+		if !strings.Contains(got.ReviewSummary, "空响应") || !strings.Contains(got.ReviewSummary, "阻断自动放行") {
+			t.Fatalf("%s expected explicit empty-response block summary, got %q", emptyCheck.name, got.ReviewSummary)
+		}
+	}
+
+	gotPreservedEmpty, _ := st.GetWorktree(wtPreservedEmpty.ID)
+	if gotPreservedEmpty.ReviewStatus != store.WorktreeReviewPassed || gotPreservedEmpty.ReviewSummary != "已由 report_to_captain 显式通过" {
+		t.Fatalf("explicit report_to_captain passed verdict MUST be preserved even when final turn text is empty, got %+v", gotPreservedEmpty)
+	}
+
+	if v := inferReviewVerdict("", ""); v != store.WorktreeReviewIssues {
+		t.Fatalf("inferReviewVerdict(\"\", \"\") MUST return issues, got %q", v)
+	}
+	if v := inferReviewVerdict("  \r\n\t ", "   "); v != store.WorktreeReviewIssues {
+		t.Fatalf("inferReviewVerdict whitespace MUST return issues, got %q", v)
+	}
+
 	// Verify Worktrees StatePatch broadcast occurred for auto-updated worktrees.
 	patchedWTs := map[string]string{}
 	for _, p := range bus.snapshotPatches() {
@@ -1881,7 +1984,12 @@ func TestIndependentReviewCrewAutoWritebackWorktreeStatus(t *testing.T) {
 			patchedWTs[w.ID] = w.ReviewStatus
 		}
 	}
-	if patchedWTs[wtPass.ID] != store.WorktreeReviewPassed || patchedWTs[wtIssues.ID] != store.WorktreeReviewIssues || patchedWTs[wtErr.ID] != store.WorktreeReviewIssues {
+	if patchedWTs[wtPass.ID] != store.WorktreeReviewPassed ||
+		patchedWTs[wtIssues.ID] != store.WorktreeReviewIssues ||
+		patchedWTs[wtErr.ID] != store.WorktreeReviewIssues ||
+		patchedWTs[wtEmpty.ID] != store.WorktreeReviewIssues ||
+		patchedWTs[wtWhitespace.ID] != store.WorktreeReviewIssues ||
+		patchedWTs[wtStaleThenEmpty.ID] != store.WorktreeReviewIssues {
 		t.Fatalf("expected StatePatch{Worktrees} broadcast for auto-updated worktrees, got %+v", patchedWTs)
 	}
 }
@@ -2724,4 +2832,1058 @@ func TestDifficultyRoutingCaptainSystemPrompt(t *testing.T) {
 	if strings.Contains(promptDisabled, "智能难度分档派发") {
 		t.Fatalf("expected difficulty routing section omitted when enabled=false:\n%s", promptDisabled)
 	}
+}
+
+func TestReleaseWorktreeSessionsStopsAndClosesAllOccupants(t *testing.T) {
+	baseDir := t.TempDir()
+	repoRoot := filepath.Join(baseDir, "repo")
+	wtDir := filepath.Join(repoRoot, ".worktrees", "wt-rel-1")
+	subDir := filepath.Join(wtDir, "apps", "web")
+	sessOnlyDir := filepath.Join(wtDir, "nested", "sess")
+	siblingDir := filepath.Join(repoRoot, ".worktrees", "wt-rel-10")
+	for _, dir := range []string{repoRoot, wtDir, subDir, sessOnlyDir, siblingDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.AutoWakeCaptain = false
+	})
+
+	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "Worktree释放船长",
+		DefaultWorkspacePath: repoRoot,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	coder, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:     capJam.ID,
+		Title:         "编码船员",
+		WorkspacePath: wtDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew coder: %v", err)
+	}
+	wt := store.WorktreeRecord{
+		ID:           "wt_release_test_1",
+		JamID:        coder.ID,
+		CaptainID:    capJam.ID,
+		RepoRoot:     repoRoot,
+		WtPath:       wtDir,
+		Branch:       "crew/rel-1",
+		BaseBranch:   "main",
+		Status:       "active",
+		ReviewStatus: store.WorktreeReviewRunning,
+	}
+	reviewer, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:              capJam.ID,
+		Title:                  "独立审查船员",
+		WorkspacePath:          wtDir,
+		CrewRole:               store.CrewRoleReviewer,
+		ReviewTargetWorktreeID: wt.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew reviewer: %v", err)
+	}
+	wt.ReviewCrewID = reviewer.ID
+	if err := st.SaveWorktree(wt); err != nil {
+		t.Fatalf("SaveWorktree: %v", err)
+	}
+	_, _ = st.UpdateJam(coder.ID, func(j *store.Jam) {
+		j.WorktreeID = wt.ID
+	})
+
+	// Crew without WorktreeID whose WorkspacePath is a subdirectory using forward slashes.
+	subdirCrew, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:     capJam.ID,
+		Title:         "子目录船员",
+		WorkspacePath: filepath.ToSlash(subDir) + "/",
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew subdirCrew: %v", err)
+	}
+
+	// Crew whose store WorkspacePath is later moved out, leaving only active sess.cwd inside wt.WtPath.
+	sessionOnlyCrew, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:     capJam.ID,
+		Title:         "仅会话路径占用船员",
+		WorkspacePath: sessOnlyDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew sessionOnlyCrew: %v", err)
+	}
+
+	// Sibling worktree (.worktrees/wt-rel-10) must NOT match prefix of .worktrees/wt-rel-1.
+	siblingCrew, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:     capJam.ID,
+		Title:         "兄弟Worktree船员",
+		WorkspacePath: siblingDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew siblingCrew: %v", err)
+	}
+
+	holdStarted := make(chan string, 4)
+	releaseHold := make(chan struct{})
+	var closeOnce sync.Once
+	defer closeOnce.Do(func() { close(releaseHold) })
+
+	var clientMu sync.Mutex
+	clientByCwd := make(map[string]*richMockACPClient)
+	factory := &richMockFactory{
+		setup: func(idx int, c *richMockACPClient) {
+			c.onNewSession = func(ctx context.Context, mc *richMockACPClient, opts acp.SessionOptions) (*acp.SessionNewResult, error) {
+				clientMu.Lock()
+				clientByCwd[filepath.Clean(opts.Cwd)] = mc
+				clientMu.Unlock()
+				return &acp.SessionNewResult{
+					SessionID:     fmt.Sprintf("rel_sess_%d", idx),
+					ConfigOptions: standardTestConfigOptions("default"),
+				}, nil
+			}
+			c.onPrompt = func(ctx context.Context, mc *richMockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+				txt := firstPromptText(blocks)
+				if strings.HasPrefix(txt, "HOLD:") {
+					holdStarted <- strings.TrimPrefix(txt, "HOLD:")
+					select {
+					case <-ctx.Done():
+						return &acp.PromptResult{StopReason: "cancelled"}, nil
+					case <-releaseHold:
+						return &acp.PromptResult{StopReason: "end_turn"}, nil
+					}
+				}
+				return &acp.PromptResult{StopReason: "end_turn"}, nil
+			}
+		},
+	}
+
+	mgr := newACPManager(st, factory, newFakeACPBus())
+	defer mgr.Shutdown()
+
+	// Start idle active sessions for captain, subdirCrew, sessionOnlyCrew, and siblingCrew.
+	for _, jid := range []string{capJam.ID, subdirCrew.ID, sessionOnlyCrew.ID, siblingCrew.ID} {
+		if err := mgr.RunPrompt(jid, "READY"); err != nil {
+			t.Fatalf("RunPrompt %s: %v", jid, err)
+		}
+	}
+	// Clear sessionOnlyCrew's store WorkspacePath so only m.sessions[id].cwd remains inside wtDir.
+	_, _ = st.UpdateJam(sessionOnlyCrew.ID, func(j *store.Jam) {
+		j.WorkspacePath = repoRoot
+	})
+
+	// Launch concurrent in-flight turns for coder and reviewer.
+	coderErrCh := make(chan error, 1)
+	reviewerErrCh := make(chan error, 1)
+	go func() {
+		coderErrCh <- mgr.RunPrompt(coder.ID, "HOLD:coder")
+	}()
+	go func() {
+		reviewerErrCh <- mgr.RunPrompt(reviewer.ID, "HOLD:reviewer")
+	}()
+
+	seenHold := map[string]bool{}
+	deadline := time.After(5 * time.Second)
+	for len(seenHold) < 2 {
+		select {
+		case tag := <-holdStarted:
+			seenHold[tag] = true
+		case <-deadline:
+			t.Fatalf("timed out waiting for coder/reviewer turns to start, got %+v", seenHold)
+		}
+	}
+
+	mgr.mu.Lock()
+	coderSess := mgr.sessions[coder.ID]
+	reviewerSess := mgr.sessions[reviewer.ID]
+	subdirSess := mgr.sessions[subdirCrew.ID]
+	sessOnlySess := mgr.sessions[sessionOnlyCrew.ID]
+	capSess := mgr.sessions[capJam.ID]
+	siblingSess := mgr.sessions[siblingCrew.ID]
+	mgr.mu.Unlock()
+
+	for name, s := range map[string]*jamSession{
+		"coder":       coderSess,
+		"reviewer":    reviewerSess,
+		"subdir":      subdirSess,
+		"sessionOnly": sessOnlySess,
+		"captain":     capSess,
+		"sibling":     siblingSess,
+	} {
+		if s == nil {
+			t.Fatalf("expected active session for %s before ReleaseWorktreeSessions", name)
+		}
+	}
+
+	mgr.ReleaseWorktreeSessions(wt)
+
+	for _, ch := range []chan error{coderErrCh, reviewerErrCh} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("expected cancelled coder/reviewer RunPrompt to finish promptly after ReleaseWorktreeSessions")
+		}
+	}
+
+	mgr.mu.Lock()
+	for _, shouldBeGone := range []string{coder.ID, reviewer.ID, subdirCrew.ID, sessionOnlyCrew.ID} {
+		if _, exists := mgr.sessions[shouldBeGone]; exists {
+			mgr.mu.Unlock()
+			t.Fatalf("expected session %s to be removed from m.sessions after ReleaseWorktreeSessions", shouldBeGone)
+		}
+	}
+	if _, exists := mgr.sessions[capJam.ID]; !exists {
+		mgr.mu.Unlock()
+		t.Fatalf("expected captain session on repoRoot to remain active")
+	}
+	if _, exists := mgr.sessions[siblingCrew.ID]; !exists {
+		mgr.mu.Unlock()
+		t.Fatalf("expected sibling worktree session on wt-rel-10 to remain active")
+	}
+	mgr.mu.Unlock()
+
+	for name, sess := range map[string]*jamSession{
+		"coder":       coderSess,
+		"reviewer":    reviewerSess,
+		"subdir":      subdirSess,
+		"sessionOnly": sessOnlySess,
+	} {
+		mc := sess.client.(*richMockACPClient)
+		mc.mu.Lock()
+		closed := mc.closed
+		closeSessCount := len(mc.closeSessionCalls)
+		mc.mu.Unlock()
+		if !closed || closeSessCount != 1 {
+			t.Fatalf("expected %s client closed with CloseSession called, got closed=%v closeSessionCalls=%d", name, closed, closeSessCount)
+		}
+	}
+
+	for name, sess := range map[string]*jamSession{
+		"captain": capSess,
+		"sibling": siblingSess,
+	} {
+		mc := sess.client.(*richMockACPClient)
+		mc.mu.Lock()
+		closed := mc.closed
+		mc.mu.Unlock()
+		if closed {
+			t.Fatalf("expected %s client NOT to be closed by ReleaseWorktreeSessions", name)
+		}
+	}
+}
+
+func TestWorktreeRPCReleaseSessionsAndReviewBrief(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit(repoDir, "init")
+	runGit(repoDir, "config", "user.email", "test@example.com")
+	runGit(repoDir, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit(repoDir, "add", ".")
+	runGit(repoDir, "commit", "-m", "init")
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.AutoWakeCaptain = false
+	})
+
+	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "RPC集成验证船长",
+		DefaultWorkspacePath: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+
+	var promptMu sync.Mutex
+	var reviewBriefs []string
+	factory := &richMockFactory{
+		setup: func(idx int, c *richMockACPClient) {
+			c.onPrompt = func(ctx context.Context, mc *richMockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+				txt := firstPromptText(blocks)
+				if strings.Contains(txt, "[独立审查任务") {
+					promptMu.Lock()
+					reviewBriefs = append(reviewBriefs, txt)
+					promptMu.Unlock()
+					mc.opts.OnUpdate(sessionID, acp.SessionUpdate{
+						SessionUpdate: "agent_message_chunk",
+						Content:       json.RawMessage(`{"type":"text","text":"[VERDICT: PASSED] 审查完成"}`),
+					})
+				}
+				return &acp.PromptResult{StopReason: "end_turn"}, nil
+			}
+		},
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: factory})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer srv.acpMgr.Shutdown()
+
+	// Helper to spin up a coder crew + real git worktree + active reviewer session, then release via target RPC.
+	createWorktreeCrew := func(title string) (store.Jam, store.WorktreeRecord) {
+		coder, _, cErr := st.CreateCrew(store.CreateCrewParams{
+			CaptainID:     capJam.ID,
+			Title:         title,
+			WorkspacePath: repoDir,
+			CrewRole:      store.CrewRoleCoder,
+		})
+		if cErr != nil {
+			t.Fatalf("CreateCrew %s: %v", title, cErr)
+		}
+		wt, wtErr := worktree.Create(repoDir, coder.ID, "")
+		if wtErr != nil {
+			t.Fatalf("worktree.Create %s: %v", title, wtErr)
+		}
+		updated, _ := st.UpdateJam(coder.ID, func(j *store.Jam) {
+			j.WorktreeID = wt.ID
+			j.WorkspacePath = wt.WtPath
+		})
+		if sErr := st.SaveWorktree(*wt); sErr != nil {
+			t.Fatalf("SaveWorktree %s: %v", title, sErr)
+		}
+		if err := os.WriteFile(filepath.Join(wt.WtPath, title+".txt"), []byte(title+"\n"), 0o644); err != nil {
+			t.Fatalf("write worktree file: %v", err)
+		}
+		runGit(wt.WtPath, "add", ".")
+		runGit(wt.WtPath, "commit", "-m", title)
+		if pErr := srv.acpMgr.RunPrompt(updated.ID, "coder ready"); pErr != nil {
+			t.Fatalf("coder RunPrompt: %v", pErr)
+		}
+		return updated, *wt
+	}
+
+	// 1. rpcWorktreeReview -> prompt guides reviewer to use worktree_diff & git_inspect in plan mode;
+	//    then rpcWorktreeMerge releases both coder and reviewer sessions cleanly.
+	_, wtMerge := createWorktreeCrew("merge-case")
+	revParams, _ := json.Marshal(map[string]any{
+		"worktreeId": wtMerge.ID,
+		"reviewKind": "interrogate",
+	})
+	revRes, rpcErr := srv.rpcWorktreeReview(context.Background(), revParams)
+	if rpcErr != nil {
+		t.Fatalf("rpcWorktreeReview failed: %+v", rpcErr)
+	}
+	revJam := revRes.(map[string]any)["jam"].(store.Jam)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		curWt, _ := st.GetWorktree(wtMerge.ID)
+		curRev, _ := st.GetJam(revJam.ID)
+		if curWt.ReviewStatus == store.WorktreeReviewPassed && curRev.Status != store.JamStatusWorking {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for reviewer completion, wt=%+v jam=%+v", curWt, curRev)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	promptMu.Lock()
+	if len(reviewBriefs) == 0 {
+		promptMu.Unlock()
+		t.Fatalf("expected reviewer to receive [独立审查任务] brief")
+	}
+	brief := reviewBriefs[0]
+	promptMu.Unlock()
+	for _, want := range []string{"plan", "worktree_diff", "mcp_crew_worktree_diff", "git_inspect", "mcp_crew_git_inspect", "report_to_captain"} {
+		if !strings.Contains(brief, want) {
+			t.Fatalf("rpcWorktreeReview brief missing %q:\n%s", want, brief)
+		}
+	}
+
+	mergeParams, _ := json.Marshal(map[string]any{
+		"worktreeId": wtMerge.ID,
+		"strategy":   "squash",
+	})
+	mergeRes, rpcErr := srv.rpcWorktreeMerge(context.Background(), mergeParams)
+	if rpcErr != nil {
+		t.Fatalf("rpcWorktreeMerge failed: %+v", rpcErr)
+	}
+	if mergeRes.(map[string]any)["merged"] != true {
+		t.Fatalf("expected merged=true, got %+v", mergeRes)
+	}
+	srv.acpMgr.mu.Lock()
+	_, coderStillOpen := srv.acpMgr.sessions[wtMerge.JamID]
+	_, revStillOpen := srv.acpMgr.sessions[revJam.ID]
+	srv.acpMgr.mu.Unlock()
+	if coderStillOpen || revStillOpen {
+		t.Fatalf("expected both coder and reviewer sessions released after rpcWorktreeMerge (coder=%v rev=%v)", coderStillOpen, revStillOpen)
+	}
+
+	// 2. rpcWorktreeDiscard releases reviewer & coder sessions cleanly.
+	_, wtDiscard := createWorktreeCrew("discard-case")
+	revDiscard, _, _ := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:              capJam.ID,
+		Title:                  "丢弃测试审查员",
+		WorkspacePath:          wtDiscard.WtPath,
+		CrewRole:               store.CrewRoleReviewer,
+		ReviewTargetWorktreeID: wtDiscard.ID,
+	})
+	_, _ = st.UpdateWorktreeReview(wtDiscard.ID, store.WorktreeReviewIssues, revDiscard.ID, "needs work")
+	if err := srv.acpMgr.RunPrompt(revDiscard.ID, "reviewer ready"); err != nil {
+		t.Fatalf("revDiscard RunPrompt: %v", err)
+	}
+	discardParams, _ := json.Marshal(map[string]any{"worktreeId": wtDiscard.ID})
+	if _, rpcErr := srv.rpcWorktreeDiscard(discardParams); rpcErr != nil {
+		t.Fatalf("rpcWorktreeDiscard failed: %+v", rpcErr)
+	}
+	srv.acpMgr.mu.Lock()
+	_, discardCoderOpen := srv.acpMgr.sessions[wtDiscard.JamID]
+	_, discardRevOpen := srv.acpMgr.sessions[revDiscard.ID]
+	srv.acpMgr.mu.Unlock()
+	if discardCoderOpen || discardRevOpen {
+		t.Fatalf("expected both coder and reviewer sessions released after rpcWorktreeDiscard (coder=%v rev=%v)", discardCoderOpen, discardRevOpen)
+	}
+
+	// 3. rpcCrewDelete with active worktree also releases reviewer session on that worktree.
+	coderDel, wtDel := createWorktreeCrew("delete-case")
+	revDel, _, _ := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:              capJam.ID,
+		Title:                  "删船员测试审查员",
+		WorkspacePath:          wtDel.WtPath,
+		CrewRole:               store.CrewRoleReviewer,
+		ReviewTargetWorktreeID: wtDel.ID,
+	})
+	_, _ = st.UpdateWorktreeReview(wtDel.ID, store.WorktreeReviewRunning, revDel.ID, "running")
+	if err := srv.acpMgr.RunPrompt(revDel.ID, "reviewer ready"); err != nil {
+		t.Fatalf("revDel RunPrompt: %v", err)
+	}
+	delParams, _ := json.Marshal(map[string]any{"jamId": coderDel.ID, "force": true})
+	if _, rpcErr := srv.rpcCrewDelete(delParams); rpcErr != nil {
+		t.Fatalf("rpcCrewDelete failed: %+v", rpcErr)
+	}
+	srv.acpMgr.mu.Lock()
+	_, delCoderOpen := srv.acpMgr.sessions[coderDel.ID]
+	_, delRevOpen := srv.acpMgr.sessions[revDel.ID]
+	srv.acpMgr.mu.Unlock()
+	if delCoderOpen || delRevOpen {
+		t.Fatalf("expected both coder and reviewer sessions released after rpcCrewDelete (coder=%v rev=%v)", delCoderOpen, delRevOpen)
+	}
+}
+
+func TestGenUISystemPromptGuidanceCaptainAndSession(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+
+	capJam, capMeta, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "生成式UI提示词船长",
+		DefaultWorkspacePath: wsDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	sessJam, err := st.CreateSession(store.CreateSessionParams{
+		WorkspacePath: wsDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	mgr := newACPManager(st, &richMockFactory{}, newFakeACPBus())
+	defer mgr.Shutdown()
+
+	captainPrompt := mgr.buildCaptainSystemPromptAppend(capJam, capMeta, true)
+	sessionPrompt := mgr.buildSessionSystemPromptAppend(sessJam, wsDir)
+
+	commonRequirements := []string{
+		"生成式 UI 与高信噪比输出契约",
+		"严禁为了形式感强行套 UI 卡片",
+		"```openui",
+		"root = Card([...])",
+		"严格位置参数",
+		"@ToAssistant",
+		"```mermaid",
+		`<agent-embed src="`,
+		"skills/genui/SKILL.md",
+	}
+	for _, want := range commonRequirements {
+		if !strings.Contains(captainPrompt, want) {
+			t.Fatalf("captain SystemPromptAppend missing %q:\n%s", want, captainPrompt)
+		}
+		if !strings.Contains(sessionPrompt, want) {
+			t.Fatalf("session SystemPromptAppend missing %q:\n%s", want, sessionPrompt)
+		}
+	}
+
+	// Ensure prompt stays compact (no 50KB full openuiChatLibrary prompt dump).
+	if len(sessionPrompt) > 4096 {
+		t.Fatalf("expected concise session SystemPromptAppend (<= 4096 bytes), got %d bytes", len(sessionPrompt))
+	}
+	if len(captainPrompt) > 16384 {
+		t.Fatalf("expected compact captain SystemPromptAppend (<= 16384 bytes), got %d bytes", len(captainPrompt))
+	}
+
+	// Captain prompt must keep Delegation-First reminder at the bottom and never instruct Captain to call read_file itself.
+	if !strings.Contains(captainPrompt, "船长自身不直接调 `read_file`") {
+		t.Fatalf("captain prompt should route skills/genui/SKILL.md reading to crew")
+	}
+	genuiIdx := strings.Index(captainPrompt, "### 生成式 UI 与高信噪比输出契约")
+	reiterateIdx := strings.Index(captainPrompt, "### 最高优先级铁律重申")
+	if genuiIdx < 0 || reiterateIdx < 0 || genuiIdx >= reiterateIdx {
+		t.Fatalf("expected GenUI section before final Delegation-First reiteration, got genuiIdx=%d reiterateIdx=%d", genuiIdx, reiterateIdx)
+	}
+}
+
+func TestWorktreeReviewStateMachineAndFailureRecovery(t *testing.T) {
+	setupEnv := func(t *testing.T, createRealGitWt bool, setup func(idx int, c *richMockACPClient)) (*store.Store, *Server, *websocket.Conn, *richMockFactory, store.Jam, store.Jam, store.WorktreeRecord) {
+		t.Helper()
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "data")
+		repoDir := filepath.Join(tmp, "repo")
+		wtDir := filepath.Join(tmp, "wt1")
+		branch := "crew/review-sm"
+		if createRealGitWt {
+			initTestGitRepo(t, repoDir, map[string]string{
+				"main.go": "package main\nfunc main() {}\n",
+			})
+			cmd := exec.Command("git", "worktree", "add", "-b", branch, wtDir)
+			cmd.Dir = repoDir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git worktree add failed: %v (%s)", err, string(out))
+			}
+		} else {
+			if err := os.MkdirAll(repoDir, 0o755); err != nil {
+				t.Fatalf("mkdir repoDir: %v", err)
+			}
+			if err := os.MkdirAll(wtDir, 0o755); err != nil {
+				t.Fatalf("mkdir wtDir: %v", err)
+			}
+		}
+
+		st, err := store.New(dataDir)
+		if err != nil {
+			t.Fatalf("store.New: %v", err)
+		}
+		capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{
+			Alias:                "审查状态机船长",
+			DefaultWorkspacePath: repoDir,
+			WorkflowPolicy: &store.WorkflowPolicy{
+				Enabled:        true,
+				ReviewGateMode: store.ReviewGateStrict,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateCaptain: %v", err)
+		}
+
+		coder, _, err := st.CreateCrew(store.CreateCrewParams{
+			CaptainID:     capJam.ID,
+			Title:         "编码船员",
+			WorkspacePath: wtDir,
+			CrewRole:      store.CrewRoleCoder,
+		})
+		if err != nil {
+			t.Fatalf("CreateCrew coder: %v", err)
+		}
+		wt := store.WorktreeRecord{
+			ID:        "wt_sm_1",
+			JamID:     coder.ID,
+			CaptainID: capJam.ID,
+			RepoRoot:  repoDir,
+			WtPath:    wtDir,
+			Branch:    branch,
+			Status:    "active",
+		}
+		if err := st.SaveWorktree(wt); err != nil {
+			t.Fatalf("SaveWorktree: %v", err)
+		}
+		_, _ = st.UpdateJam(coder.ID, func(j *store.Jam) {
+			j.WorktreeID = wt.ID
+			j.WorkspacePath = wt.WtPath
+		})
+
+		factory := &richMockFactory{setup: setup}
+		srv, err := New(Options{Store: st, ClientFactory: factory})
+		if err != nil {
+			t.Fatalf("New server: %v", err)
+		}
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start server: %v", err)
+		}
+		conn := subscribeWS(t, srv)
+		t.Cleanup(func() {
+			_ = conn.Close(websocket.StatusNormalClosure, "done")
+			_ = srv.Shutdown()
+		})
+		return st, srv, conn, factory, capJam, coder, wt
+	}
+
+	countThreadCompletion := func(st *store.Store, capID string) int {
+		n := 0
+		for _, ev := range st.ListEvents(capID, 100) {
+			if ev.Type == "thread_completion" {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("acp_start_failed_marks_issues_and_notifies_captain", func(t *testing.T) {
+		st, _, conn, _, capJam, _, wt := setupEnv(t, false, func(idx int, c *richMockACPClient) {
+			if idx == 0 {
+				c.onStart = func(ctx context.Context, _ *richMockACPClient) error {
+					return errors.New("mock start boom")
+				}
+			}
+		})
+
+		revRes, _ := callRPC(t, conn, "rev-start-fail", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revRes.Error != nil {
+			t.Fatalf("worktree.review RPC failed unexpectedly: %+v", revRes.Error)
+		}
+		reviewerID := revRes.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+
+		waitUntil(t, 12*time.Second, "start failure marks issues & notifies captain", func() bool {
+			gotWt, ok := st.GetWorktree(wt.ID)
+			revJam, jOk := st.GetJam(reviewerID)
+			return ok && jOk &&
+				gotWt.ReviewStatus == store.WorktreeReviewIssues &&
+				revJam.Status == store.JamStatusError &&
+				countThreadCompletion(st, capJam.ID) >= 1
+		})
+		// Ensure no async caller write-order race overwrites issues back to running.
+		time.Sleep(50 * time.Millisecond)
+		if gotWt, _ := st.GetWorktree(wt.ID); gotWt.ReviewStatus != store.WorktreeReviewIssues {
+			t.Fatalf("expected ReviewStatus to stay issues (no write-order race), got %+v", gotWt)
+		}
+	})
+
+	t.Run("acp_config_failed_marks_issues_and_notifies_captain", func(t *testing.T) {
+		st, _, conn, _, capJam, _, wt := setupEnv(t, false, func(idx int, c *richMockACPClient) {
+			if idx == 0 {
+				c.onSetConfig = func(ctx context.Context, _ *richMockACPClient, sessionID, configID, value string) (*acp.SetConfigOptionResult, error) {
+					return nil, errors.New("mock set_config boom")
+				}
+			}
+		})
+
+		revRes, _ := callRPC(t, conn, "rev-cfg-fail", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revRes.Error != nil {
+			t.Fatalf("worktree.review RPC failed: %+v", revRes.Error)
+		}
+		waitUntil(t, 12*time.Second, "config failure marks issues & emits thread_completion", func() bool {
+			gotWt, ok := st.GetWorktree(wt.ID)
+			return ok &&
+				gotWt.ReviewStatus == store.WorktreeReviewIssues &&
+				countThreadCompletion(st, capJam.ID) >= 1
+		})
+	})
+
+	t.Run("ensure_session_cancel_resets_running_to_none", func(t *testing.T) {
+		enteredStart := make(chan struct{})
+		var startOnce sync.Once
+		st, _, conn, _, _, _, wt := setupEnv(t, false, func(idx int, c *richMockACPClient) {
+			if idx == 0 {
+				c.onStart = func(ctx context.Context, _ *richMockACPClient) error {
+					startOnce.Do(func() { close(enteredStart) })
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+		})
+
+		revRes, _ := callRPC(t, conn, "rev-ensure-cancel", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revRes.Error != nil {
+			t.Fatalf("worktree.review RPC failed: %+v", revRes.Error)
+		}
+		reviewerID := revRes.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+
+		select {
+		case <-enteredStart:
+		case <-time.After(12 * time.Second):
+			t.Fatalf("reviewer did not enter Start during ensureSession")
+		}
+		if gotWt, _ := st.GetWorktree(wt.ID); gotWt.ReviewStatus != store.WorktreeReviewRunning || gotWt.ReviewCrewID != reviewerID {
+			t.Fatalf("expected worktree running before cancel, got %+v", gotWt)
+		}
+
+		stopRes, _ := callRPC(t, conn, "stop-ensure", "chat.stop", map[string]any{"jamId": reviewerID})
+		if stopRes.Error != nil {
+			t.Fatalf("chat.stop failed: %+v", stopRes.Error)
+		}
+
+		waitUntil(t, 12*time.Second, "cancelled ensureSession resets worktree review to none", func() bool {
+			gotWt, ok := st.GetWorktree(wt.ID)
+			return ok && gotWt.ReviewStatus == store.WorktreeReviewNone && gotWt.ReviewCrewID == ""
+		})
+	})
+
+	t.Run("sess_closed_exits_running_cleanly", func(t *testing.T) {
+		inConfig := make(chan struct{})
+		proceedConfig := make(chan struct{})
+		var cfgOnce sync.Once
+		st, srv, conn, _, capJam, _, wt := setupEnv(t, false, func(idx int, c *richMockACPClient) {
+			if idx == 0 {
+				c.onSetConfig = func(ctx context.Context, _ *richMockACPClient, sessionID, configID, value string) (*acp.SetConfigOptionResult, error) {
+					cfgOnce.Do(func() {
+						close(inConfig)
+						select {
+						case <-proceedConfig:
+						case <-ctx.Done():
+						}
+					})
+					return &acp.SetConfigOptionResult{ConfigOptions: standardTestConfigOptions(value)}, nil
+				}
+			}
+		})
+
+		revRes, _ := callRPC(t, conn, "rev-sess-closed", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revRes.Error != nil {
+			t.Fatalf("worktree.review RPC failed: %+v", revRes.Error)
+		}
+		reviewerID := revRes.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+
+		select {
+		case <-inConfig:
+		case <-time.After(12 * time.Second):
+			t.Fatalf("reviewer did not enter onSetConfig")
+		}
+
+		srv.acpMgr.mu.Lock()
+		sess := srv.acpMgr.sessions[reviewerID]
+		srv.acpMgr.mu.Unlock()
+		if sess == nil {
+			close(proceedConfig)
+			t.Fatalf("expected active jamSession for reviewer %s during SetConfigOption", reviewerID)
+		}
+		sess.mu.Lock()
+		sess.closed = true
+		sess.mu.Unlock()
+		close(proceedConfig)
+
+		waitUntil(t, 12*time.Second, "sess.closed settles review out of running and emits thread_completion", func() bool {
+			gotWt, ok := st.GetWorktree(wt.ID)
+			revJam, jOk := st.GetJam(reviewerID)
+			return ok && jOk &&
+				gotWt.ReviewStatus == store.WorktreeReviewIssues &&
+				revJam.Status == store.JamStatusError &&
+				countThreadCompletion(st, capJam.ID) >= 1
+		})
+	})
+
+	t.Run("duplicate_review_guard_and_ownership_protection", func(t *testing.T) {
+		inPromptA := make(chan struct{})
+		var promptAOnce sync.Once
+		st, srv, conn, _, capJam, _, wt := setupEnv(t, false, func(idx int, c *richMockACPClient) {
+			if idx == 0 || idx == 1 {
+				c.onPrompt = func(ctx context.Context, _ *richMockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+					if idx == 0 {
+						promptAOnce.Do(func() { close(inPromptA) })
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			}
+		})
+
+		revARes, _ := callRPC(t, conn, "rev-a", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revARes.Error != nil {
+			t.Fatalf("initial worktree.review failed: %+v", revARes.Error)
+		}
+		reviewerAID := revARes.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+
+		select {
+		case <-inPromptA:
+		case <-time.After(12 * time.Second):
+			t.Fatalf("reviewerA did not enter prompt")
+		}
+
+		// Duplicate worktree.review while reviewerA is active MUST return REVIEW_ALREADY_RUNNING.
+		dupRes, _ := callRPC(t, conn, "rev-dup", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if dupRes.Error == nil || dupRes.Error.Code != "REVIEW_ALREADY_RUNNING" {
+			t.Fatalf("expected REVIEW_ALREADY_RUNNING error, got %+v", dupRes)
+		}
+
+		// Stop reviewerA via chat.stop -> resets ReviewStatus=none and clears ReviewCrewID.
+		stopRes, _ := callRPC(t, conn, "stop-rev-a", "chat.stop", map[string]any{"jamId": reviewerAID})
+		if stopRes.Error != nil {
+			t.Fatalf("chat.stop reviewerA failed: %+v", stopRes.Error)
+		}
+		waitUntil(t, 12*time.Second, "chat.stop resets review status to none", func() bool {
+			gotWt, ok := st.GetWorktree(wt.ID)
+			return ok && gotWt.ReviewStatus == store.WorktreeReviewNone && gotWt.ReviewCrewID == ""
+		})
+
+		// Spawn reviewerB as current owner (blocks in onPrompt until released).
+		revBRes, _ := callRPC(t, conn, "rev-b", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revBRes.Error != nil {
+			t.Fatalf("reviewerB worktree.review failed: %+v", revBRes.Error)
+		}
+		reviewerBID := revBRes.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+		wtOwnerB, _ := st.GetWorktree(wt.ID)
+		if wtOwnerB.ReviewStatus != store.WorktreeReviewRunning || wtOwnerB.ReviewCrewID != reviewerBID {
+			t.Fatalf("expected reviewerB to own worktree review, got %+v", wtOwnerB)
+		}
+
+		// Stale reviewerA calling report_to_captain or finalizeWorktreeReviewIfNeeded MUST NOT clobber reviewerB.
+		_, _ = callCrewMCPTool(t, srv, reviewerAID, "report_to_captain", map[string]any{
+			"state":         "final",
+			"summary":       "迟到的 A 报告",
+			"reviewVerdict": "issues",
+		})
+		reviewerAJam, _ := st.GetJam(reviewerAID)
+		srv.acpMgr.finalizeWorktreeReviewIfNeeded(reviewerAJam, "completed", "迟到的 A 结束回调")
+		srv.acpMgr.finalizeWorktreeReviewIfNeeded(reviewerAJam, "aborted", "迟到的 A 中止回调")
+
+		wtCheck, _ := st.GetWorktree(wt.ID)
+		if wtCheck.ReviewStatus != store.WorktreeReviewRunning || wtCheck.ReviewCrewID != reviewerBID {
+			t.Fatalf("stale reviewerA clobbered reviewerB ownership: %+v (cap=%s)", wtCheck, capJam.ID)
+		}
+
+		// Current owner reviewerB CAN transition wt to passed.
+		passRes, isErr := callCrewMCPTool(t, srv, reviewerBID, "report_to_captain", map[string]any{
+			"state":         "final",
+			"summary":       "B 审查通过",
+			"reviewVerdict": "passed",
+		})
+		if isErr || passRes["reviewVerdict"] != "passed" {
+			t.Fatalf("reviewerB report_to_captain failed: err=%v res=%+v", isErr, passRes)
+		}
+		if wtPassed, _ := st.GetWorktree(wt.ID); wtPassed.ReviewStatus != store.WorktreeReviewPassed || wtPassed.ReviewCrewID != reviewerBID {
+			t.Fatalf("expected reviewerB passed status, got %+v", wtPassed)
+		}
+	})
+
+	t.Run("archive_reviewer_and_archive_coder_cleanup", func(t *testing.T) {
+		inRevPrompt := make(chan struct{})
+		var revOnce sync.Once
+		st, srv, conn, _, _, coder, wt := setupEnv(t, true, func(idx int, c *richMockACPClient) {
+			c.onPrompt = func(ctx context.Context, _ *richMockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+				if strings.Contains(firstPromptText(blocks), "[独立审查任务") {
+					revOnce.Do(func() { close(inRevPrompt) })
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &acp.PromptResult{StopReason: "end_turn"}, nil
+			}
+		})
+
+		// 8a. Archiving an active reviewer resets WorktreeReviewRunning -> WorktreeReviewNone.
+		rev1Res, _ := callRPC(t, conn, "rev-arch-1", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if rev1Res.Error != nil {
+			t.Fatalf("worktree.review 1 failed: %+v", rev1Res.Error)
+		}
+		reviewer1ID := rev1Res.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+		select {
+		case <-inRevPrompt:
+		case <-time.After(12 * time.Second):
+			t.Fatalf("reviewer1 did not enter prompt")
+		}
+
+		if _, _, err := srv.archiveCrewJam(reviewer1ID, false, false); err != nil {
+			t.Fatalf("archiveCrewJam reviewer1 failed: %v", err)
+		}
+		if wtAfterRevArch, _ := st.GetWorktree(wt.ID); wtAfterRevArch.ReviewStatus != store.WorktreeReviewNone || wtAfterRevArch.ReviewCrewID != "" {
+			t.Fatalf("expected archiveCrewJam reviewer to reset running->none, got %+v", wtAfterRevArch)
+		}
+
+		// 8b. Start coder session + second reviewer on same wt, then archive coder -> releases worktree sessions & resets review.
+		if err := srv.acpMgr.RunPrompt(coder.ID, "先执行编码任务"); err != nil {
+			t.Fatalf("RunPrompt coder failed: %v", err)
+		}
+		inRev2Prompt := make(chan struct{})
+		var rev2Once sync.Once
+		// Setup factory dynamically isn't needed since rev2 also gets idx > 0 and uses default onPrompt above; wait for Running state.
+		_ = rev2Once
+		_ = inRev2Prompt
+		rev2Res, _ := callRPC(t, conn, "rev-arch-2", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if rev2Res.Error != nil {
+			t.Fatalf("worktree.review 2 failed: %+v", rev2Res.Error)
+		}
+		reviewer2ID := rev2Res.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+		waitUntil(t, 12*time.Second, "reviewer2 session registered in acpMgr", func() bool {
+			srv.acpMgr.mu.Lock()
+			defer srv.acpMgr.mu.Unlock()
+			return srv.acpMgr.sessions[coder.ID] != nil && srv.acpMgr.sessions[reviewer2ID] != nil
+		})
+
+		if _, _, err := srv.archiveCrewJam(coder.ID, true, true); err != nil {
+			t.Fatalf("archiveCrewJam coder failed: %v", err)
+		}
+		srv.acpMgr.mu.Lock()
+		coderSessAfter := srv.acpMgr.sessions[coder.ID]
+		rev2SessAfter := srv.acpMgr.sessions[reviewer2ID]
+		srv.acpMgr.mu.Unlock()
+		if coderSessAfter != nil || rev2SessAfter != nil {
+			t.Fatalf("expected archiveCrewJam coder to release both coder & reviewer sessions, got coder=%v reviewer2=%v", coderSessAfter != nil, rev2SessAfter != nil)
+		}
+		if wtAfterCoderArch, _ := st.GetWorktree(wt.ID); wtAfterCoderArch.ReviewStatus != store.WorktreeReviewNone || wtAfterCoderArch.ReviewCrewID != "" {
+			t.Fatalf("expected archiveCrewJam coder to reset WorktreeReviewRunning->none, got %+v", wtAfterCoderArch)
+		}
+	})
+
+	t.Run("crew_delete_resets_worktree_and_broadcasts_patch", func(t *testing.T) {
+		inPrompt := make(chan struct{})
+		var pOnce sync.Once
+		st, _, conn, _, _, _, wt := setupEnv(t, false, func(idx int, c *richMockACPClient) {
+			if idx == 0 {
+				c.onPrompt = func(ctx context.Context, _ *richMockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+					pOnce.Do(func() { close(inPrompt) })
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			}
+		})
+
+		revRes, _ := callRPC(t, conn, "rev-del-start", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revRes.Error != nil {
+			t.Fatalf("worktree.review failed: %+v", revRes.Error)
+		}
+		reviewerID := revRes.Result.(map[string]any)["jam"].(map[string]any)["id"].(string)
+		select {
+		case <-inPrompt:
+		case <-time.After(12 * time.Second):
+			t.Fatalf("reviewer did not enter prompt")
+		}
+
+		delRes, delPushed := callRPC(t, conn, "rev-del", "crew.delete", map[string]any{
+			"jamId": reviewerID,
+			"force": true,
+		})
+		if delRes.Error != nil {
+			t.Fatalf("crew.delete failed: %+v", delRes.Error)
+		}
+		gotWt, ok := st.GetWorktree(wt.ID)
+		if !ok || gotWt.ReviewStatus != store.WorktreeReviewNone || gotWt.ReviewCrewID != "" {
+			t.Fatalf("expected crew.delete to reset worktree review to none, got %+v", gotWt)
+		}
+
+		sawResetPatch := false
+		for _, f := range delPushed {
+			if f.Type == "state_patch" && f.Patch != nil {
+				for _, w := range f.Patch.Worktrees {
+					if w.ID == wt.ID && w.ReviewStatus == store.WorktreeReviewNone && w.ReviewCrewID == "" {
+						sawResetPatch = true
+					}
+				}
+			}
+		}
+		if !sawResetPatch {
+			t.Fatalf("expected WS StatePatch.Worktrees with reset reviewStatus=none after crew.delete")
+		}
+	})
+
+	t.Run("shutdown_concurrent_close_and_review_sweep", func(t *testing.T) {
+		var inFlight atomic.Int32
+		var peakInFlight atomic.Int32
+		var enteredCount atomic.Int32
+		allEntered := make(chan struct{})
+
+		st, srv, conn, factory, capJam, coder, wt := setupEnv(t, false, func(_ int, c *richMockACPClient) {
+			c.onPrompt = func(ctx context.Context, _ *richMockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+				if enteredCount.Add(1) == 3 {
+					close(allEntered)
+				}
+				<-ctx.Done()
+				cur := inFlight.Add(1)
+				for {
+					prev := peakInFlight.Load()
+					if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(80 * time.Millisecond)
+				inFlight.Add(-1)
+				return nil, ctx.Err()
+			}
+		})
+
+		revRes, _ := callRPC(t, conn, "rev-shut", "worktree.review", map[string]any{
+			"worktreeId": wt.ID,
+			"reviewKind": "interrogate",
+		})
+		if revRes.Error != nil {
+			t.Fatalf("worktree.review failed: %+v", revRes.Error)
+		}
+		go func() { _ = srv.acpMgr.RunPrompt(capJam.ID, "captain parallel turn") }()
+		go func() { _ = srv.acpMgr.RunPrompt(coder.ID, "coder parallel turn") }()
+
+		select {
+		case <-allEntered:
+		case <-time.After(12 * time.Second):
+			t.Fatalf("expected all 3 mock sessions to enter prompt before Shutdown, got %d", enteredCount.Load())
+		}
+		if gotWt, _ := st.GetWorktree(wt.ID); gotWt.ReviewStatus != store.WorktreeReviewRunning {
+			t.Fatalf("expected worktree review running before Shutdown, got %+v", gotWt)
+		}
+
+		if err := srv.Shutdown(); err != nil {
+			t.Fatalf("srv.Shutdown failed: %v", err)
+		}
+
+		if peak := peakInFlight.Load(); peak < 2 {
+			t.Fatalf("expected Shutdown to cancel/close active sessions concurrently (peak >= 2), got peak=%d", peak)
+		}
+		clients := factory.allClients()
+		if len(clients) != 3 {
+			t.Fatalf("expected 3 mock clients created, got %d", len(clients))
+		}
+		for i, cl := range clients {
+			cl.mu.Lock()
+			closed := cl.closed
+			cl.mu.Unlock()
+			if !closed {
+				t.Fatalf("expected mock client[%d] to be closed during Shutdown", i)
+			}
+		}
+		if gotWt, _ := st.GetWorktree(wt.ID); gotWt.ReviewStatus != store.WorktreeReviewNone || gotWt.ReviewCrewID != "" {
+			t.Fatalf("expected Shutdown step-6 sweep to reset WorktreeReviewRunning->none, got %+v", gotWt)
+		}
+	})
 }

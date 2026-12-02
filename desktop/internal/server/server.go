@@ -36,6 +36,9 @@ const (
 	startupAuthTimeout   = 12 * time.Second
 )
 
+// PickFileFunc opens a native single-file picker dialog filtered by extensions.
+type PickFileFunc func(defaultPath, title string, extensions []string) (path string, canceled bool, err error)
+
 // Options configures the local HTTP + WebSocket + Captain/Crew MCP desktop server.
 type Options struct {
 	Store            *store.Store
@@ -44,7 +47,9 @@ type Options struct {
 	Token            string
 	UIFS             fs.FS
 	ClientFactory    ClientFactory
+	DSHHost          DSHHostBridge
 	PickFolder       PickFolderFunc
+	PickFile         PickFileFunc
 	OpenExternal     OpenExternalFunc
 	OpenPath         OpenPathFunc
 	ShowItemInFolder ShowItemInFolderFunc
@@ -78,6 +83,7 @@ type Server struct {
 	token            string
 	uiFS             fs.FS
 	pickFolder       PickFolderFunc
+	pickFile         PickFileFunc
 	openExternal     OpenExternalFunc
 	openPath         OpenPathFunc
 	showItemInFolder ShowItemInFolderFunc
@@ -86,10 +92,12 @@ type Server struct {
 	serverVersion    string
 	authTimeout      time.Duration
 	hasCustomFactory bool
+	dshHost          DSHHostBridge
 
 	acpMgr *ACPManager
 
 	mu            sync.RWMutex
+	avatarMu      sync.Mutex
 	listener      net.Listener
 	httpSrv       *http.Server
 	clients       map[*wsClient]struct{}
@@ -100,6 +108,8 @@ type Server struct {
 	shutdownOnce    sync.Once
 	captainCacheMu  sync.RWMutex
 	jamCaptainCache map[string]string
+	gitCache        *gitProbeCache
+	skillsCache     *skillsCache
 }
 
 // New creates a new local desktop Server.
@@ -135,6 +145,7 @@ func New(opts Options) (*Server, error) {
 		token:            token,
 		uiFS:             opts.UIFS,
 		pickFolder:       opts.PickFolder,
+		pickFile:         opts.PickFile,
 		openExternal:     opts.OpenExternal,
 		openPath:         opts.OpenPath,
 		showItemInFolder: opts.ShowItemInFolder,
@@ -143,8 +154,11 @@ func New(opts Options) (*Server, error) {
 		serverVersion:    version,
 		authTimeout:      authTimeout,
 		hasCustomFactory: opts.ClientFactory != nil,
+		dshHost:          opts.DSHHost,
 		clients:          make(map[*wsClient]struct{}),
 		jamCaptainCache:  make(map[string]string),
+		gitCache:         newGitProbeCache(),
+		skillsCache:      newSkillsCache(),
 	}
 
 	// Pre-populate jam->captain routing cache from persisted store state so scoped WS
@@ -210,6 +224,9 @@ func (s *Server) Start() error {
 	// startups surface authRequired on the main workspace and 0-captain screen within 2-3s.
 	if !s.hasCustomFactory && initStatus.AcpReady {
 		s.startBackgroundAuthProbe()
+	}
+	if !s.hasCustomFactory {
+		s.acpMgr.WarmPiHostIfNeeded()
 	}
 
 	return nil
@@ -297,6 +314,9 @@ func (s *Server) broadcastDriveChanged(captainID, relPath string) {
 		return
 	}
 	cleaned := normalizeDriveRelPath(relPath)
+	if cleaned == "" || strings.HasPrefix(strings.ToLower(cleaned), "skills/") {
+		s.skillsCache.invalidateAll()
+	}
 	s.BroadcastStatePatch(store.StatePatch{
 		DriveChanged: &store.DriveChangedInfo{
 			CaptainID: cid,
@@ -403,6 +423,11 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 
+		if r.URL.Path == "/api/avatars" || strings.HasPrefix(r.URL.Path, avatarRoutePrefix) {
+			s.handleAvatarAsset(w, r)
+			return
+		}
+
 		s.handleStaticUI(w, r)
 	})
 }
@@ -448,6 +473,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter) {
 		"piAvailable":        status.PiAvailable,
 		"piVersion":          status.PiVersion,
 		"piSource":           status.PiSource,
+		"dshHost":            s.DSHHostSnapshot(),
 	}
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -488,22 +514,45 @@ func (s *Server) handleStaticUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctype := mime.TypeByExtension(filepath.Ext(target))
-	if ctype == "" {
-		if strings.HasSuffix(target, ".html") || strings.HasSuffix(target, ".htm") {
-			ctype = "text/html; charset=utf-8"
-		} else {
-			ctype = http.DetectContentType(data)
-		}
-	}
-	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Content-Type", staticUIMimeType(target, data))
 	if target == "index.html" {
 		w.Header().Set("Cache-Control", "no-store")
+	} else if strings.HasPrefix(target, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
 	}
+}
+
+func staticUIMimeType(target string, data []byte) string {
+	switch strings.ToLower(path.Ext(target)) {
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".woff2":
+		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".ttf":
+		return "font/ttf"
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	case ".json":
+		return "application/json"
+	}
+	if ctype := mime.TypeByExtension(filepath.Ext(target)); ctype != "" {
+		return ctype
+	}
+	return http.DetectContentType(data)
 }
 
 func safeTokenEqual(provided, expected string) bool {

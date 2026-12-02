@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -216,9 +217,11 @@ func TestCrewMCPIsolatedAuthAndFourToolsLifecycle(t *testing.T) {
 		"issue_read":        true,
 		"issue_update":      true,
 		"clarify_questions": true,
+		"worktree_diff":     true,
+		"git_inspect":       true,
 	}
 	if len(decoded.Result.Tools) != len(wantCrewTools) {
-		t.Fatalf("expected 4 crew tools, got %d", len(decoded.Result.Tools))
+		t.Fatalf("expected %d crew tools, got %d", len(wantCrewTools), len(decoded.Result.Tools))
 	}
 	for _, td := range decoded.Result.Tools {
 		if !wantCrewTools[td.Name] {
@@ -2542,5 +2545,288 @@ func TestDifficultyRoutingMCPDispatchConfirmAndListCrew(t *testing.T) {
 		gotCap.CrewOverrides.DifficultyRouting.Enabled ||
 		gotCap.CrewOverrides.DifficultyRouting.Complex.ThoughtLevel != "xhigh" {
 		t.Fatalf("expected captain difficultyRouting persisted and normalized, got %+v", gotCap.CrewOverrides)
+	}
+}
+
+func TestCrewMCPWorktreeDiffAndGitInspect(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "inspect-repo")
+	initTestGitRepo(t, repoDir, map[string]string{
+		"README.md":  "line one\n",
+		"src/app.go": "package main\n\nfunc run() string { return \"v1\" }\n",
+	})
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.AutoWakeCaptain = false
+	})
+
+	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "只读巡检测试船长",
+		DefaultWorkspacePath: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+
+	coderCrew, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:     capJam.ID,
+		Title:         "编码船员",
+		WorkspacePath: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew coder: %v", err)
+	}
+
+	wt, err := worktree.Create(repoDir, coderCrew.ID, "")
+	if err != nil {
+		t.Fatalf("worktree.Create: %v", err)
+	}
+	defer func() { _ = worktree.Discard(wt) }()
+	wt.CaptainID = capJam.ID
+	if err := st.SaveWorktree(*wt); err != nil {
+		t.Fatalf("SaveWorktree: %v", err)
+	}
+	coderCrew, _ = st.UpdateJam(coderCrew.ID, func(j *store.Jam) {
+		j.WorktreeID = wt.ID
+		j.WorkspacePath = wt.WtPath
+	})
+
+	// Create a real commit in wt.WtPath with multi-byte UTF-8 lines exceeding 32768 bytes when inspected.
+	runWtGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt.WtPath
+		if out, gitErr := cmd.CombinedOutput(); gitErr != nil {
+			t.Fatalf("wt git %v failed: %v (%s)", args, gitErr, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wt.WtPath, "src", "app.go"), []byte("package main\n\nfunc run() string { return \"v2\" }\n"), 0o644); err != nil {
+		t.Fatalf("write src/app.go: %v", err)
+	}
+	largeChunk := strings.Repeat("中文巡检日志记录_abcdefghijklmnopqrstuvwxyz0123456789\n", 900)
+	if err := os.WriteFile(filepath.Join(wt.WtPath, "src", "large.txt"), []byte(largeChunk), 0o644); err != nil {
+		t.Fatalf("write src/large.txt: %v", err)
+	}
+	runWtGit("add", "src/app.go", "src/large.txt")
+	runWtGit("commit", "-m", "feat: update app and large log")
+
+	// Also add uncommitted modification + untracked file in wt.WtPath.
+	if err := os.WriteFile(filepath.Join(wt.WtPath, "README.md"), []byte("line one\n   line two with spaces\n"), 0o644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.WtPath, "notes.txt"), []byte("未跟踪备忘录\n"), 0o644); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+
+	// Independent reviewer points to wt via ReviewTargetWorktreeID while WorkspacePath is repoDir.
+	reviewerCrew, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:              capJam.ID,
+		Title:                  "独立只读审查员",
+		CrewRole:               store.CrewRoleReviewer,
+		AcpMode:                "plan",
+		WorkspacePath:          repoDir,
+		ReviewTargetWorktreeID: wt.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew reviewer: %v", err)
+	}
+
+	// Plain crew with no worktree falls back to repoDir (GetRepoDiff).
+	repoCrew, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:     capJam.ID,
+		Title:         "主仓只读船员",
+		CrewRole:      store.CrewRoleExplorer,
+		WorkspacePath: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew repo: %v", err)
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: &mockClientFactory{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	// 1. worktree_diff resolves ReviewTargetWorktreeID first and truncates safely by runes.
+	diffRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "worktree_diff", map[string]any{})
+	if isErr || diffRes["ok"] != true {
+		t.Fatalf("worktree_diff failed: isErr=%v res=%+v", isErr, diffRes)
+	}
+	if diffRes["worktreeId"] != wt.ID || diffRes["branch"] != wt.Branch || diffRes["baseRef"] != wt.BaseCommit {
+		t.Fatalf("unexpected worktree_diff metadata: %+v", diffRes)
+	}
+	if diffRes["truncated"] != true {
+		t.Fatalf("expected default 32000 rune cap to truncate large diff, got truncated=%v", diffRes["truncated"])
+	}
+	unifiedDiff := diffRes["unifiedDiff"].(string)
+	if !utf8.ValidString(unifiedDiff) || utf8.RuneCountInString(unifiedDiff) != defaultWorktreeDiffMaxChars {
+		t.Fatalf("expected valid UTF-8 truncated to %d runes, got valid=%v runes=%d",
+			defaultWorktreeDiffMaxChars, utf8.ValidString(unifiedDiff), utf8.RuneCountInString(unifiedDiff))
+	}
+
+	diffSmall, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "worktree_diff", map[string]any{
+		"maxDiffChars":     1000,
+		"ignoreWhitespace": true,
+	})
+	if isErr || diffSmall["ok"] != true || diffSmall["truncated"] != true {
+		t.Fatalf("worktree_diff(maxDiffChars=1000) failed: isErr=%v res=%+v", isErr, diffSmall)
+	}
+	smallText := diffSmall["unifiedDiff"].(string)
+	if !utf8.ValidString(smallText) || utf8.RuneCountInString(smallText) != 1000 {
+		t.Fatalf("expected 1000 valid UTF-8 runes, got valid=%v runes=%d", utf8.ValidString(smallText), utf8.RuneCountInString(smallText))
+	}
+	if !strings.Contains(smallText, "src/app.go") {
+		t.Fatalf("expected diffSmall to mention src/app.go, got %q", smallText)
+	}
+
+	// Clamping maxDiffChars below 1000 should clamp to 1000.
+	diffClamped, isErr := callCrewMCPTool(t, srv, coderCrew.ID, "worktree_diff", map[string]any{
+		"maxDiffChars": 50,
+	})
+	if isErr || diffClamped["ok"] != true || diffClamped["worktreeId"] != wt.ID {
+		t.Fatalf("coder worktree_diff failed: isErr=%v res=%+v", isErr, diffClamped)
+	}
+	if gotRunes := utf8.RuneCountInString(diffClamped["unifiedDiff"].(string)); gotRunes != 1000 {
+		t.Fatalf("expected maxDiffChars=50 clamped to 1000 runes, got %d", gotRunes)
+	}
+	diffMaxClamped, isErr := callCrewMCPTool(t, srv, coderCrew.ID, "worktree_diff", map[string]any{
+		"maxDiffChars": 500000,
+	})
+	if isErr || diffMaxClamped["ok"] != true || diffMaxClamped["truncated"] != false {
+		t.Fatalf("worktree_diff(maxDiffChars=500000) failed: isErr=%v res=%+v", isErr, diffMaxClamped)
+	}
+
+	// 2. worktree_diff fallback to GetRepoDiff when no Worktree is attached.
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("line one\nmain repo uncommitted\n"), 0o644); err != nil {
+		t.Fatalf("write main repo README: %v", err)
+	}
+	repoDiffRes, isErr := callCrewMCPTool(t, srv, repoCrew.ID, "worktree_diff", map[string]any{})
+	if isErr || repoDiffRes["ok"] != true {
+		t.Fatalf("repo fallback worktree_diff failed: isErr=%v res=%+v", isErr, repoDiffRes)
+	}
+	if repoDiffRes["worktreeId"] != "" || !strings.Contains(repoDiffRes["unifiedDiff"].(string), "main repo uncommitted") {
+		t.Fatalf("unexpected repo fallback diff: %+v", repoDiffRes)
+	}
+
+	// 3. git_inspect status / log / diff / show in wt.WtPath.
+	cleanWtPath := filepath.Clean(wt.WtPath)
+
+	statusRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", map[string]any{
+		"action": "status",
+	})
+	if isErr || statusRes["ok"] != true || statusRes["dir"] != cleanWtPath {
+		t.Fatalf("git_inspect status failed: isErr=%v res=%+v", isErr, statusRes)
+	}
+	statusOut := statusRes["output"].(string)
+	if !strings.Contains(statusOut, "README.md") || !strings.Contains(statusOut, "notes.txt") {
+		t.Fatalf("expected status output to include README.md and notes.txt, got %q", statusOut)
+	}
+
+	logRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", map[string]any{
+		"action":   "log",
+		"rev":      wt.BaseCommit + "..HEAD",
+		"maxCount": 5,
+	})
+	if isErr || logRes["ok"] != true {
+		t.Fatalf("git_inspect log failed: isErr=%v res=%+v", isErr, logRes)
+	}
+	if !strings.Contains(logRes["output"].(string), "feat: update app and large log") {
+		t.Fatalf("expected log output to contain commit message, got %q", logRes["output"])
+	}
+
+	logClampRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", map[string]any{
+		"action":   "log",
+		"maxCount": 0,
+	})
+	if isErr || logClampRes["ok"] != true {
+		t.Fatalf("git_inspect log maxCount=0 failed: isErr=%v res=%+v", isErr, logClampRes)
+	}
+	if lines := strings.Split(strings.TrimSpace(logClampRes["output"].(string)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected maxCount=0 clamped to 1 commit line, got %d: %q", len(lines), logClampRes["output"])
+	}
+
+	diffWorkRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", map[string]any{
+		"action": "diff",
+	})
+	if isErr || diffWorkRes["ok"] != true || !strings.Contains(diffWorkRes["output"].(string), "line two with spaces") {
+		t.Fatalf("git_inspect working diff failed: isErr=%v res=%+v", isErr, diffWorkRes)
+	}
+
+	diffActionRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", map[string]any{
+		"action": "diff",
+		"rev":    wt.BaseCommit,
+		"path":   "src/app.go",
+	})
+	if isErr || diffActionRes["ok"] != true {
+		t.Fatalf("git_inspect diff failed: isErr=%v res=%+v", isErr, diffActionRes)
+	}
+	diffActionOut := diffActionRes["output"].(string)
+	if !strings.Contains(diffActionOut, `return "v2"`) || strings.Contains(diffActionOut, "large.txt") {
+		t.Fatalf("unexpected git_inspect diff output for src/app.go: %q", diffActionOut)
+	}
+
+	showScopedRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", map[string]any{
+		"action": "show",
+		"rev":    "HEAD",
+		"path":   "src/app.go",
+	})
+	if isErr || showScopedRes["ok"] != true {
+		t.Fatalf("git_inspect show scoped failed: isErr=%v res=%+v", isErr, showScopedRes)
+	}
+	if !strings.Contains(showScopedRes["output"].(string), `return "v2"`) {
+		t.Fatalf("expected show output for src/app.go, got %q", showScopedRes["output"])
+	}
+
+	// Verify git_inspect byte truncation <= 32768 with valid UTF-8 on large commit show.
+	showLargeRes, isErr := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", map[string]any{
+		"action": "show",
+		"rev":    "HEAD",
+	})
+	if isErr || showLargeRes["ok"] != true || showLargeRes["truncated"] != true {
+		t.Fatalf("git_inspect show large commit failed: isErr=%v res=%+v", isErr, showLargeRes)
+	}
+	largeOut := showLargeRes["output"].(string)
+	if len(largeOut) > maxGitInspectOutputBytes || !utf8.ValidString(largeOut) {
+		t.Fatalf("expected valid UTF-8 output <= %d bytes, got bytes=%d valid=%v",
+			maxGitInspectOutputBytes, len(largeOut), utf8.ValidString(largeOut))
+	}
+
+	// 4. Security & parameter validation rejections.
+	badCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"empty-action", map[string]any{"action": ""}},
+		{"invalid-action-commit", map[string]any{"action": "commit"}},
+		{"invalid-action-checkout", map[string]any{"action": "checkout"}},
+		{"show-missing-rev", map[string]any{"action": "show"}},
+		{"status-with-rev", map[string]any{"action": "status", "rev": "HEAD"}},
+		{"rev-flag-output", map[string]any{"action": "show", "rev": "--output=pwn"}},
+		{"rev-flag-leading-space", map[string]any{"action": "diff", "rev": " --output=pwn"}},
+		{"rev-flag-short", map[string]any{"action": "log", "rev": "-n10"}},
+		{"rev-whitespace-inject", map[string]any{"action": "diff", "rev": "HEAD --output=pwn"}},
+		{"rev-control-char", map[string]any{"action": "show", "rev": "HEAD\n--stat"}},
+		{"rev-dotdot-slash", map[string]any{"action": "diff", "rev": "../HEAD"}},
+		{"rev-colon-search", map[string]any{"action": "show", "rev": ":/init"}},
+		{"path-traversal-posix", map[string]any{"action": "diff", "path": "../outside.txt"}},
+		{"path-traversal-nested", map[string]any{"action": "diff", "path": "src/../../outside.txt"}},
+		{"path-traversal-win", map[string]any{"action": "diff", "path": `..\outside.txt`}},
+		{"path-abs-posix", map[string]any{"action": "diff", "path": "/etc/passwd"}},
+		{"path-abs-win", map[string]any{"action": "diff", "path": `C:\Windows\win.ini`}},
+		{"path-flag-prefix", map[string]any{"action": "diff", "path": "--output=pwn"}},
+		{"path-clean-flag", map[string]any{"action": "diff", "path": "./-rf"}},
+	}
+	for _, tc := range badCases {
+		res, rejected := callCrewMCPTool(t, srv, reviewerCrew.ID, "git_inspect", tc.args)
+		if !rejected {
+			t.Fatalf("case %s MUST be rejected with error, got success: %+v", tc.name, res)
+		}
 	}
 }

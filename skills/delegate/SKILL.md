@@ -5,14 +5,18 @@ description: Write a delegation brief a crew worker can execute alone — goal, 
 
 # Delegate
 
-A crew worker cannot see your conversation or its siblings, and runs in its own isolated git worktree. The brief is all it gets.
+A crew worker cannot see your conversation or sibling threads; code-editing roles (`coder`) run in an isolated git worktree by default (`useWorktree: true`). The brief is all it gets.
+
+Dispatch via `dispatch_crew` (Go) or `crew_dispatch` (DSH); follow up or request rework via `message_crew` (Go) or `crew_message` (DSH).
 
 Every brief, in this order:
 
-1. **Goal** — one sentence: what outcome, not what steps.
-2. **Scope** — the exact slice it owns.
-3. **Evidence** — the command + expected output, or the artifact, that proves done. If you cannot name it, the unit is not scoped yet: shrink it until you can.
-4. **Boundaries** — paths it may write inside its worktree, paths it must not touch (including read-only Captain Drive files via `drive_read`), and actions it must not take.
-5. **Report format** — what its final `report_to_captain` call and final reply must contain (default: `PASS`/`ISSUES`/`BLOCKED` + concrete evidence).
+1. **Goal** — one sentence: what outcome, not step-by-step micro-instructions.
+2. **Scope** — exact files, modules, or questions owned.
+3. **Evidence** — exact command + expected output, or artifact path, that proves done. If unspecifiable, shrink the unit first.
+4. **Boundaries** — writable paths inside its worktree, forbidden paths (never edit sibling worktrees or Captain Drive files directly), and forbidden actions (no destructive git ops).
+5. **Report format** — require `report_to_captain`:
+   - **Go backend**: `report_to_captain(state="final", summary, reportMarkdown?, reviewVerdict?)` (plus `issue_update` if bound to `TSK-N`; defaults to `PASS` / `ISSUES` / `BLOCKED` + concrete evidence).
+   - **DSH backend**: `report_to_captain(state="final" | "blocked" | "progress", summary)` + concise closing answer.
 
-Never send a brief that is just a task title. One extra sentence of context beats a reply asking what you meant.
+Never dispatch a bare task title. One extra sentence of context beats a blocked reply.

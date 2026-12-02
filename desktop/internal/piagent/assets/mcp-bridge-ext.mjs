@@ -195,149 +195,186 @@ function extractTextSummary(contentItems) {
 		.trim();
 }
 
-export default async function (pi) {
-	const alwaysAllowedTools = new Set();
-
-	// 1. Register HTTP MCP tools exposed via AGY_MCP_SERVERS_JSON
-	const rawServers = String(process.env.AGY_MCP_SERVERS_JSON || "").trim();
-	if (rawServers) {
-		let servers = [];
-		try {
-			const parsed = JSON.parse(rawServers);
-			if (Array.isArray(parsed)) {
-				servers = parsed;
-			}
-		} catch (err) {
-			console.error(`[agy-mcp-bridge] invalid AGY_MCP_SERVERS_JSON: ${err instanceof Error ? err.message : String(err)}`);
-		}
-
-		for (const serverCfg of servers) {
-			if (!serverCfg || typeof serverCfg !== "object") continue;
-			const url = String(serverCfg.url || "").trim();
-			if (!url) continue;
-
-			const serverName = sanitizeIdentifier(serverCfg.name, "mcp");
-			const client = createHttpMcpClient(serverCfg);
-
-			try {
-				await client.initialize();
-				const tools = await client.listTools();
-				for (const tool of tools) {
-					if (!tool || !tool.name) continue;
-					const originalName = String(tool.name).trim();
-					if (!originalName) continue;
-
-					const safeTool = sanitizeIdentifier(originalName, "tool");
-					const registeredName = `mcp_${serverName}_${safeTool}`;
-					const description = String(tool.description || `MCP tool ${originalName} from ${serverName}`).trim();
-					const snippet = description.split(/\r?\n/)[0].slice(0, 140);
-
-					pi.registerTool({
-						name: registeredName,
-						label: `${serverName}:${originalName}`,
-						description,
-						promptSnippet: snippet,
-						parameters: normalizeJsonSchema(tool.inputSchema),
-						async execute(_toolCallId, params, signal) {
-							const result = await client.callTool(originalName, params, signal);
-							const content = formatMcpContent(result);
-							if (result?.isError) {
-								const errMsg = extractTextSummary(content) || `MCP tool ${registeredName} returned an error`;
-								throw new Error(errMsg);
-							}
-							return {
-								content,
-								details: {
-									mcpServer: serverName,
-									mcpTool: originalName,
-								},
-							};
-						},
-					});
-				}
-			} catch (err) {
-				console.error(
-					`[agy-mcp-bridge] failed to initialize MCP server "${serverName}" (${url}): ${
-						err instanceof Error ? err.message : String(err)
-					}`,
-				);
-			}
-		}
+function resolveServersFromOptionsOrEnv(options) {
+	if (Array.isArray(options?.mcpServers)) {
+		return options.mcpServers;
 	}
+	const rawServers = String(process.env.AGY_MCP_SERVERS_JSON || "").trim();
+	if (!rawServers) {
+		return [];
+	}
+	try {
+		const parsed = JSON.parse(rawServers);
+		return Array.isArray(parsed) ? parsed : [];
+	} catch (err) {
+		console.error(`[agy-mcp-bridge] invalid AGY_MCP_SERVERS_JSON: ${err instanceof Error ? err.message : String(err)}`);
+		return [];
+	}
+}
 
-	// 2. Enforce ACP permission mode on tool_call lifecycle hook
-	pi.on("tool_call", async (event, ctx) => {
-		const mode = readPermissionMode();
-		const toolName = String(event.toolName || "").trim();
+async function connectAndRegisterMcpServer(pi, serverCfg) {
+	if (!serverCfg || typeof serverCfg !== "object") return;
+	const url = String(serverCfg.url || "").trim();
+	if (!url) return;
 
-		if (mode === "auto") {
-			return undefined;
+	const serverName = sanitizeIdentifier(serverCfg.name, "mcp");
+	const client = createHttpMcpClient(serverCfg);
+
+	try {
+		await client.initialize();
+		const tools = await client.listTools();
+		for (const tool of tools) {
+			if (!tool || !tool.name) continue;
+			const originalName = String(tool.name).trim();
+			if (!originalName) continue;
+
+			const safeTool = sanitizeIdentifier(originalName, "tool");
+			const registeredName = `mcp_${serverName}_${safeTool}`;
+			const description = String(tool.description || `MCP tool ${originalName} from ${serverName}`).trim();
+			const snippet = description.split(/\r?\n/)[0].slice(0, 140);
+
+			pi.registerTool({
+				name: registeredName,
+				label: `${serverName}:${originalName}`,
+				description,
+				promptSnippet: snippet,
+				parameters: normalizeJsonSchema(tool.inputSchema),
+				async execute(_toolCallId, params, signal) {
+					const result = await client.callTool(originalName, params, signal);
+					const content = formatMcpContent(result);
+					if (result?.isError) {
+						const errMsg = extractTextSummary(content) || `MCP tool ${registeredName} returned an error`;
+						throw new Error(errMsg);
+					}
+					return {
+						content,
+						details: {
+							mcpServer: serverName,
+							mcpTool: originalName,
+						},
+					};
+				},
+			});
 		}
+	} catch (err) {
+		console.error(
+			`[agy-mcp-bridge] failed to initialize MCP server "${serverName}" (${url}): ${
+				err instanceof Error ? err.message : String(err)
+			}`,
+		);
+	}
+}
 
-		if (mode === "plan") {
-			if (WRITE_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName)) {
-				return {
-					block: true,
-					reason: `当前处于只读计划模式 (plan)，已禁止执行 ${toolName} 操作。`,
-				};
+/**
+ * Create a Pi extension factory for bridging HTTP MCP servers and enforcing
+ * ACP permission modes. Supports in-memory injection when running inside the
+ * multi-session Pi Host as well as env-var configuration for standalone CLI runs.
+ */
+export function createMcpBridgeExtension(options = {}) {
+	const hasInlineServers = Array.isArray(options?.mcpServers);
+	const inlineServers = hasInlineServers ? options.mcpServers : null;
+	const permissionModeGetter = typeof options?.getPermissionMode === "function" ? options.getPermissionMode : null;
+	const allowedToolsSeed = options?.alwaysAllowedTools instanceof Set ? options.alwaysAllowedTools : null;
+
+	return async function (pi) {
+		const alwaysAllowedTools = allowedToolsSeed || new Set();
+		const resolveMode = () => {
+			if (permissionModeGetter) {
+				return String(permissionModeGetter() || "default").trim().toLowerCase() || "default";
 			}
-			return undefined;
+			return readPermissionMode();
+		};
+
+		// 1. Register HTTP MCP tools concurrently for faster session bootstrap
+		const servers = hasInlineServers ? inlineServers : resolveServersFromOptionsOrEnv(options);
+		if (servers.length > 0) {
+			await Promise.all(servers.map((serverCfg) => connectAndRegisterMcpServer(pi, serverCfg)));
 		}
 
-		if (READ_ONLY_TOOLS.has(toolName)) {
-			return undefined;
-		}
+		// 2. Enforce ACP permission mode on tool_call lifecycle hook
+		pi.on("tool_call", async (event, ctx) => {
+			const mode = resolveMode();
+			const toolName = String(event.toolName || "").trim();
 
-		// Built-in MCP tools registered by bridge are allowed directly unless blocked elsewhere
-		if (toolName.startsWith("mcp_")) {
-			return undefined;
-		}
-
-		let needsPrompt = false;
-		if (mode === "accept-edits") {
-			if (WRITE_TOOLS.has(toolName)) {
+			if (mode === "auto") {
 				return undefined;
 			}
-			if (SHELL_TOOLS.has(toolName)) {
-				needsPrompt = true;
-			}
-		} else {
-			// "default" or any unknown mode: ask permission for writes and shell commands
-			if (WRITE_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName)) {
-				needsPrompt = true;
-			}
-		}
 
-		if (!needsPrompt || alwaysAllowedTools.has(toolName)) {
-			return undefined;
-		}
+			if (mode === "plan") {
+				if (SHELL_TOOLS.has(toolName)) {
+					return {
+						block: true,
+						reason: "当前处于只读计划模式 (plan)，已禁止执行 bash 操作。请使用 read/grep/find/ls 读取文件，或使用只读 MCP 工具 mcp_crew_worktree_diff / mcp_crew_git_inspect 查看 Git 改动与历史。",
+					};
+				}
+				if (WRITE_TOOLS.has(toolName)) {
+					return {
+						block: true,
+						reason: `当前处于只读计划模式 (plan)，已禁止执行 ${toolName} 操作。`,
+					};
+				}
+				return undefined;
+			}
 
-		if (!ctx?.ui?.select) {
+			if (READ_ONLY_TOOLS.has(toolName)) {
+				return undefined;
+			}
+
+			// Built-in MCP tools registered by bridge are allowed directly unless blocked elsewhere
+			if (toolName.startsWith("mcp_")) {
+				return undefined;
+			}
+
+			let needsPrompt = false;
+			if (mode === "accept-edits") {
+				if (WRITE_TOOLS.has(toolName)) {
+					return undefined;
+				}
+				if (SHELL_TOOLS.has(toolName)) {
+					needsPrompt = true;
+				}
+			} else {
+				// "default" or any unknown mode: ask permission for writes and shell commands
+				if (WRITE_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName)) {
+					needsPrompt = true;
+				}
+			}
+
+			if (!needsPrompt || alwaysAllowedTools.has(toolName)) {
+				return undefined;
+			}
+
+			if (!ctx?.ui?.select) {
+				return {
+					block: true,
+					reason: `无法向宿主请求 ${toolName} 权限确认。`,
+				};
+			}
+
+			const payload = {
+				toolCallId: event.toolCallId || "",
+				toolName,
+				input: event.input ?? {},
+			};
+			const title = `${PERM_PREFIX}${JSON.stringify(payload)}`;
+			const choice = await ctx.ui.select(title, ["allow_once", "allow_always", "reject_once"]);
+
+			if (choice === "allow_always") {
+				alwaysAllowedTools.add(toolName);
+				return undefined;
+			}
+			if (choice === "allow_once") {
+				return undefined;
+			}
+
 			return {
 				block: true,
-				reason: `无法向宿主请求 ${toolName} 权限确认。`,
+				reason: `用户拒绝了工具操作：${toolName}`,
 			};
-		}
+		});
+	};
+}
 
-		const payload = {
-			toolCallId: event.toolCallId || "",
-			toolName,
-			input: event.input ?? {},
-		};
-		const title = `${PERM_PREFIX}${JSON.stringify(payload)}`;
-		const choice = await ctx.ui.select(title, ["allow_once", "allow_always", "reject_once"]);
-
-		if (choice === "allow_always") {
-			alwaysAllowedTools.add(toolName);
-			return undefined;
-		}
-		if (choice === "allow_once") {
-			return undefined;
-		}
-
-		return {
-			block: true,
-			reason: `用户拒绝了工具操作：${toolName}`,
-		};
-	});
+export default async function (pi) {
+	return await createMcpBridgeExtension()(pi);
 }

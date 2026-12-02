@@ -33,6 +33,10 @@ type WindowShortcutSpec struct {
 
 // DefaultWindowShortcuts defines the Captain native keyboard shortcuts intercepted
 // via MyGo's WebApplicationShortcuts and dispatched as `captain-shortcut` CustomEvents.
+//
+// Note: UI-handled shortcuts such as Ctrl+Shift+N, Ctrl+L, Ctrl+1..9, Alt+[, and Alt+]
+// are intentionally NOT listed here; MyGo's webShortcutScript does not preventDefault()
+// unmatched combos, so WebView2 forwards them directly to DOM `keydown` in App.tsx.
 var DefaultWindowShortcuts = []WindowShortcutSpec{
 	{Key: "K", Ctrl: true, Action: "command-palette"},
 	{Key: "N", Ctrl: true, Action: "new-thread"},
@@ -86,6 +90,7 @@ func ParseThemeSource(pref string) mygo.ThemeSource {
 // so Wave 2 server wiring can attach them to server.Options in one step.
 type ServerCallbacks struct {
 	PickFolder       func(defaultPath, title string) (string, bool, error)
+	PickFile         func(defaultPath, title string, extensions []string) (string, bool, error)
 	OpenExternal     func(rawURL string) error
 	OpenPath         func(rawPath string) error
 	ShowItemInFolder func(rawPath string) error
@@ -138,6 +143,7 @@ func (s *NativeShell) Helpers() *DesktopShellHelpers {
 func (s *NativeShell) Callbacks() ServerCallbacks {
 	return ServerCallbacks{
 		PickFolder:       s.helpers.PickFolder,
+		PickFile:         s.helpers.PickFile,
 		OpenExternal:     s.helpers.OpenExternal,
 		OpenPath:         s.helpers.OpenPath,
 		ShowItemInFolder: s.helpers.ShowItemInFolder,

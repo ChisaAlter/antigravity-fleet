@@ -83,18 +83,92 @@ function runNpmBuildUi() {
   }
 }
 
-function syncEmbeddedUi(distUiHtml, embedHtml) {
+function collectDirManifest(rootDir) {
+  const map = new Map();
+  if (!fs.existsSync(rootDir)) {
+    return map;
+  }
+  const walk = (dirPath) => {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        const rel = path.relative(rootDir, fullPath).split(path.sep).join('/');
+        map.set(rel, sha256File(fullPath));
+      }
+    }
+  };
+  walk(rootDir);
+  return map;
+}
+
+function manifestsEqual(left, right) {
+  if (left.size !== right.size) {
+    return false;
+  }
+  for (const [rel, hash] of left.entries()) {
+    if (right.get(rel) !== hash) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function syncEmbeddedUi(distUiDir, embedDir) {
+  const distUiHtml = path.join(distUiDir, 'index.html');
   if (!fs.existsSync(distUiHtml)) {
     throw new Error(`Missing built UI bundle at ${distUiHtml}`);
   }
-  fs.mkdirSync(path.dirname(embedHtml), { recursive: true });
-  const srcHash = sha256File(distUiHtml);
-  if (fs.existsSync(embedHtml) && sha256File(embedHtml) === srcHash) {
-    console.log('  ui_embed/index.html is already up to date.');
+  fs.mkdirSync(embedDir, { recursive: true });
+  const srcManifest = collectDirManifest(distUiDir);
+  if (srcManifest.size === 0 || !srcManifest.has('index.html')) {
+    throw new Error(`Frontend build directory ${distUiDir} is empty or missing index.html`);
+  }
+  const dstManifest = collectDirManifest(embedDir);
+  if (manifestsEqual(srcManifest, dstManifest)) {
+    console.log(`  ui_embed/ is already up to date (${srcManifest.size} files).`);
     return;
   }
-  fs.copyFileSync(distUiHtml, embedHtml);
-  console.log('  Synced dist/ui/index.html -> desktop/cmd/captain-desktop/ui_embed/index.html');
+
+  const resolvedEmbedRoot = path.resolve(embedDir);
+  for (const oldRel of dstManifest.keys()) {
+    if (!srcManifest.has(oldRel)) {
+      const oldFull = path.resolve(resolvedEmbedRoot, ...oldRel.split('/'));
+      if (oldFull.startsWith(resolvedEmbedRoot + path.sep)) {
+        fs.rmSync(oldFull, { force: true });
+      }
+    }
+  }
+
+  let copiedCount = 0;
+  for (const [rel, hash] of srcManifest.entries()) {
+    if (dstManifest.get(rel) === hash) {
+      continue;
+    }
+    const srcFile = path.join(distUiDir, ...rel.split('/'));
+    const dstFile = path.join(resolvedEmbedRoot, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+    fs.copyFileSync(srcFile, dstFile);
+    copiedCount += 1;
+  }
+
+  const pruneEmptyDirs = (dirPath) => {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        const sub = path.join(dirPath, entry.name);
+        pruneEmptyDirs(sub);
+        if (fs.readdirSync(sub).length === 0) {
+          fs.rmdirSync(sub);
+        }
+      }
+    }
+  };
+  pruneEmptyDirs(resolvedEmbedRoot);
+  console.log(`  Synced dist/ui/ -> desktop/cmd/captain-desktop/ui_embed/ (${srcManifest.size} total files, ${copiedCount} updated).`);
 }
 
 function resolveGoBuildEnv() {
@@ -440,8 +514,8 @@ function main() {
   const version = pkg.version || '0.1.0';
 
   const desktopDir = path.join(REPO_ROOT, 'desktop');
-  const distUiHtml = path.join(REPO_ROOT, 'dist', 'ui', 'index.html');
-  const embedHtml = path.join(desktopDir, 'cmd', 'captain-desktop', 'ui_embed', 'index.html');
+  const distUiDir = path.join(REPO_ROOT, 'dist', 'ui');
+  const embedDir = path.join(desktopDir, 'cmd', 'captain-desktop', 'ui_embed');
   const iconPngPath = path.join(desktopDir, 'cmd', 'captain-desktop', 'assets', 'icon.png');
   const licensePath = path.join(REPO_ROOT, 'LICENSE');
   const readmeEnPath = path.join(REPO_ROOT, 'README.md');
@@ -451,7 +525,7 @@ function main() {
   if (!skipUi) {
     runNpmBuildUi();
   }
-  syncEmbeddedUi(distUiHtml, embedHtml);
+  syncEmbeddedUi(distUiDir, embedDir);
 
   console.log('[2/4] Preparing Go toolchain environment & icon containers...');
   const goEnv = resolveGoBuildEnv();

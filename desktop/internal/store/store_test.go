@@ -2358,3 +2358,269 @@ func TestDifficultyRoutingResolutionAndCloneIsolation(t *testing.T) {
 		t.Fatalf("expected disabled DifficultyRouting to ignore tier and fall back to DefaultProfile, got prof=%+v applied=%q", disabledProf, disabledApplied)
 	}
 }
+
+func TestCaptainMetaExtensionsSidebarPrefsReorderAndAvatarRefs(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	// 1. Create captains with extended fields.
+	_, cap1, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:       "舰长一",
+		Avatar:      "asset:0123456789abcdef.png",
+		AccentColor: " #1A73E8 ",
+		Pinned:      true,
+		SortOrder:   10,
+		GroupTag:    " 核心组 ",
+		Archived:    false,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain 1 failed: %v", err)
+	}
+	if cap1.AccentColor != "#1A73E8" || !cap1.Pinned || cap1.SortOrder != 10 || cap1.GroupTag != "核心组" || cap1.Archived {
+		t.Fatalf("unexpected cap1 meta: %+v", cap1)
+	}
+
+	_, cap2, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:    "舰长二",
+		Avatar:   "asset:0123456789abcdef.png",
+		Archived: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain 2 failed: %v", err)
+	}
+
+	_, cap3, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:  "舰长三",
+		Avatar: "helm",
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain 3 failed: %v", err)
+	}
+
+	// 2. SidebarPrefs persistence, normalization, clone isolation, and camelCase JSON tags.
+	updatedSettings, err := st.UpdateSettings(func(s *AppSettings) {
+		s.SidebarPrefs = &SidebarViewPrefs{
+			Mode:                " GRID ",
+			Density:             "COMPACT",
+			SortBy:              "RECENT",
+			GroupBy:             "WORKSPACE",
+			WidthPx:             320,
+			CollapsedCaptainIds: []string{cap1.JamID, " ", cap1.JamID},
+			ArchivedOpen:        true,
+		}
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings SidebarPrefs failed: %v", err)
+	}
+	if updatedSettings.SidebarPrefs == nil ||
+		updatedSettings.SidebarPrefs.Mode != SidebarModeGrid ||
+		updatedSettings.SidebarPrefs.Density != SidebarDensityCompact ||
+		updatedSettings.SidebarPrefs.SortBy != CaptainSortRecent ||
+		updatedSettings.SidebarPrefs.GroupBy != CaptainGroupWorkspace ||
+		updatedSettings.SidebarPrefs.WidthPx != 320 ||
+		len(updatedSettings.SidebarPrefs.CollapsedCaptainIds) != 1 ||
+		updatedSettings.SidebarPrefs.CollapsedCaptainIds[0] != cap1.JamID ||
+		!updatedSettings.SidebarPrefs.ArchivedOpen {
+		t.Fatalf("unexpected normalized SidebarPrefs: %+v", updatedSettings.SidebarPrefs)
+	}
+	// Mutating returned slice must not affect store state.
+	updatedSettings.SidebarPrefs.Mode = "rail"
+	updatedSettings.SidebarPrefs.CollapsedCaptainIds[0] = "tampered"
+	if st.GetSettings().SidebarPrefs.Mode != SidebarModeGrid || st.GetSettings().SidebarPrefs.CollapsedCaptainIds[0] != cap1.JamID {
+		t.Fatalf("cloneSettings did not deep-clone SidebarPrefs")
+	}
+
+	rawSettings, err := json.Marshal(st.GetSettings())
+	if err != nil {
+		t.Fatalf("marshal settings failed: %v", err)
+	}
+	for _, needle := range []string{
+		`"sidebarPrefs":{`,
+		`"mode":"grid"`,
+		`"density":"compact"`,
+		`"sortBy":"recent"`,
+		`"groupBy":"workspace"`,
+		`"widthPx":320`,
+		`"collapsedCaptainIds":["` + cap1.JamID + `"]`,
+		`"archivedOpen":true`,
+	} {
+		if !strings.Contains(string(rawSettings), needle) {
+			t.Fatalf("settings JSON missing %s in: %s", needle, string(rawSettings))
+		}
+	}
+
+	// 3. ReorderCaptains: partial list, validation error rollback, and full persistence.
+	if _, err := st.ReorderCaptains(nil); err == nil {
+		t.Fatalf("expected error on empty ReorderCaptains")
+	}
+	if _, err := st.ReorderCaptains([]string{"cap_missing"}); err == nil {
+		t.Fatalf("expected error on missing captain id")
+	}
+	// Partial reorder [cap3, cap1] -> cap3=1, cap1=2, remaining cap2=3.
+	reordered, err := st.ReorderCaptains([]string{cap3.JamID, cap1.JamID, cap3.JamID})
+	if err != nil {
+		t.Fatalf("ReorderCaptains partial failed: %v", err)
+	}
+	if len(reordered) != 3 ||
+		reordered[0].JamID != cap3.JamID || reordered[0].SortOrder != 1 ||
+		reordered[1].JamID != cap1.JamID || reordered[1].SortOrder != 2 ||
+		reordered[2].JamID != cap2.JamID || reordered[2].SortOrder != 3 {
+		t.Fatalf("unexpected ReorderCaptains order: %+v", reordered)
+	}
+
+	// Reopen from disk to confirm all extended CaptainMeta, SidebarPrefs, and SortOrder persisted.
+	reopened, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	reloadedCaps := reopened.ListCaptains()
+	if len(reloadedCaps) != 3 ||
+		reloadedCaps[0].JamID != cap3.JamID || reloadedCaps[0].SortOrder != 1 ||
+		reloadedCaps[1].JamID != cap1.JamID || reloadedCaps[1].SortOrder != 2 || !reloadedCaps[1].Pinned || reloadedCaps[1].AccentColor != "#1A73E8" || reloadedCaps[1].GroupTag != "核心组" ||
+		reloadedCaps[2].JamID != cap2.JamID || reloadedCaps[2].SortOrder != 3 || !reloadedCaps[2].Archived {
+		t.Fatalf("reloaded captains mismatch: %+v", reloadedCaps)
+	}
+	if sp := reopened.GetSettings().SidebarPrefs; sp == nil || sp.Mode != SidebarModeGrid || !sp.ArchivedOpen {
+		t.Fatalf("reloaded SidebarPrefs mismatch: %+v", sp)
+	}
+
+	// 4. IsAvatarAssetReferenced checks shared references and removal.
+	if !reopened.IsAvatarAssetReferenced("0123456789abcdef.png") {
+		t.Fatalf("expected 0123456789abcdef.png referenced")
+	}
+	if !reopened.IsAvatarAssetReferenced("ASSET:0123456789ABCDEF.PNG") && !reopened.IsAvatarAssetReferenced("asset:0123456789ABCDEF.PNG") {
+		t.Fatalf("expected case-insensitive asset: prefix reference match")
+	}
+	if reopened.IsAvatarAssetReferenced("deadbeef00000000.png") {
+		t.Fatalf("unexpected reference for unreferenced asset")
+	}
+
+	// Changing cap1's avatar still keeps reference via cap2.
+	if _, ok := reopened.UpdateCaptain(cap1.JamID, func(c *CaptainMeta) {
+		c.Avatar = "compass"
+	}); !ok {
+		t.Fatalf("UpdateCaptain cap1 failed")
+	}
+	if !reopened.IsAvatarAssetReferenced("0123456789abcdef.png") {
+		t.Fatalf("expected reference still true while cap2 uses the asset")
+	}
+
+	// Deleting cap2 removes the last reference.
+	if found, err := reopened.DeleteJam(cap2.JamID); err != nil || !found {
+		t.Fatalf("DeleteJam cap2 failed: found=%v err=%v", found, err)
+	}
+	if reopened.IsAvatarAssetReferenced("0123456789abcdef.png") {
+		t.Fatalf("expected reference false after last referencing captain was deleted")
+	}
+}
+
+func TestWorktreeReviewHealAndDeleteJamCleanup(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	capJam, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "审查恢复船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain failed: %v", err)
+	}
+	coder1, _, err := st.CreateCrew(CreateCrewParams{CaptainID: capJam.ID, Title: "编码船员1", CrewRole: CrewRoleCoder})
+	if err != nil {
+		t.Fatalf("CreateCrew coder1 failed: %v", err)
+	}
+	coder2, _, err := st.CreateCrew(CreateCrewParams{CaptainID: capJam.ID, Title: "编码船员2", CrewRole: CrewRoleCoder})
+	if err != nil {
+		t.Fatalf("CreateCrew coder2 failed: %v", err)
+	}
+	reviewer1, _, err := st.CreateCrew(CreateCrewParams{
+		CaptainID: capJam.ID,
+		Title:     "独立审查员1",
+		CrewRole:  CrewRoleReviewer,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew reviewer1 failed: %v", err)
+	}
+	reviewer2, _, err := st.CreateCrew(CreateCrewParams{
+		CaptainID: capJam.ID,
+		Title:     "独立审查员2",
+		CrewRole:  CrewRoleReviewer,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew reviewer2 failed: %v", err)
+	}
+
+	if err := st.SaveWorktree(WorktreeRecord{
+		ID:        "wt_running",
+		JamID:     coder1.ID,
+		CaptainID: capJam.ID,
+		RepoRoot:  dir,
+		WtPath:    filepath.Join(dir, "wt_running"),
+		Branch:    "crew/running",
+		Status:    "active",
+	}); err != nil {
+		t.Fatalf("SaveWorktree wt_running failed: %v", err)
+	}
+	if err := st.SaveWorktree(WorktreeRecord{
+		ID:        "wt_passed",
+		JamID:     coder2.ID,
+		CaptainID: capJam.ID,
+		RepoRoot:  dir,
+		WtPath:    filepath.Join(dir, "wt_passed"),
+		Branch:    "crew/passed",
+		Status:    "active",
+	}); err != nil {
+		t.Fatalf("SaveWorktree wt_passed failed: %v", err)
+	}
+
+	if _, err := st.UpdateWorktreeReview("wt_running", WorktreeReviewRunning, reviewer1.ID, "审查中"); err != nil {
+		t.Fatalf("UpdateWorktreeReview wt_running failed: %v", err)
+	}
+	if _, err := st.UpdateWorktreeReview("wt_passed", WorktreeReviewPassed, reviewer2.ID, "已通过"); err != nil {
+		t.Fatalf("UpdateWorktreeReview wt_passed failed: %v", err)
+	}
+
+	// Deleting reviewer1 clears ReviewCrewID and resets WorktreeReviewRunning -> WorktreeReviewNone,
+	// while leaving unrelated WorktreeReviewPassed untouched.
+	delRes, err := st.DeleteJamDetailed(reviewer1.ID)
+	if err != nil || !delRes.Found {
+		t.Fatalf("DeleteJamDetailed reviewer1 failed: res=%+v err=%v", delRes, err)
+	}
+	if len(delRes.UpdatedWorktrees) != 1 || delRes.UpdatedWorktrees[0].ID != "wt_running" {
+		t.Fatalf("expected UpdatedWorktrees=[wt_running], got %+v", delRes.UpdatedWorktrees)
+	}
+	wtRunningAfterDel, ok := st.GetWorktree("wt_running")
+	if !ok {
+		t.Fatalf("expected wt_running to remain present after deleting independent reviewer")
+	}
+	if wtRunningAfterDel.ReviewStatus != WorktreeReviewNone || wtRunningAfterDel.ReviewCrewID != "" {
+		t.Fatalf("expected wt_running reset to none with empty ReviewCrewID, got %+v", wtRunningAfterDel)
+	}
+	wtPassedAfterDel, ok := st.GetWorktree("wt_passed")
+	if !ok || wtPassedAfterDel.ReviewStatus != WorktreeReviewPassed || wtPassedAfterDel.ReviewCrewID != reviewer2.ID {
+		t.Fatalf("expected unrelated wt_passed to remain passed with reviewer2, got %+v (ok=%v)", wtPassedAfterDel, ok)
+	}
+
+	// Re-mark wt_running as WorktreeReviewRunning before reopening the store to verify healOnStartupLocked.
+	if _, err := st.UpdateWorktreeReview("wt_running", WorktreeReviewRunning, reviewer2.ID, "重启前遗留 running"); err != nil {
+		t.Fatalf("UpdateWorktreeReview wt_running before reopen failed: %v", err)
+	}
+	reopened, err := New(dir)
+	if err != nil {
+		t.Fatalf("reopen New failed: %v", err)
+	}
+	wtHealed, ok := reopened.GetWorktree("wt_running")
+	if !ok {
+		t.Fatalf("expected wt_running present after reopen")
+	}
+	if wtHealed.ReviewStatus != WorktreeReviewNone || wtHealed.ReviewCrewID != "" {
+		t.Fatalf("expected healOnStartupLocked to reset running->none and clear ReviewCrewID, got %+v", wtHealed)
+	}
+	wtPassedHealed, ok := reopened.GetWorktree("wt_passed")
+	if !ok || wtPassedHealed.ReviewStatus != WorktreeReviewPassed || wtPassedHealed.ReviewCrewID != reviewer2.ID {
+		t.Fatalf("expected wt_passed intact after healOnStartupLocked, got %+v (ok=%v)", wtPassedHealed, ok)
+	}
+}

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CREW_TIER_META,
   DEFAULT_MODEL,
@@ -28,6 +29,7 @@ import {
   type CrewExecutionTarget,
   type CrewRole,
   type DeltaStepPayload,
+  type DriveFileInfo,
   type EffortTier,
   type ErrorEventPayload,
   type EventRecord,
@@ -44,23 +46,29 @@ import {
   type WorkspaceFileEntry,
   type WorktreeRecord,
 } from '../../shared/protocol';
-import { bridge, type BridgeStatus, type StreamDelta, type StreamItem } from '../bridge';
+import { bridge, useJamDelta, useJamEvents, type BridgeStatus, type StreamDelta, type StreamItem } from '../bridge';
 import { formatAltShortcut, formatShortcut } from '../platform';
+import type { BridgeTab } from './BridgePanel';
+import { resolvePathAgainstBase, type GenUiHostAction } from './GenerativeUI';
 import {
   CaptainAvatar,
   DotMatrix3x3,
   IconAlertCircle,
   IconArrowDown,
   IconBranch,
+  IconBrandBadge,
   IconCheck,
+  IconCheckSquare,
   IconChevDown,
   IconChevLeft,
   IconChevRight,
   IconChevUp,
+  IconClock,
   IconClose,
   IconCloud,
   IconCopy,
   IconDiff,
+  IconDrive,
   IconEdit,
   IconFile,
   IconFolder,
@@ -83,27 +91,47 @@ import {
   LiveTimer,
 } from './Icons';
 import { Markdown } from './Markdown';
+import {
+  applyMentionInsertion,
+  buildMentionCatalog,
+  extractPromptHistory,
+  findMentionSpanAtCursor,
+  useCaptainTasks,
+  useComposerDraft,
+  usePromptHistory,
+  type MentionOption,
+} from './chat/ComposerState';
+import {
+  VIRTUAL_TRANSCRIPT_THRESHOLD,
+  VirtualTranscript,
+  buildIncrementalMinimapEntries,
+  createMinimapIndexCache,
+  type MinimapEntry,
+  type VirtualTranscriptHandle,
+} from './chat/VirtualTranscript';
 
 export interface ChatPaneProps {
   jam: Jam;
   captain?: CaptainMeta | null;
   crewList?: Jam[];
-  events: EventRecord[];
+  events?: EventRecord[];
   delta?: StreamDelta;
   asks: PendingAsk[];
   worktree?: WorktreeRecord | null;
   settings: AppSettings | null;
   models: AntigravityModelInfo[];
-  bridgeStatus: BridgeStatus;
+  bridgeStatus?: BridgeStatus;
   isCrewView?: boolean;
   workspaceBranch?: string | null;
   onBindWorkspace?: () => Promise<void> | void;
   onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
   onBackToCaptain?: () => void;
-  onOpenBridge?: (tab?: 'overview' | 'tasks' | 'drive') => void;
+  onOpenBridge?: (tab?: BridgeTab) => void;
   onOpenNeedsYou?: () => void;
   onOpenSettings?: () => void;
   onReconnect?: () => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
 }
 
 // ============================================================================
@@ -772,18 +800,43 @@ function findSlashCommandAtStart(value: string): { query: string } | null {
   return match ? { query: match[1] ?? '' } : null;
 }
 
-function findMentionAtCursor(
-  value: string,
-  cursorPos: number,
-): { start: number; end: number; query: string } | null {
-  const pos = Math.max(0, Math.min(cursorPos, value.length));
-  const before = value.slice(0, pos);
-  const match = /(?:^|\s)@([^\s]*)$/.exec(before);
-  if (!match) return null;
-  const atOffset = before.lastIndexOf('@');
-  if (atOffset < 0) return null;
-  return { start: atOffset, end: pos, query: match[1] ?? '' };
-}
+type RunStageKey =
+  | 'queued'
+  | 'waiting_first_token'
+  | 'thinking'
+  | 'running_tool'
+  | 'waiting_approval';
+
+const RUN_STAGE_META: Record<
+  RunStageKey,
+  { label: string; badgeClass: string; defaultHint: string }
+> = {
+  queued: {
+    label: '排队中',
+    badgeClass: 'badge',
+    defaultHint: '消息已提交，正在等待调度启动…',
+  },
+  waiting_first_token: {
+    label: '等待首字',
+    badgeClass: 'badge primary',
+    defaultHint: '会话已启动，等待模型或远程节点返回首字…',
+  },
+  thinking: {
+    label: '思考中',
+    badgeClass: 'badge primary',
+    defaultHint: '模型正在深度推理思考…',
+  },
+  running_tool: {
+    label: '执行工具中',
+    badgeClass: 'badge primary',
+    defaultHint: '正在执行工具调用…',
+  },
+  waiting_approval: {
+    label: '等待审批',
+    badgeClass: 'badge warning',
+    defaultHint: '等待你在下方确认权限或补充澄清…',
+  },
+};
 
 function inferAskOptionDecision(opt: AskOption): 'approve' | 'deny' {
   const k = opt.kind.toLowerCase();
@@ -946,23 +999,32 @@ const LocationPills: React.FC<{ locations?: AskLocation[] }> = React.memo(({ loc
   );
 });
 
-const MessageAttachmentsRow: React.FC<{ attachments?: ChatAttachment[] }> = React.memo(
-  ({ attachments }) => {
-    if (!attachments || attachments.length === 0) return null;
-    return (
-      <div className="msg-files-row">
-        {attachments.map((att, idx) => {
-          const key = att.id || `${att.name}-${idx}`;
-          if (att.kind === 'image' && att.data) {
-            const mime = att.mimeType || 'image/png';
-            const src = att.data.startsWith('data:') ? att.data : `data:${mime};base64,${att.data}`;
-            return (
-              <div key={key} className="msg-image-chip" title={att.name}>
-                <img src={src} alt={att.name} className="msg-image-thumb" />
-                <span className="msg-image-name">{att.name}</span>
-              </div>
-            );
-          }
+const MessageAttachmentsRow: React.FC<{
+  attachments?: ChatAttachment[];
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = React.memo(({ attachments, onPreviewImage }) => {
+  if (!attachments || attachments.length === 0) return null;
+  return (
+    <div className="msg-files-row">
+      {attachments.map((att, idx) => {
+        const key = att.id || `${att.name}-${idx}`;
+        if (att.kind === 'image' && att.data) {
+          const mime = att.mimeType || 'image/png';
+          const src = att.data.startsWith('data:') ? att.data : `data:${mime};base64,${att.data}`;
+          return (
+            <button
+              key={key}
+              type="button"
+              className="msg-image-chip"
+              title={`${att.name}（点击查看大图）`}
+              style={{ cursor: onPreviewImage ? 'zoom-in' : 'default' }}
+              onClick={() => onPreviewImage?.(src, att.name)}
+            >
+              <img src={src} alt={att.name} className="msg-image-thumb" />
+              <span className="msg-image-name">{att.name}</span>
+            </button>
+          );
+        }
           const rawPath = att.path || att.name;
           const uri = att.path ? toFileUri(att.path) : undefined;
           return uri ? (
@@ -991,6 +1053,29 @@ const MessageAttachmentsRow: React.FC<{ attachments?: ChatAttachment[] }> = Reac
   },
 );
 
+const READ_TOOL_NAMES = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'grep_search',
+  'find_by_name',
+  'list_dir',
+  'drive_read',
+  'search_web',
+]);
+
+const WRITE_TOOL_NAMES = new Set([
+  'write',
+  'write_file',
+  'write_to_file',
+  'edit',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'apply_patch',
+  'drive_write',
+]);
+
 const StepDetailPanel: React.FC<{
   toolName?: string;
   thinkingText?: string;
@@ -998,8 +1083,22 @@ const StepDetailPanel: React.FC<{
   output?: string;
   locations?: AskLocation[];
   isError?: boolean;
-}> = React.memo(({ toolName, thinkingText, args, output, locations, isError }) => {
+  workspacePath?: string;
+  driveDir?: string;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = React.memo(({
+  toolName,
+  thinkingText,
+  args,
+  output,
+  locations,
+  isError,
+  workspacePath,
+  driveDir,
+  onPreviewImage,
+}) => {
   const [expandedFull, setExpandedFull] = useState(false);
+  const [outputFilter, setOutputFilter] = useState('');
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -1014,9 +1113,29 @@ const StepDetailPanel: React.FC<{
   const isTerminal = Boolean(toolName && TERMINAL_TOOL_NAMES.has(toolName.toLowerCase()));
 
   const fullText = (thinkingText ?? output ?? '').trim();
-  const isLong = fullText.length > LONG_OUTPUT_PREVIEW_CHARS;
+  const outputLines = useMemo(() => (output ? output.replace(/\r\n?/g, '\n').split('\n') : []), [output]);
+  const showOutputSearch = !thinkingText && Boolean(output) && (output!.length > 500 || outputLines.length > 12);
+
+  const filteredOutputInfo = useMemo(() => {
+    if (!output) return { text: '', matchCount: 0, totalLines: 0 };
+    const q = outputFilter.trim().toLowerCase();
+    if (!q) {
+      return { text: fullText, matchCount: outputLines.length, totalLines: outputLines.length };
+    }
+    const matched = outputLines.filter((line) => line.toLowerCase().includes(q));
+    return {
+      text: matched.join('\n'),
+      matchCount: matched.length,
+      totalLines: outputLines.length,
+    };
+  }, [output, outputFilter, fullText, outputLines]);
+
+  const activeText = outputFilter.trim() && !thinkingText ? filteredOutputInfo.text : fullText;
+  const isLong = activeText.length > LONG_OUTPUT_PREVIEW_CHARS;
   const displayedText =
-    isLong && !expandedFull ? `${fullText.slice(0, LONG_OUTPUT_PREVIEW_CHARS)}…` : fullText;
+    isLong && !expandedFull && !outputFilter.trim()
+      ? `${activeText.slice(0, LONG_OUTPUT_PREVIEW_CHARS)}…`
+      : activeText;
 
   const handleCopy = () => {
     const payload =
@@ -1035,7 +1154,24 @@ const StepDetailPanel: React.FC<{
   return (
     <div className="step-detail-box">
       <div className="step-detail-actions">
-        {isLong && (
+        {showOutputSearch && (
+          <div className="capy-step-filter-box">
+            <IconSearch size={11} />
+            <input
+              type="text"
+              className="capy-step-filter-input"
+              value={outputFilter}
+              onChange={(e) => setOutputFilter(e.target.value)}
+              placeholder="过滤输出关键词…"
+            />
+            {outputFilter.trim() && (
+              <span className="capy-step-filter-count">
+                {filteredOutputInfo.matchCount}/{filteredOutputInfo.totalLines}
+              </span>
+            )}
+          </div>
+        )}
+        {isLong && !outputFilter.trim() && (
           <button
             type="button"
             className="step-mini-btn"
@@ -1055,7 +1191,14 @@ const StepDetailPanel: React.FC<{
       <LocationPills locations={locations} />
 
       {thinkingText && (
-        <div className="step-detail-section">{displayedText}</div>
+        <div className="step-detail-thinking-md">
+          <Markdown
+            text={displayedText}
+            workspacePath={workspacePath}
+            driveDir={driveDir}
+            onPreviewImage={onPreviewImage}
+          />
+        </div>
       )}
 
       {paramRows.length > 0 && (
@@ -1094,7 +1237,9 @@ const StepDetailPanel: React.FC<{
             {isTerminal && <IconTerminal size={11} />}
             <span>{isError ? '错误输出' : isTerminal ? '终端输出' : '输出'}</span>
           </div>
-          <pre className={`step-output-pre ${expandedFull ? 'expanded' : ''}`}>{displayedText}</pre>
+          <pre className={`step-output-pre ${expandedFull || outputFilter.trim() ? 'expanded' : ''}`}>
+            {displayedText || (outputFilter.trim() ? '（无匹配该关键词的输出行）' : '')}
+          </pre>
         </div>
       )}
     </div>
@@ -1140,25 +1285,31 @@ const CompactDiffPreview: React.FC<{ preview: AskDiffPreview }> = React.memo(({ 
 // Transcript Grouping & Rows
 // ============================================================================
 
+interface RetryPromptPayload {
+  text: string;
+  attachments?: ChatAttachment[];
+}
+
 type TranscriptItem =
   | {
       kind: 'assistant_turn';
       key: string;
       events: EventRecord[];
       ts: string;
+      lastUserPrompt: RetryPromptPayload | null;
     }
   | {
       kind: 'single';
       key: string;
       event: EventRecord;
       ts: string;
-      lastUserPrompt: string | null;
+      lastUserPrompt: RetryPromptPayload | null;
     };
 
 function buildTranscriptItems(events: EventRecord[]): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   let pendingAssistant: EventRecord[] = [];
-  let lastUserPrompt: string | null = null;
+  let lastUserPrompt: RetryPromptPayload | null = null;
 
   const flushAssistant = () => {
     if (pendingAssistant.length === 0) return;
@@ -1168,6 +1319,7 @@ function buildTranscriptItems(events: EventRecord[]): TranscriptItem[] {
       key: `turn-${first.jamId}-${first.seq}`,
       events: pendingAssistant,
       ts: first.ts,
+      lastUserPrompt,
     });
     pendingAssistant = [];
   };
@@ -1191,8 +1343,17 @@ function buildTranscriptItems(events: EventRecord[]): TranscriptItem[] {
     flushAssistant();
     if (ev.type === 'message') {
       const mp = ev.payload as Partial<MessageEventPayload> | undefined;
-      if (mp?.actor?.type === 'user' && mp.text?.trim()) {
-        lastUserPrompt = mp.text;
+      if (mp?.actor?.type === 'user') {
+        const text = mp.text ?? '';
+        const msgAttachments = Array.isArray(mp.attachments) ? mp.attachments : undefined;
+        if (text.trim() || (msgAttachments && msgAttachments.length > 0)) {
+          lastUserPrompt = {
+            text,
+            ...(msgAttachments && msgAttachments.length > 0
+              ? { attachments: msgAttachments }
+              : {}),
+          };
+        }
       }
     }
     items.push({
@@ -1209,7 +1370,7 @@ function buildTranscriptItems(events: EventRecord[]): TranscriptItem[] {
 
 interface TurnStepEntry {
   kind: 'thinking' | 'tool';
-  status: 'thinking' | 'ok' | 'error' | 'aborted';
+  status: 'thinking' | 'running' | 'ok' | 'error' | 'aborted';
   key: string;
   toolName?: string;
   title: string;
@@ -1222,199 +1383,443 @@ interface TurnStepEntry {
   isError?: boolean;
 }
 
-const AssistantTurnGroupRow: React.FC<{
-  jamId: JamId;
-  group: Extract<TranscriptItem, { kind: 'assistant_turn' }>;
-  isLastTurn: boolean;
-  toolResultsByCallId: Map<string, ToolResultWithLocations>;
-  modelDisplayById: Map<string, string>;
+const ExecutionStepsSummary: React.FC<{
+  steps: TurnStepEntry[];
+  isLive: boolean;
+  isOpen: boolean;
+  onToggleOpen: () => void;
   expandedSteps: Record<string, boolean>;
   onToggleStep: (key: string) => void;
+  startedAt?: string | null;
+  durationMs?: number;
+  isAborted?: boolean;
+  activeHint?: string;
+  liveStage?: RunStageKey;
+  liveStageLabel?: string;
+  pendingQueueCount?: number;
+  workspacePath?: string;
+  driveDir?: string;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = React.memo(({
+  steps,
+  isLive,
+  isOpen,
+  onToggleOpen,
+  expandedSteps,
+  onToggleStep,
+  startedAt,
+  durationMs,
+  isAborted = false,
+  activeHint,
+  liveStage,
+  liveStageLabel,
+  pendingQueueCount = 0,
+  workspacePath,
+  driveDir,
+  onPreviewImage,
+}) => {
+  const [stepQuery, setStepQuery] = useState('');
+
+  const stats = useMemo(() => {
+    let readCount = 0;
+    let writeCount = 0;
+    let cmdCount = 0;
+    let errorCount = 0;
+    for (const s of steps) {
+      if (s.status === 'error') errorCount++;
+      if (s.kind !== 'tool') continue;
+      const name = (s.toolName ?? '').toLowerCase();
+      if (READ_TOOL_NAMES.has(name)) readCount++;
+      else if (WRITE_TOOL_NAMES.has(name)) writeCount++;
+      else if (TERMINAL_TOOL_NAMES.has(name)) cmdCount++;
+    }
+    return { readCount, writeCount, cmdCount, errorCount };
+  }, [steps]);
+
+  const filteredSteps = useMemo(() => {
+    const q = stepQuery.trim().toLowerCase();
+    if (!q) return steps;
+    return steps.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        (s.toolName ?? '').toLowerCase().includes(q) ||
+        s.paramSummary.toLowerCase().includes(q) ||
+        (s.thinkingText ?? '').toLowerCase().includes(q) ||
+        (s.output ?? '').toLowerCase().includes(q),
+    );
+  }, [steps, stepQuery]);
+
+  const durLabel = formatDurationMs(durationMs);
+  const canExpand = steps.length > 0;
+  const showSearch = steps.length >= 4 || steps.some((s) => (s.output?.length ?? 0) > 400);
+
+  if (!isLive && steps.length === 0 && !durLabel && !isAborted) {
+    return null;
+  }
+
+  return (
+    <div className="turn-steps-wrap">
+      <div className="capy-exec-capsule-row">
+        <button
+          type="button"
+          className={`capy-exec-capsule ${isOpen ? 'open' : ''} ${isLive ? 'is-live' : ''} ${
+            stats.errorCount > 0 ? 'has-error' : ''
+          }`}
+          disabled={!canExpand}
+          onClick={() => canExpand && onToggleOpen()}
+          title={canExpand ? (isOpen ? '收起执行过程' : '展开查看执行步骤与思考过程') : undefined}
+        >
+          <span className="capy-exec-status-icon" aria-hidden="true">
+            {isLive ? (
+              <DotMatrix3x3 small />
+            ) : stats.errorCount > 0 ? (
+              <span className="turn-error-dot">✕</span>
+            ) : isAborted ? (
+              <span className="capy-exec-warn-dot" />
+            ) : (
+              <IconCheck size={11.5} />
+            )}
+          </span>
+
+          <span
+            className="capy-exec-label"
+            data-run-stage={isLive ? liveStage : undefined}
+            style={
+              isLive && liveStage === 'waiting_approval'
+                ? { color: 'var(--warning)' }
+                : undefined
+            }
+          >
+            {isLive
+              ? liveStageLabel || '执行中'
+              : isAborted
+                ? '已中止'
+                : stats.errorCount > 0
+                  ? '部分失败'
+                  : '执行过程'}
+          </span>
+
+          <span className="capy-exec-capsule-stats">
+            {steps.length > 0 && <span className="capy-exec-stat">{steps.length} 步</span>}
+            {stats.readCount > 0 && <span className="capy-exec-stat">读 {stats.readCount}</span>}
+            {stats.writeCount > 0 && <span className="capy-exec-stat">改 {stats.writeCount}</span>}
+            {stats.cmdCount > 0 && <span className="capy-exec-stat">命令 {stats.cmdCount}</span>}
+            {stats.errorCount > 0 && (
+              <span className="capy-exec-stat is-err">{stats.errorCount} 失败</span>
+            )}
+            {isLive && pendingQueueCount > 0 && (
+              <span className="capy-exec-stat">{pendingQueueCount} 条排队中</span>
+            )}
+            {isLive && startedAt ? (
+              <span className="capy-exec-stat is-dur">
+                <LiveTimer startedAt={startedAt} />
+              </span>
+            ) : durLabel ? (
+              <span className="capy-exec-stat is-dur">{durLabel}</span>
+            ) : null}
+          </span>
+
+          {isLive && !isOpen && activeHint && (
+            <span className="capy-exec-live-hint mask-fade-r">{activeHint}</span>
+          )}
+
+          {canExpand && (
+            <span className="capy-exec-chev">
+              {isOpen ? <IconChevDown size={12} /> : <IconChevRight size={12} />}
+            </span>
+          )}
+        </button>
+
+        {isAborted && <span className="capy-aborted-badge">已中止</span>}
+      </div>
+
+      {isOpen && steps.length > 0 && (
+        <div className="capy-exec-body">
+          {showSearch && (
+            <div className="capy-exec-search-row">
+              <IconSearch size={12} />
+              <input
+                type="text"
+                className="capy-exec-search-input"
+                value={stepQuery}
+                onChange={(e) => setStepQuery(e.target.value)}
+                placeholder="筛选步骤名称、目标路径或输出内容…"
+              />
+              {stepQuery.trim() && (
+                <button
+                  type="button"
+                  className="step-mini-btn"
+                  onClick={() => setStepQuery('')}
+                >
+                  清空 ({filteredSteps.length}/{steps.length})
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="capy-step-stream history">
+            {filteredSteps.length === 0 ? (
+              <div className="capy-step-empty">没有匹配「{stepQuery}」的步骤</div>
+            ) : (
+              filteredSteps.map((step) => {
+                const open = Boolean(expandedSteps[step.key]);
+                const expandable = Boolean(
+                  step.thinkingText || step.args || step.output || step.locations?.length,
+                );
+                const stepDur = formatDurationMs(step.durationMs);
+                const isThink = step.kind === 'thinking';
+                const isRunning = step.status === 'running';
+                return (
+                  <div key={step.key} className="capy-step-entry">
+                    <div
+                      className={`capy-step-row ${expandable ? 'clickable' : 'static'} ${open ? 'open' : ''}`}
+                      onClick={() => expandable && onToggleStep(step.key)}
+                    >
+                      <span className={`capy-step-title ${isRunning ? 'is-active' : ''}`}>
+                        {isThink
+                          ? isRunning
+                            ? '思考中'
+                            : stepDur
+                              ? `思考 ${stepDur}`
+                              : '已思考'
+                          : step.title}
+                      </span>
+                      {!isThink && step.paramSummary && (
+                        <span className="capy-step-target" title={step.paramSummary}>
+                          {step.paramSummary}
+                        </span>
+                      )}
+                      {!isThink && stepDur && (
+                        <span className="capy-step-dur">{stepDur}</span>
+                      )}
+                      {isRunning && !isThink && (
+                        <span className="capy-step-running">运行中</span>
+                      )}
+                      {step.status === 'error' && (
+                        <span className="capy-step-err">失败</span>
+                      )}
+                      {step.status === 'aborted' && (
+                        <span className="capy-step-aborted">已中止</span>
+                      )}
+                    </div>
+                    {open && expandable && (
+                      <StepDetailPanel
+                        toolName={step.toolName}
+                        thinkingText={step.thinkingText}
+                        args={step.args}
+                        output={step.output}
+                        locations={step.locations}
+                        isError={step.isError}
+                        workspacePath={workspacePath}
+                        driveDir={driveDir}
+                        onPreviewImage={onPreviewImage}
+                      />
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+const AssistantTurnGroupRow: React.FC<{
+  jamId: JamId;
+  jamCode?: string;
+  group: Extract<TranscriptItem, { kind: 'assistant_turn' }>;
+  isLastTurn: boolean;
+  defaultStepsOpen?: boolean;
+  toolResultsByCallId: Map<string, ToolResultWithLocations>;
+  modelDisplayById: Map<string, string>;
   crewList?: Jam[];
+  canRegenerate?: boolean;
+  canExcerptToNotes?: boolean;
+  workspacePath?: string;
+  driveDir?: string;
   onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
+  onQuoteReply?: (replyText: string) => void;
+  onRegenerateTurn?: (prompt: RetryPromptPayload) => void;
+  onExcerptToNotes?: (replyText: string) => Promise<boolean>;
 }> = React.memo(
   ({
     jamId,
+    jamCode,
     group,
     isLastTurn,
+    defaultStepsOpen = false,
     toolResultsByCallId,
     modelDisplayById,
-    expandedSteps,
-    onToggleStep,
     crewList,
+    canRegenerate = true,
+    canExcerptToNotes = false,
+    workspacePath,
+    driveDir,
     onSelectCrew,
+    onGenUiAction,
+    onPreviewImage,
+    onQuoteReply,
+    onRegenerateTurn,
+    onExcerptToNotes,
   }) => {
   const firstEv = group.events[0];
   const anchorId = `ev-${jamId}-${firstEv.seq}`;
+  const groupKey = `${anchorId}:turn-steps`;
+  const [groupOpen, setGroupOpen] = useState<boolean>(defaultStepsOpen);
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const onToggleStep = useCallback((key: string) => {
+    setExpandedSteps((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
   const [copiedReply, setCopiedReply] = useState(false);
+  const [excerptState, setExcerptState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const copyTimerRef = useRef<number | null>(null);
+  const excerptTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (excerptTimerRef.current !== null) window.clearTimeout(excerptTimerRef.current);
     };
   }, []);
 
-  const steps: TurnStepEntry[] = [];
-  const textSegments: string[] = [];
-  let totalDurationMs = 0;
-  let totalIn = 0;
-  let totalOut = 0;
-  let hasUsage = false;
-  let modelId: string | undefined;
-  let isAbortedTurn = false;
-  let hasSilentFlag = false;
-  let isAutoWakeTurn = false;
+  const computed = useMemo(() => {
+    const steps: TurnStepEntry[] = [];
+    const textSegments: string[] = [];
+    let totalDurationMs = 0;
+    let totalIn = 0;
+    let totalOut = 0;
+    let hasUsage = false;
+    let modelId: string | undefined;
+    let isAbortedTurn = false;
+    let hasSilentFlag = false;
+    let isAutoWakeTurn = false;
 
-  for (const ev of group.events) {
-    const p = ev.payload as ExtendedAssistantPayload | undefined;
-    if (!p) continue;
-    if (p.stopReason === 'aborted') isAbortedTurn = true;
-    if (p.silentHousekeeping === true) hasSilentFlag = true;
-    if (p.isAutoWake === true) isAutoWakeTurn = true;
-    if (p.durationMs && p.durationMs > 0) totalDurationMs += p.durationMs;
-    if (p.usage) {
-      hasUsage = true;
-      totalIn += p.usage.inputTokens ?? 0;
-      totalOut += p.usage.outputTokens ?? 0;
-    }
-    if (typeof p.model === 'string' && p.model) {
-      modelId = p.model;
-    } else if (p.model && typeof p.model === 'object' && p.model.modelId) {
-      modelId = p.model.modelId;
-    }
+    for (const ev of group.events) {
+      const p = ev.payload as ExtendedAssistantPayload | undefined;
+      if (!p) continue;
+      if (p.stopReason === 'aborted') isAbortedTurn = true;
+      if (p.silentHousekeeping === true) hasSilentFlag = true;
+      if (p.isAutoWake === true) isAutoWakeTurn = true;
+      if (p.durationMs && p.durationMs > 0) totalDurationMs += p.durationMs;
+      if (p.usage) {
+        hasUsage = true;
+        totalIn += p.usage.inputTokens ?? 0;
+        totalOut += p.usage.outputTokens ?? 0;
+      }
+      if (typeof p.model === 'string' && p.model) {
+        modelId = p.model;
+      } else if (p.model && typeof p.model === 'object' && p.model.modelId) {
+        modelId = p.model.modelId;
+      }
 
-    let thinkIdx = 0;
-    const blocks = Array.isArray(p.blocks) ? p.blocks : [];
-    for (const block of blocks) {
-      if (!block) continue;
-      if (block.type === 'thinking') {
-        const cleanThink = (block.text ?? '').trim();
-        if (!cleanThink) continue;
-        steps.push({
-          kind: 'thinking',
-          status: 'thinking',
-          key: `${anchorId}:ev${ev.seq}:think:${thinkIdx++}`,
-          title: '思考',
-          paramSummary: summarizeArgs(undefined, cleanThink.split('\n')[0]),
-          thinkingText: cleanThink,
-        });
-      } else if (block.type === 'tool_use') {
-        const res = block.toolCallId ? toolResultsByCallId.get(block.toolCallId) : undefined;
-        const resBlocks = res && Array.isArray(res.blocks) ? res.blocks : [];
-        const outputFromRes = res
-          ? resBlocks
-              .map((rb) => (rb?.type === 'text' ? rb.text : JSON.stringify(rb?.data, null, 2)))
-              .join('\n')
-          : undefined;
-        const outputStr = outputFromRes || block.output;
-        const stepStatus: TurnStepEntry['status'] =
-          res?.isError || block.state === 'ERROR'
-            ? 'error'
-            : res !== undefined || block.state === 'DONE' || outputStr !== undefined
-              ? 'ok'
-              : 'aborted';
-        const mergedLocs = mergeLocations(block.locations, res?.locations);
-        steps.push({
-          kind: 'tool',
-          status: stepStatus,
-          key: `${anchorId}:tool:${block.toolCallId || `${ev.seq}-${steps.length}`}`,
-          toolName: block.toolName,
-          title: TOOL_LABELS[block.toolName] || block.toolName || '工具调用',
-          paramSummary: summarizeArgs(block.args, block.summary),
-          durationMs: res?.durationMs ?? block.durationMs,
-          args: block.args,
-          output: outputStr,
-          locations: mergedLocs,
-          isError: stepStatus === 'error',
-        });
-      } else if (block.type === 'text') {
-        if (block.text && block.text.trim()) textSegments.push(block.text);
+      let thinkIdx = 0;
+      const blocks = Array.isArray(p.blocks) ? p.blocks : [];
+      for (const block of blocks) {
+        if (!block) continue;
+        if (block.type === 'thinking') {
+          const cleanThink = (block.text ?? '').trim();
+          if (!cleanThink) continue;
+          steps.push({
+            kind: 'thinking',
+            status: 'thinking',
+            key: `${anchorId}:ev${ev.seq}:think:${thinkIdx++}`,
+            title: '思考',
+            paramSummary: summarizeArgs(undefined, cleanThink.split('\n')[0]),
+            thinkingText: cleanThink,
+          });
+        } else if (block.type === 'tool_use') {
+          const res = block.toolCallId ? toolResultsByCallId.get(block.toolCallId) : undefined;
+          const resBlocks = res && Array.isArray(res.blocks) ? res.blocks : [];
+          const outputFromRes = res
+            ? resBlocks
+                .map((rb) => (rb?.type === 'text' ? rb.text : JSON.stringify(rb?.data, null, 2)))
+                .join('\n')
+            : undefined;
+          const outputStr = outputFromRes || block.output;
+          const stepStatus: TurnStepEntry['status'] =
+            res?.isError || block.state === 'ERROR'
+              ? 'error'
+              : res !== undefined || block.state === 'DONE' || outputStr !== undefined
+                ? 'ok'
+                : 'aborted';
+          const mergedLocs = mergeLocations(block.locations, res?.locations);
+          steps.push({
+            kind: 'tool',
+            status: stepStatus,
+            key: `${anchorId}:tool:${block.toolCallId || `${ev.seq}-${steps.length}`}`,
+            toolName: block.toolName,
+            title: TOOL_LABELS[block.toolName] || block.toolName || '工具调用',
+            paramSummary: summarizeArgs(block.args, block.summary),
+            durationMs: res?.durationMs ?? block.durationMs,
+            args: block.args,
+            output: outputStr,
+            locations: mergedLocs,
+            isError: stepStatus === 'error',
+          });
+        } else if (block.type === 'text') {
+          if (block.text && block.text.trim()) textSegments.push(block.text);
+        }
       }
     }
-  }
 
-  const groupKey = `${anchorId}:turn-steps`;
-  const isGroupOpen = Boolean(expandedSteps[groupKey]);
-  const errorStepCount = steps.filter((s) => s.status === 'error').length;
-  const durLabel = formatDurationMs(totalDurationMs);
-  const modelLabel = modelId
-    ? modelDisplayById.get(modelId) ?? findAntigravityModel(modelId)?.displayName ?? modelId
-    : undefined;
-  const rawReplyText = textSegments.join('\n\n').trim();
-  const strippedReply = rawReplyText.replace(/^\[SILENT\]\s*/i, '').trim();
-  let isSilentHousekeeping =
-    hasSilentFlag ||
-    (isAutoWakeTurn && rawReplyText.startsWith('[SILENT]')) ||
-    /^\[SILENT\](?:\s|$)/.test(rawReplyText);
-  if (
-    strippedReply.length > 220 ||
-    /(?:^|\n)#{1,4}\s|(?:^|\n)[-*]\s|```/.test(strippedReply)
-  ) {
-    isSilentHousekeeping = false;
-  }
-  const replyText =
-    isSilentHousekeeping || /^\[SILENT\](?:\s|$)/i.test(rawReplyText)
-      ? strippedReply
-      : rawReplyText;
+    const errorStepCount = steps.filter((s) => s.status === 'error').length;
+    const durLabel = formatDurationMs(totalDurationMs);
+    const modelLabel = modelId
+      ? modelDisplayById.get(modelId) ?? findAntigravityModel(modelId)?.displayName ?? modelId
+      : undefined;
+    const rawReplyText = textSegments.join('\n\n').trim();
+    const strippedReply = rawReplyText.replace(/^\[SILENT\]\s*/i, '').trim();
+    let isSilentHousekeeping =
+      hasSilentFlag ||
+      (isAutoWakeTurn && rawReplyText.startsWith('[SILENT]')) ||
+      /^\[SILENT\](?:\s|$)/.test(rawReplyText);
+    if (
+      strippedReply.length > 220 ||
+      /(?:^|\n)#{1,4}\s|(?:^|\n)[-*]\s|```/.test(strippedReply)
+    ) {
+      isSilentHousekeeping = false;
+    }
+    const replyText =
+      isSilentHousekeeping || /^\[SILENT\](?:\s|$)/i.test(rawReplyText)
+        ? strippedReply
+        : rawReplyText;
+
+    return {
+      steps,
+      totalDurationMs,
+      errorStepCount,
+      durLabel,
+      modelLabel,
+      totalIn,
+      totalOut,
+      hasUsage,
+      isAbortedTurn,
+      isSilentHousekeeping,
+      replyText,
+    };
+  }, [group.events, toolResultsByCallId, anchorId, modelDisplayById]);
+
+  const {
+    steps,
+    totalDurationMs,
+    errorStepCount,
+    durLabel,
+    modelLabel,
+    totalIn,
+    totalOut,
+    hasUsage,
+    isAbortedTurn,
+    isSilentHousekeeping,
+    replyText,
+  } = computed;
 
   const hoistedCrews = useMemo(
     () => (onSelectCrew ? extractHoistedCrews(steps, crewList) : []),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [crewList, onSelectCrew, group.events, toolResultsByCallId],
-  );
-
-  const renderStepStream = () => (
-    <div className="capy-step-stream history">
-      {steps.map((step) => {
-        const open = Boolean(expandedSteps[step.key]);
-        const expandable = Boolean(
-          step.thinkingText || step.args || step.output || step.locations?.length,
-        );
-        const stepDur = formatDurationMs(step.durationMs);
-        const isThink = step.kind === 'thinking';
-        return (
-          <div key={step.key} className="capy-step-entry">
-            <div
-              className={`capy-step-row ${expandable ? 'clickable' : 'static'} ${open ? 'open' : ''}`}
-              onClick={() => expandable && onToggleStep(step.key)}
-            >
-              <span className="capy-step-title">
-                {isThink
-                  ? stepDur
-                    ? `思考 ${stepDur}`
-                    : '已思考'
-                  : step.title}
-              </span>
-              {!isThink && step.paramSummary && (
-                <span className="capy-step-target" title={step.paramSummary}>
-                  {step.paramSummary}
-                </span>
-              )}
-              {!isThink && stepDur && (
-                <span className="capy-step-dur">{stepDur}</span>
-              )}
-              {step.status === 'error' && (
-                <span className="capy-step-err">失败</span>
-              )}
-              {step.status === 'aborted' && (
-                <span className="capy-step-aborted">已中止</span>
-              )}
-            </div>
-            {open && expandable && (
-              <StepDetailPanel
-                toolName={step.toolName}
-                thinkingText={step.thinkingText}
-                args={step.args}
-                output={step.output}
-                locations={step.locations}
-                isError={step.isError}
-              />
-            )}
-          </div>
-        );
-      })}
-    </div>
+    [crewList, onSelectCrew, steps],
   );
 
   const renderHoistedCrewChips = () => {
@@ -1481,9 +1886,9 @@ const AssistantTurnGroupRow: React.FC<{
         <div className="turn-steps-wrap is-quiet-ops">
           <button
             type="button"
-            className={`turn-duration-trigger is-quiet-ops ${isGroupOpen ? 'open' : ''}`}
+            className={`turn-duration-trigger is-quiet-ops ${groupOpen ? 'open' : ''}`}
             disabled={!canExpandQuiet}
-            onClick={() => canExpandQuiet && onToggleStep(groupKey)}
+            onClick={() => canExpandQuiet && setGroupOpen((v) => !v)}
             title={canExpandQuiet ? '点击展开或收起后台操作详情' : undefined}
           >
             <span>{quietSummary}</span>
@@ -1493,19 +1898,54 @@ const AssistantTurnGroupRow: React.FC<{
                 <span className="turn-error-dot" aria-hidden="true">✕</span>
               </span>
             )}
-            {quietPreview && !isGroupOpen && (
+            {quietPreview && !groupOpen && (
               <span className="capy-quiet-ops-note">· {quietPreview}</span>
             )}
             {canExpandQuiet && (
-              isGroupOpen ? <IconChevDown size={11} /> : <IconChevRight size={11} />
+              groupOpen ? <IconChevDown size={11} /> : <IconChevRight size={11} />
             )}
           </button>
           {isAbortedTurn && <span className="capy-aborted-badge">已中止</span>}
 
-          {isGroupOpen && replyText && (
+          {groupOpen && replyText && (
             <div className="capy-quiet-ops-note">{replyText}</div>
           )}
-          {isGroupOpen && steps.length > 0 && renderStepStream()}
+          {groupOpen && steps.length > 0 && (
+            <div className="capy-step-stream history">
+              {steps.map((step) => {
+                const open = Boolean(expandedSteps[step.key]);
+                const expandable = Boolean(
+                  step.thinkingText || step.args || step.output || step.locations?.length,
+                );
+                return (
+                  <div key={step.key} className="capy-step-entry">
+                    <div
+                      className={`capy-step-row ${expandable ? 'clickable' : 'static'} ${open ? 'open' : ''}`}
+                      onClick={() => expandable && onToggleStep(step.key)}
+                    >
+                      <span className="capy-step-title">{step.title}</span>
+                      {step.paramSummary && (
+                        <span className="capy-step-target">{step.paramSummary}</span>
+                      )}
+                    </div>
+                    {open && expandable && (
+                      <StepDetailPanel
+                        toolName={step.toolName}
+                        thinkingText={step.thinkingText}
+                        args={step.args}
+                        output={step.output}
+                        locations={step.locations}
+                        isError={step.isError}
+                        workspacePath={workspacePath}
+                        driveDir={driveDir}
+                        onPreviewImage={onPreviewImage}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {renderHoistedCrewChips()}
@@ -1513,38 +1953,49 @@ const AssistantTurnGroupRow: React.FC<{
     );
   }
 
+  const handleExportTurnMarkdown = () => {
+    if (!replyText || typeof document === 'undefined') return;
+    const blob = new Blob([replyText], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${(jamCode || 'reply').replace(/[^a-zA-Z0-9_-]/g, '_')}-${firstEv.seq}.md`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   return (
     <div id={anchorId} className={`agent-turn ${isLastTurn ? 'last-turn' : ''}`}>
-      {(steps.length > 0 || durLabel || isAbortedTurn) && (
-        <div className="turn-steps-wrap">
-          {(steps.length > 0 || durLabel) && (
-            <button
-              type="button"
-              className={`turn-duration-trigger ${isGroupOpen ? 'open' : ''}`}
-              disabled={steps.length === 0}
-              onClick={() => steps.length > 0 && onToggleStep(groupKey)}
-              title={steps.length > 0 ? '点击查看或收起执行步骤' : undefined}
-            >
-              <span>
-                {durLabel ? `耗时 ${durLabel}` : `已执行 ${steps.length} 步`}
-              </span>
-              {errorStepCount > 0 && (
-                <span className="turn-duration-error">
-                  ，{errorStepCount} 项失败
-                  <span className="turn-error-dot" aria-hidden="true">✕</span>
-                </span>
-              )}
-            </button>
-          )}
-          {isAbortedTurn && <span className="capy-aborted-badge">已中止</span>}
-
-          {isGroupOpen && steps.length > 0 && renderStepStream()}
-        </div>
-      )}
+      <ExecutionStepsSummary
+        key={groupKey}
+        steps={steps}
+        isLive={false}
+        isOpen={groupOpen}
+        onToggleOpen={() => setGroupOpen((v) => !v)}
+        expandedSteps={expandedSteps}
+        onToggleStep={onToggleStep}
+        durationMs={totalDurationMs}
+        isAborted={isAbortedTurn}
+        workspacePath={workspacePath}
+        driveDir={driveDir}
+        onPreviewImage={onPreviewImage}
+      />
 
       {renderHoistedCrewChips()}
 
-      {replyText && <Markdown text={replyText} />}
+      {replyText && (
+        <Markdown
+          text={replyText}
+          onGenUiAction={onGenUiAction}
+          onPreviewImage={onPreviewImage}
+          workspacePath={workspacePath}
+          driveDir={driveDir}
+          stateScopeKey={`${jamId}:${anchorId}`}
+          headingIdPrefix={anchorId}
+        />
+      )}
 
       {(modelLabel || hasUsage || replyText || isAbortedTurn) && (
         <div className="turn-meta-foot">
@@ -1557,33 +2008,98 @@ const AssistantTurnGroupRow: React.FC<{
           {isAbortedTurn && !replyText && (
             <span className="capy-aborted-badge">本轮已中止</span>
           )}
-          {replyText && (
-            <button
-              type="button"
-              className={`turn-copy-btn ${copiedReply ? 'copied' : ''}`}
-              title="复制回复内容"
-              onClick={() => {
-                void copyTextToClipboard(replyText).then((ok) => {
-                  if (!ok) return;
-                  setCopiedReply(true);
-                  if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-                  copyTimerRef.current = window.setTimeout(() => {
-                    setCopiedReply(false);
-                    copyTimerRef.current = null;
-                  }, 1600);
-                });
-              }}
-            >
-              {copiedReply ? (
-                <span>✓ 已复制</span>
-              ) : (
-                <>
-                  <IconCopy size={11.5} />
-                  <span>复制</span>
-                </>
-              )}
-            </button>
-          )}
+          <div className="turn-foot-actions">
+            {replyText && onQuoteReply && (
+              <button
+                type="button"
+                className="turn-foot-btn"
+                title="引用此回复到输入框"
+                onClick={() => onQuoteReply(replyText)}
+              >
+                <span>引用</span>
+              </button>
+            )}
+            {group.lastUserPrompt && onRegenerateTurn && (
+              <button
+                type="button"
+                className="turn-foot-btn"
+                disabled={!canRegenerate}
+                title="使用同一条用户指令重新生成本轮"
+                onClick={() => onRegenerateTurn(group.lastUserPrompt!)}
+              >
+                <IconRefresh size={11} />
+                <span>重新生成</span>
+              </button>
+            )}
+            {replyText && canExcerptToNotes && onExcerptToNotes && (
+              <button
+                type="button"
+                className={`turn-foot-btn ${excerptState === 'saved' ? 'copied' : ''}`}
+                disabled={excerptState === 'saving'}
+                title="追加摘录到船长 Drive 的 NOTES.md"
+                onClick={() => {
+                  setExcerptState('saving');
+                  void onExcerptToNotes(replyText).then((ok) => {
+                    setExcerptState(ok ? 'saved' : 'error');
+                    if (excerptTimerRef.current !== null) {
+                      window.clearTimeout(excerptTimerRef.current);
+                    }
+                    excerptTimerRef.current = window.setTimeout(() => {
+                      setExcerptState('idle');
+                      excerptTimerRef.current = null;
+                    }, 1800);
+                  });
+                }}
+              >
+                <span>
+                  {excerptState === 'saving'
+                    ? '摘录中…'
+                    : excerptState === 'saved'
+                      ? '✓ 已存 NOTES'
+                      : excerptState === 'error'
+                        ? '摘录失败'
+                        : '摘录到 NOTES'}
+                </span>
+              </button>
+            )}
+            {replyText && (
+              <button
+                type="button"
+                className="turn-foot-btn"
+                title="导出本条回复为 Markdown 文件"
+                onClick={handleExportTurnMarkdown}
+              >
+                <span>导出 MD</span>
+              </button>
+            )}
+            {replyText && (
+              <button
+                type="button"
+                className={`turn-copy-btn ${copiedReply ? 'copied' : ''}`}
+                title="复制回复内容"
+                onClick={() => {
+                  void copyTextToClipboard(replyText).then((ok) => {
+                    if (!ok) return;
+                    setCopiedReply(true);
+                    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                    copyTimerRef.current = window.setTimeout(() => {
+                      setCopiedReply(false);
+                      copyTimerRef.current = null;
+                    }, 1600);
+                  });
+                }}
+              >
+                {copiedReply ? (
+                  <span>✓ 已复制</span>
+                ) : (
+                  <>
+                    <IconCopy size={11.5} />
+                    <span>复制</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -1593,8 +2109,20 @@ const AssistantTurnGroupRow: React.FC<{
 const CrewCompletionCard: React.FC<{
   anchorId: string;
   payload: Partial<ThreadCompletionEventPayload>;
+  workspacePath?: string;
+  driveDir?: string;
   onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
-}> = React.memo(({ anchorId, payload, onSelectCrew }) => {
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = React.memo(({
+  anchorId,
+  payload,
+  workspacePath,
+  driveDir,
+  onSelectCrew,
+  onGenUiAction,
+  onPreviewImage,
+}) => {
   const [expanded, setExpanded] = useState(false);
   const crewId = payload.crewJamId || payload.childJamId || '';
   const code = payload.crewCode || payload.threadCode || 'CREW';
@@ -1707,7 +2235,14 @@ const CrewCompletionCard: React.FC<{
 
       {expanded && summaryText && (
         <div className="crew-completion-expanded">
-          <Markdown text={summaryText} />
+          <Markdown
+            text={summaryText}
+            workspacePath={workspacePath}
+            driveDir={driveDir}
+            onGenUiAction={onGenUiAction}
+            onPreviewImage={onPreviewImage}
+            stateScopeKey={`${anchorId}:completion`}
+          />
         </div>
       )}
     </div>
@@ -1717,12 +2252,27 @@ const CrewCompletionCard: React.FC<{
 const EventRow: React.FC<{
   jamId: JamId;
   event: EventRecord;
-  lastUserPrompt: string | null;
-  onRetryLastPrompt: (text: string) => void;
+  lastUserPrompt: RetryPromptPayload | null;
+  workspacePath?: string;
+  driveDir?: string;
+  onRetryLastPrompt: (prompt: RetryPromptPayload) => void;
   onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
   onOpenSettings?: () => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
 }> = React.memo(
-  ({ jamId, event, lastUserPrompt, onRetryLastPrompt, onSelectCrew, onOpenSettings }) => {
+  ({
+    jamId,
+    event,
+    lastUserPrompt,
+    workspacePath,
+    driveDir,
+    onRetryLastPrompt,
+    onSelectCrew,
+    onOpenSettings,
+    onGenUiAction,
+    onPreviewImage,
+  }) => {
     const anchorId = `ev-${jamId}-${event.seq}`;
 
     if (event.type === 'message') {
@@ -1733,7 +2283,7 @@ const EventRow: React.FC<{
         return (
           <div id={anchorId} className="user-row">
             {p.text && <div className="user-capsule">{p.text}</div>}
-            <MessageAttachmentsRow attachments={p.attachments} />
+            <MessageAttachmentsRow attachments={p.attachments} onPreviewImage={onPreviewImage} />
             {p.delivery === 'interrupt' && (
               <span className="user-meta">打断发送</span>
             )}
@@ -1751,8 +2301,17 @@ const EventRow: React.FC<{
           <div className="agent-rel-head">
             <span>↳ {senderLabel}</span>
           </div>
-          {p.text && <Markdown text={p.text} />}
-          <MessageAttachmentsRow attachments={p.attachments} />
+          {p.text && (
+            <Markdown
+              text={p.text}
+              workspacePath={workspacePath}
+              driveDir={driveDir}
+              onGenUiAction={onGenUiAction}
+              onPreviewImage={onPreviewImage}
+              stateScopeKey={anchorId}
+            />
+          )}
+          <MessageAttachmentsRow attachments={p.attachments} onPreviewImage={onPreviewImage} />
         </div>
       );
     }
@@ -1760,7 +2319,17 @@ const EventRow: React.FC<{
     if (event.type === 'thread_completion') {
       const p = event.payload as Partial<ThreadCompletionEventPayload> | undefined;
       if (!p) return null;
-      return <CrewCompletionCard anchorId={anchorId} payload={p} onSelectCrew={onSelectCrew} />;
+      return (
+        <CrewCompletionCard
+          anchorId={anchorId}
+          payload={p}
+          workspacePath={workspacePath}
+          driveDir={driveDir}
+          onSelectCrew={onSelectCrew}
+          onGenUiAction={onGenUiAction}
+          onPreviewImage={onPreviewImage}
+        />
+      );
     }
 
     if (event.type === 'compact') {
@@ -1805,7 +2374,8 @@ const EventRow: React.FC<{
               <span className="error-card-code">{p?.code || '执行出错'}</span>
             </div>
             <div className="error-card-actions">
-              {lastUserPrompt && (
+              {lastUserPrompt &&
+                (lastUserPrompt.text.trim() || (lastUserPrompt.attachments?.length ?? 0) > 0) && (
                 <button
                   type="button"
                   className="btn sm"
@@ -1832,15 +2402,43 @@ const EventRow: React.FC<{
 );
 
 // ============================================================================
-// Interleaved Live Streaming Turn
+// Interleaved Live Streaming Turn (Unified Layout with AssistantTurnGroupRow)
 // ============================================================================
 
 const LiveStreamingTurn: React.FC<{
   jam: Jam;
   delta?: StreamDelta;
-  expandedSteps: Record<string, boolean>;
-  onToggleStep: (key: string) => void;
-}> = React.memo(({ jam, delta, expandedSteps, onToggleStep }) => {
+  crewList?: Jam[];
+  isOpen: boolean;
+  onToggleOpen: () => void;
+  hasSelfLiveAsk?: boolean;
+  pendingQueueCount?: number;
+  fallbackStartedAt?: string | null;
+  workspacePath?: string;
+  driveDir?: string;
+  onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = React.memo(({
+  jam,
+  delta,
+  crewList,
+  isOpen,
+  onToggleOpen,
+  hasSelfLiveAsk = false,
+  pendingQueueCount = 0,
+  fallbackStartedAt,
+  workspacePath,
+  driveDir,
+  onSelectCrew,
+  onGenUiAction,
+  onPreviewImage,
+}) => {
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const onToggleStep = useCallback((key: string) => {
+    setExpandedSteps((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
   const items: StreamItem[] = useMemo(() => {
     if (delta?.streamItems && delta.streamItems.length > 0) {
       return delta.streamItems;
@@ -1864,145 +2462,181 @@ const LiveStreamingTurn: React.FC<{
     return fallback;
   }, [delta]);
 
-  const lastItem = items[items.length - 1];
-  const startedAt = jam.activeRunStartedAt || jam.updatedAt;
-  const tailIsActiveThinking = Boolean(
-    lastItem &&
-      (lastItem.kind === 'thinking' ||
-        (lastItem.kind === 'tool' && isThinkingStep(lastItem.step) && lastItem.step.state === 'ACTIVE')),
+  const { steps, liveProse, activeHint, hasActiveTool, hasTailThinking } = useMemo(() => {
+    const outSteps: TurnStepEntry[] = [];
+    const proseSegments: string[] = [];
+    let currentHint = '';
+    let activeToolFlag = false;
+    let tailThinkingFlag = false;
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      const isTail = idx === items.length - 1;
+
+      if (item.kind === 'thinking') {
+        const cleanThink = item.text.trim();
+        if (!cleanThink) continue;
+        outSteps.push({
+          kind: 'thinking',
+          status: isTail ? 'running' : 'thinking',
+          key: `live-think:${jam.id}:${item.id}`,
+          title: '思考',
+          paramSummary: summarizeArgs(undefined, cleanThink.split('\n')[0]),
+          thinkingText: cleanThink,
+        });
+        if (isTail) {
+          tailThinkingFlag = true;
+          currentHint = '深度思考中…';
+        }
+      } else if (item.kind === 'tool') {
+        const step = item.step;
+        const thinking = isThinkingStep(step);
+        const isActive = step.state === 'ACTIVE';
+        const isErr = step.state === 'ERROR';
+        if (thinking) {
+          outSteps.push({
+            kind: 'thinking',
+            status: isActive && isTail ? 'running' : isErr ? 'error' : 'thinking',
+            key: `live-tool:${jam.id}:${item.id}`,
+            toolName: step.toolName,
+            title: '思考',
+            paramSummary: summarizeArgs(step.parameters, step.summary),
+            durationMs: step.durationMs,
+            args: step.parameters,
+            output: step.output,
+            locations: step.locations,
+            isError: isErr,
+          });
+          if (isActive && isTail) {
+            tailThinkingFlag = true;
+            currentHint = '深度思考中…';
+          }
+        } else {
+          const label =
+            TOOL_LABELS[step.toolName ?? ''] ||
+            step.toolName ||
+            TOOL_LABELS[step.stepType] ||
+            step.stepType ||
+            '工具调用';
+          const paramSummary = summarizeArgs(step.parameters, step.summary);
+          outSteps.push({
+            kind: 'tool',
+            status: isErr ? 'error' : isActive ? 'running' : 'ok',
+            key: `live-tool:${jam.id}:${item.id}`,
+            toolName: step.toolName,
+            title: label,
+            paramSummary,
+            durationMs: step.durationMs,
+            args: step.parameters,
+            output: step.output,
+            locations: step.locations,
+            isError: isErr,
+          });
+          if (isActive) {
+            activeToolFlag = true;
+            currentHint = paramSummary ? `${label} · ${paramSummary}` : label;
+          }
+        }
+      } else if (item.kind === 'text') {
+        if (item.text) proseSegments.push(item.text);
+      }
+    }
+
+    if (!currentHint && delta?.tool && outSteps.length === 0) {
+      activeToolFlag = true;
+      currentHint = delta.tool.trim();
+    }
+
+    return {
+      steps: outSteps,
+      liveProse: proseSegments.join('\n\n'),
+      activeHint: currentHint,
+      hasActiveTool: activeToolFlag,
+      hasTailThinking: tailThinkingFlag,
+    };
+  }, [items, jam.id, delta?.tool]);
+
+  const hoistedCrews = useMemo(
+    () => (onSelectCrew ? extractHoistedCrews(steps, crewList) : []),
+    [crewList, onSelectCrew, steps],
   );
-  const tailIsStreamingText = lastItem?.kind === 'text';
+
+  const liveStage: RunStageKey = hasSelfLiveAsk || jam.status === 'waiting'
+    ? 'waiting_approval'
+    : hasActiveTool
+      ? 'running_tool'
+      : hasTailThinking || (Boolean(delta?.thinking?.trim()) && !liveProse.trim())
+        ? 'thinking'
+        : !liveProse.trim() && steps.length === 0 && !delta?.tool?.trim()
+          ? 'waiting_first_token'
+          : 'thinking';
+  const liveStageLabel =
+    liveStage === 'thinking' && liveProse.trim() && !hasTailThinking
+      ? '输出回复中'
+      : RUN_STAGE_META[liveStage].label;
+  const resolvedHint =
+    liveStage === 'waiting_approval'
+      ? RUN_STAGE_META.waiting_approval.defaultHint
+      : activeHint ||
+        (liveProse.trim() ? '正在流式输出回复…' : RUN_STAGE_META[liveStage].defaultHint);
+
+  const startedAt = jam.activeRunStartedAt || fallbackStartedAt || jam.updatedAt;
+  const scopeId = delta?.runId ? `live:${jam.id}:${delta.runId}` : `live:${jam.id}`;
 
   return (
     <div className="agent-turn live-turn msg-enter">
-      {/* Centered muted working header in pure Chinese */}
-      <div className="live-working-header">
-        <span>{startedAt ? '工作中 · 已耗时' : '工作中'}</span>
-        {startedAt && <LiveTimer startedAt={startedAt} />}
-      </div>
+      <ExecutionStepsSummary
+        steps={steps}
+        isLive={true}
+        isOpen={isOpen}
+        onToggleOpen={onToggleOpen}
+        expandedSteps={expandedSteps}
+        onToggleStep={onToggleStep}
+        startedAt={startedAt}
+        activeHint={resolvedHint}
+        liveStage={liveStage}
+        liveStageLabel={liveStageLabel}
+        pendingQueueCount={pendingQueueCount}
+        workspacePath={workspacePath}
+        driveDir={driveDir}
+        onPreviewImage={onPreviewImage}
+      />
 
-      {/* Borderless minimal vertical text stream */}
-      <div className="capy-step-stream live">
-        {items.map((item, idx) => {
-          const isTail = idx === items.length - 1;
+      {hoistedCrews.length > 0 && onSelectCrew && (
+        <div className="capy-hoisted-crew-list">
+          {hoistedCrews.map((crew) => (
+            <button
+              key={crew.id}
+              type="button"
+              className={`capy-hoisted-crew-chip is-${crew.status}`}
+              onClick={() => onSelectCrew(crew.id, false)}
+            >
+              {crew.status === 'working' ? (
+                <DotMatrix3x3 small />
+              ) : (
+                <span className="crew-line-dot" aria-hidden="true" />
+              )}
+              <span className="crew-line-code">{crew.code}</span>
+              <span className="capy-hoisted-crew-title">{crew.title || '船员任务'}</span>
+              <span className="capy-hoisted-crew-action">查看会话 ›</span>
+            </button>
+          ))}
+        </div>
+      )}
 
-          if (item.kind === 'thinking') {
-            const key = `live-think:${jam.id}:${item.id}`;
-            const isOpen = Boolean(expandedSteps[key]);
-            const clean = item.text.trim();
-            const expandable = clean.length > 0;
-            return (
-              <div key={item.id} className="capy-step-entry">
-                <div
-                  className={`capy-step-row ${expandable ? 'clickable' : 'static'} ${isOpen ? 'open' : ''}`}
-                  onClick={() => expandable && onToggleStep(key)}
-                >
-                  {isTail ? (
-                    <span className="capy-thinking-pulse">思考中</span>
-                  ) : (
-                    <span className="capy-step-title">已思考</span>
-                  )}
-                </div>
-                {isOpen && expandable && <StepDetailPanel thinkingText={clean} />}
-              </div>
-            );
-          }
-
-          if (item.kind === 'tool') {
-            const step = item.step;
-            const thinking = isThinkingStep(step);
-            const isActive = step.state === 'ACTIVE';
-            const isErr = step.state === 'ERROR';
-            const key = `live-tool:${jam.id}:${item.id}`;
-            const isOpen = Boolean(expandedSteps[key]);
-            const dur = formatDurationMs(step.durationMs);
-            const hasDetail = Boolean(
-              step.output || step.parameters || (step.locations && step.locations.length > 0),
-            );
-
-            if (thinking) {
-              return (
-                <div key={item.id} className="capy-step-entry">
-                  <div
-                    className={`capy-step-row ${hasDetail ? 'clickable' : 'static'} ${isOpen ? 'open' : ''}`}
-                    onClick={() => hasDetail && onToggleStep(key)}
-                  >
-                    {isActive && isTail ? (
-                      <span className="capy-thinking-pulse">思考中</span>
-                    ) : (
-                      <span className="capy-step-title">
-                        {dur ? `思考 ${dur}` : '已思考'}
-                      </span>
-                    )}
-                  </div>
-                  {isOpen && hasDetail && (
-                    <StepDetailPanel
-                      toolName={step.toolName}
-                      args={step.parameters}
-                      output={step.output}
-                      locations={step.locations}
-                      isError={isErr}
-                    />
-                  )}
-                </div>
-              );
-            }
-
-            const label =
-              TOOL_LABELS[step.toolName ?? ''] ||
-              step.toolName ||
-              TOOL_LABELS[step.stepType] ||
-              step.stepType ||
-              '工具调用';
-            const paramSummary = summarizeArgs(step.parameters, step.summary);
-
-            return (
-              <div key={item.id} className="capy-step-entry">
-                <div
-                  className={`capy-step-row ${hasDetail ? 'clickable' : 'static'} ${isOpen ? 'open' : ''}`}
-                  onClick={() => hasDetail && onToggleStep(key)}
-                >
-                  <span className={`capy-step-title ${isActive ? 'is-active' : ''}`}>
-                    {label}
-                  </span>
-                  {paramSummary && (
-                    <span className="capy-step-target" title={paramSummary}>
-                      {paramSummary}
-                    </span>
-                  )}
-                  {dur && <span className="capy-step-dur">{dur}</span>}
-                  {isErr && <span className="capy-step-err">失败</span>}
-                </div>
-                {isOpen && hasDetail && (
-                  <StepDetailPanel
-                    toolName={step.toolName}
-                    args={step.parameters}
-                    output={step.output}
-                    locations={step.locations}
-                    isError={isErr}
-                  />
-                )}
-              </div>
-            );
-          }
-
-          return (
-            <div key={item.id} className="live-stream-text">
-              <Markdown text={item.text} />
-            </div>
-          );
-        })}
-
-        {!tailIsActiveThinking && !tailIsStreamingText && (
-          <div className="capy-step-entry">
-            <div className="capy-step-row static">
-              <span className="capy-thinking-pulse">
-                {delta?.tool && items.length === 0 ? `思考中 · ${delta.tool.trim()}` : '思考中'}
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
+      {liveProse.trim() && (
+        <div className="live-stream-text">
+          <Markdown
+            text={liveProse}
+            streaming
+            workspacePath={workspacePath}
+            driveDir={driveDir}
+            onGenUiAction={onGenUiAction}
+            onPreviewImage={onPreviewImage}
+            stateScopeKey={scopeId}
+          />
+        </div>
+      )}
     </div>
   );
 });
@@ -2028,30 +2662,66 @@ interface SlashEntry {
   source?: SkillCatalogItem['source'];
 }
 
-export const ChatPane: React.FC<ChatPaneProps> = ({
+const EMPTY_ATTACHMENTS: ChatAttachment[] = [];
+
+interface AwaitingRunMeta {
+  afterSeq: number;
+  startedAt: string;
+}
+
+const ChatPaneInner: React.FC<ChatPaneProps> = ({
   jam,
   captain = null,
   crewList = [],
-  events,
+  events: eventsProp,
   delta,
   asks,
   worktree,
   settings,
   models,
-  bridgeStatus,
+  bridgeStatus: _bridgeStatus,
   isCrewView = false,
   workspaceBranch = null,
   onBindWorkspace,
   onSelectCrew,
   onBackToCaptain,
-  onOpenBridge: _onOpenBridge,
+  onOpenBridge,
   onOpenNeedsYou,
   onOpenSettings,
-  onReconnect,
+  onReconnect: _onReconnect,
+  onGenUiAction,
+  onPreviewImage,
 }) => {
-  const [draft, setDraft] = useState('');
-  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
-  const [isOnline, setIsOnline] = useState<boolean>(() => bridge.getState().isOnline);
+  const subscribedEvents = useJamEvents(eventsProp === undefined ? jam.id : null);
+  const events = eventsProp ?? subscribedEvents;
+  const subscribedDelta = useJamDelta(jam.id);
+  const activeDelta = delta ?? subscribedDelta;
+  const { draft, setDraft, restoreDraft, clearPersistedDraft } = useComposerDraft(jam.id);
+  const [attachmentsByJam, setAttachmentsByJam] = useState<Record<JamId, ChatAttachment[]>>({});
+  const attachments = attachmentsByJam[jam.id] ?? EMPTY_ATTACHMENTS;
+  const setAttachmentsForJam = useCallback(
+    (targetJamId: JamId, action: React.SetStateAction<ChatAttachment[]>) => {
+      setAttachmentsByJam((prev) => {
+        const cur = prev[targetJamId] ?? EMPTY_ATTACHMENTS;
+        const next = typeof action === 'function' ? action(cur) : action;
+        if (next === cur) return prev;
+        if (next.length === 0) {
+          if (!(targetJamId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetJamId];
+          return copy;
+        }
+        return { ...prev, [targetJamId]: next };
+      });
+    },
+    [],
+  );
+  const setAttachments = useCallback(
+    (action: React.SetStateAction<ChatAttachment[]>) => {
+      setAttachmentsForJam(jam.id, action);
+    },
+    [jam.id, setAttachmentsForJam],
+  );
   const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(() => bridge.hasMoreEvents(jam.id));
   const [loadingOlder, setLoadingOlder] = useState(false);
 
@@ -2073,6 +2743,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState('');
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [mentionDriveFiles, setMentionDriveFiles] = useState<DriveFileInfo[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [activeMentionIdx, setActiveMentionIdx] = useState(0);
 
@@ -2103,39 +2774,104 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [isStopping, setIsStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [optimisticMsgs, setOptimisticMsgs] = useState<Record<string, OptimisticMsg[]>>({});
-  const [awaitingRunJams, setAwaitingRunJams] = useState<Record<string, boolean>>({});
-  const [lastSentPromptByJam, setLastSentPromptByJam] = useState<Record<string, string>>({});
-  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [awaitingRunByJam, setAwaitingRunByJam] = useState<Record<string, AwaitingRunMeta>>({});
+  const [lastSentPromptByJam, setLastSentPromptByJam] = useState<Record<string, RetryPromptPayload>>({});
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [liveCapsuleOpen, setLiveCapsuleOpen] = useState(false);
+  const [fallbackLightbox, setFallbackLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  const [pendingGenUiAction, setPendingGenUiAction] = useState<{
+    text: string;
+    label?: string;
+  } | null>(null);
 
   // Refs
   const paneRootRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualTranscriptRef = useRef<VirtualTranscriptHandle>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isComposingRef = useRef(false);
   const isNearBottomRef = useRef(true);
   const isProgrammaticScrollRef = useRef(false);
   const smoothScrollTimerRef = useRef<number | null>(null);
-  const awaitingTimersRef = useRef<Record<string, number>>({});
-  const awaitingAfterSeqRef = useRef<Record<string, number>>({});
+  const runStartFallbackRef = useRef<Record<string, string>>({});
   const prevJamStatusRef = useRef<Record<string, string>>({});
 
   const popoverContainerRef = useRef<HTMLDivElement>(null);
   const slashItemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
-  const mentionItemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
-  const minimapIdsRef = useRef<string[]>([]);
+  const mentionItemRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const minimapCacheRef = useRef(createMinimapIndexCache());
+  const minimapEntriesRef = useRef<MinimapEntry[]>([]);
   const minimapSpyRafRef = useRef<number | null>(null);
 
-  // Subscribe online status & pagination hasMore state
+  const handlePreviewImage = useCallback(
+    (src: string, alt?: string) => {
+      if (onPreviewImage) {
+        onPreviewImage(src, alt);
+        return;
+      }
+      setFallbackLightbox({ src, alt });
+    },
+    [onPreviewImage],
+  );
+
+  useEffect(() => {
+    if (!fallbackLightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setFallbackLightbox(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [fallbackLightbox]);
+
+  // Listen for global Ctrl+L focus composer CustomEvent
+  useEffect(() => {
+    const handleFocusComposer = (ev: Event) => {
+      const root = paneRootRef.current;
+      if (!root) return;
+      const detail = (ev as CustomEvent<{ jamId?: JamId } | undefined>).detail;
+      if (detail?.jamId) {
+        if (detail.jamId !== jam.id) return;
+      } else {
+        const activeEl = document.activeElement;
+        const focusedPane = activeEl instanceof Element ? activeEl.closest('.chat-pane') : null;
+        if (focusedPane) {
+          if (focusedPane !== root) return;
+        } else {
+          const allPanes = document.querySelectorAll('.chat-pane');
+          if (isCrewView && allPanes.length > 1) return;
+        }
+      }
+      const el = textareaRef.current;
+      if (!el || el.disabled) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    };
+    window.addEventListener('captain-focus-composer', handleFocusComposer as EventListener);
+    return () => {
+      window.removeEventListener('captain-focus-composer', handleFocusComposer as EventListener);
+    };
+  }, [jam.id, isCrewView]);
+
+  // Subscribe pagination hasMore state
   useEffect(() => {
     setHasMoreOlder(bridge.hasMoreEvents(jam.id));
     return bridge.subscribe(() => {
       const st = bridge.getState();
-      setIsOnline(st.isOnline);
       setHasMoreOlder(Boolean(st.eventsHasMore[jam.id]));
     });
+  }, [jam.id]);
+
+  // Reset per-jam transient UI state on switch
+  useEffect(() => {
+    setLiveCapsuleOpen(false);
+    setPendingGenUiAction(null);
   }, [jam.id]);
 
   // Cleanup timers
@@ -2147,20 +2883,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (minimapSpyRafRef.current !== null) {
         window.cancelAnimationFrame(minimapSpyRafRef.current);
       }
-      for (const t of Object.values(awaitingTimersRef.current)) {
-        window.clearTimeout(t);
-      }
-      awaitingTimersRef.current = {};
     };
   }, []);
 
   const clearAwaitingRun = useCallback((targetId: string) => {
-    if (awaitingTimersRef.current[targetId] !== undefined) {
-      window.clearTimeout(awaitingTimersRef.current[targetId]);
-      delete awaitingTimersRef.current[targetId];
-    }
-    delete awaitingAfterSeqRef.current[targetId];
-    setAwaitingRunJams((prev) => {
+    setAwaitingRunByJam((prev) => {
       if (!prev[targetId]) return prev;
       const next = { ...prev };
       delete next[targetId];
@@ -2168,49 +2895,43 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     });
   }, []);
 
-  const scheduleAwaitingFallback = useCallback((targetId: string) => {
-    if (awaitingTimersRef.current[targetId] !== undefined) {
-      window.clearTimeout(awaitingTimersRef.current[targetId]);
-    }
-    awaitingTimersRef.current[targetId] = window.setTimeout(() => {
-      delete awaitingTimersRef.current[targetId];
-      delete awaitingAfterSeqRef.current[targetId];
-      setAwaitingRunJams((prev) => {
-        if (!prev[targetId]) return prev;
-        const next = { ...prev };
-        delete next[targetId];
-        return next;
-      });
-    }, 6500);
+  const syncScrollBottomIndicator = useCallback(() => {
+    const cur = scrollRef.current;
+    if (!cur) return;
+    const dist = cur.scrollHeight - cur.scrollTop - cur.clientHeight;
+    const near = dist < 36;
+    isNearBottomRef.current = near;
+    setShowScrollBottom(!near);
   }, []);
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
-    requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (!el) return;
-      if (behavior === 'smooth') {
-        isProgrammaticScrollRef.current = true;
-        isNearBottomRef.current = true;
-        if (smoothScrollTimerRef.current !== null) {
-          window.clearTimeout(smoothScrollTimerRef.current);
-        }
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-        smoothScrollTimerRef.current = window.setTimeout(() => {
-          isProgrammaticScrollRef.current = false;
-          smoothScrollTimerRef.current = null;
-          const cur = scrollRef.current;
-          if (cur) {
-            const dist = cur.scrollHeight - cur.scrollTop - cur.clientHeight;
-            const near = dist < 36;
-            isNearBottomRef.current = near;
-            setShowScrollBottom(!near);
-          }
-        }, 420);
-      } else {
-        el.scrollTop = el.scrollHeight;
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = 'auto') => {
+      if (virtualTranscriptRef.current) {
+        virtualTranscriptRef.current.scrollToBottom(behavior);
+        return;
       }
-    });
-  }, []);
+      requestAnimationFrame(() => {
+        const el = scrollRef.current;
+        if (!el) return;
+        if (behavior === 'smooth') {
+          isProgrammaticScrollRef.current = true;
+          isNearBottomRef.current = true;
+          if (smoothScrollTimerRef.current !== null) {
+            window.clearTimeout(smoothScrollTimerRef.current);
+          }
+          el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+          smoothScrollTimerRef.current = window.setTimeout(() => {
+            isProgrammaticScrollRef.current = false;
+            smoothScrollTimerRef.current = null;
+            syncScrollBottomIndicator();
+          }, 420);
+        } else {
+          el.scrollTop = el.scrollHeight;
+        }
+      });
+    },
+    [syncScrollBottomIndicator],
+  );
 
   const handleTranscriptScroll = useCallback(() => {
     if (isProgrammaticScrollRef.current) return;
@@ -2225,25 +2946,42 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     minimapSpyRafRef.current = window.requestAnimationFrame(() => {
       minimapSpyRafRef.current = null;
       const cur = scrollRef.current;
-      const ids = minimapIdsRef.current;
-      if (!cur || ids.length < 2) return;
+      const entries = minimapEntriesRef.current;
+      if (!cur || entries.length < 2) return;
       const curDist = cur.scrollHeight - cur.scrollTop - cur.clientHeight;
       if (curDist < 36) {
-        setActiveMinimapId(ids[ids.length - 1]);
+        setActiveMinimapId(entries[entries.length - 1].id);
         return;
       }
       const containerTop = cur.getBoundingClientRect().top + 56;
-      let activeId = ids[0];
-      for (const id of ids) {
-        const node = document.getElementById(id);
-        if (!node) continue;
+      const mountedRange = virtualTranscriptRef.current?.getMountedRange();
+      const candidates =
+        mountedRange && mountedRange.total > VIRTUAL_TRANSCRIPT_THRESHOLD
+          ? entries.filter(
+              (entry) =>
+                entry.itemIndex >= mountedRange.start && entry.itemIndex <= mountedRange.end,
+            )
+          : entries;
+      if (candidates.length === 0) return;
+
+      let lo = 0;
+      let hi = candidates.length - 1;
+      let bestIdx = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const node = document.getElementById(candidates[mid].id);
+        if (!node) {
+          hi = mid - 1;
+          continue;
+        }
         if (node.getBoundingClientRect().top <= containerTop) {
-          activeId = id;
+          bestIdx = mid;
+          lo = mid + 1;
         } else {
-          break;
+          hi = mid - 1;
         }
       }
-      setActiveMinimapId(activeId);
+      setActiveMinimapId(candidates[bestIdx].id);
     });
   }, []);
 
@@ -2254,6 +2992,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         window.clearTimeout(smoothScrollTimerRef.current);
         smoothScrollTimerRef.current = null;
       }
+      virtualTranscriptRef.current?.cancelScroll();
       isProgrammaticScrollRef.current = false;
       isNearBottomRef.current = false;
       setShowScrollBottom(true);
@@ -2295,8 +3034,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    if (!draft) {
-      el.style.height = '24px';
+    if (!draft || (draft.length <= 14 && !draft.includes('\n'))) {
+      if (el.style.height !== '24px') {
+        el.style.height = '24px';
+      }
       return;
     }
     el.style.height = 'auto';
@@ -2340,35 +3081,73 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
 
-  // Track jam.status transitions for awaiting indicator
+  // Track jam.status transitions for persistent awaiting/stage indicator (zero artificial timeout hiding)
   useEffect(() => {
     const prevStatus = prevJamStatusRef.current[jam.id];
     prevJamStatusRef.current[jam.id] = jam.status;
+    const awaitingMeta = awaitingRunByJam[jam.id];
 
     if (jam.status !== 'working') {
       setIsStopping(false);
+      if (jam.status !== 'waiting') {
+        delete runStartFallbackRef.current[jam.id];
+      }
     }
 
     if (jam.status === 'working' || jam.status === 'error' || jam.status === 'waiting') {
+      if (jam.status === 'working' && awaitingMeta && !runStartFallbackRef.current[jam.id]) {
+        runStartFallbackRef.current[jam.id] = awaitingMeta.startedAt;
+      }
       clearAwaitingRun(jam.id);
       return;
     }
 
-    if ((jam.status === 'idle' || jam.status === 'done') && awaitingRunJams[jam.id]) {
-      const afterSeq = awaitingAfterSeqRef.current[jam.id] ?? 0;
+    if ((jam.status === 'idle' || jam.status === 'done') && awaitingMeta) {
       const hasReply = events.some(
         (ev) =>
-          ev.seq > afterSeq &&
+          ev.seq > awaitingMeta.afterSeq &&
           (ev.type === 'assistant' || ev.type === 'error' || ev.type === 'thread_completion'),
       );
       if (prevStatus === 'working' || hasReply) {
         clearAwaitingRun(jam.id);
       }
     }
-  }, [jam.id, jam.status, lastEventSeq, events, awaitingRunJams, clearAwaitingRun]);
+  }, [jam.id, jam.status, lastEventSeq, events, awaitingRunByJam, clearAwaitingRun]);
 
   // Auto-scroll when near bottom (never fights active upward scroll or Minimap jump)
   const currentOptimisticList = optimisticMsgs[jam.id] ?? [];
+  const promptHistory = useMemo(
+    () =>
+      extractPromptHistory(
+        events,
+        currentOptimisticList.map((m) => m.text),
+      ),
+    [events, currentOptimisticList],
+  );
+  const applyHistoryText = useCallback(
+    (text: string, caretPos: number) => {
+      setDraft(text);
+      setSlashOpen(false);
+      setMentionOpen(false);
+      setSendError(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const safePos = Math.max(0, Math.min(caretPos, el.value.length));
+          el.setSelectionRange(safePos, safePos);
+        }
+      });
+    },
+    [setDraft],
+  );
+  const { handleHistoryKeyDown, resetHistoryBrowsing } = usePromptHistory({
+    jamId: jam.id,
+    history: promptHistory,
+    draft,
+    applyHistoryText,
+  });
+
   useEffect(() => {
     if (!isNearBottomRef.current || isProgrammaticScrollRef.current) return;
     scrollToBottom('auto');
@@ -2376,40 +3155,43 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     jam.id,
     lastEventSeq,
     currentOptimisticList.length,
-    delta?.streamItems?.length,
-    delta?.text,
-    delta?.thinking,
-    delta?.tool,
+    activeDelta?.streamItems?.length,
+    activeDelta?.text,
+    activeDelta?.thinking,
+    activeDelta?.tool,
     scrollToBottom,
   ]);
 
   // Native file drop listener via bridge.onFileDrop
-  const addAttachmentsFromPaths = useCallback(async (paths: string[]) => {
-    for (const rawPath of paths) {
-      const trimmed = rawPath.trim();
-      if (!trimmed) continue;
-      try {
-        const preview = await bridge.readFilePreview(trimmed, 256 * 1024);
-        const att: ChatAttachment = {
-          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          kind: preview.isImage ? 'image' : 'file',
-          name: preview.name || pathBasename(trimmed),
-          path: preview.path || trimmed,
-          mimeType: preview.mimeType,
-          data: preview.isImage ? preview.data : preview.text,
-          size: preview.size,
-        };
-        setAttachments((prev) => {
-          if (prev.some((p) => p.path && p.path === att.path)) return prev;
-          return [...prev, att];
-        });
-      } catch (err) {
-        setSendError(
-          `无法附加文件「${pathBasename(trimmed) || trimmed}」：${err instanceof Error ? err.message : String(err)}`,
-        );
+  const addAttachmentsFromPaths = useCallback(
+    async (paths: string[], targetJamId: JamId = jam.id) => {
+      for (const rawPath of paths) {
+        const trimmed = rawPath.trim();
+        if (!trimmed) continue;
+        try {
+          const preview = await bridge.readFilePreview(trimmed, 256 * 1024);
+          const att: ChatAttachment = {
+            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            kind: preview.isImage ? 'image' : 'file',
+            name: preview.name || pathBasename(trimmed),
+            path: preview.path || trimmed,
+            mimeType: preview.mimeType,
+            data: preview.isImage ? preview.data : preview.text,
+            size: preview.size,
+          };
+          setAttachmentsForJam(targetJamId, (prev) => {
+            if (prev.some((p) => p.path && p.path === att.path)) return prev;
+            return [...prev, att];
+          });
+        } catch (err) {
+          setSendError(
+            `无法附加文件「${pathBasename(trimmed) || trimmed}」：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
-    }
-  }, []);
+    },
+    [jam.id, setAttachmentsForJam],
+  );
 
   useEffect(() => {
     return bridge.onFileDrop((ev) => {
@@ -2433,7 +3215,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   }, [addAttachmentsFromPaths, isCrewView]);
 
   // Close popovers on outside click
-  const anyPopoverOpen = modelPopoverOpen || attachMenuOpen || crewCapsuleOpen;
+  const anyPopoverOpen =
+    modelPopoverOpen || attachMenuOpen || crewCapsuleOpen || slashOpen || mentionOpen;
 
   useEffect(() => {
     if (!anyPopoverOpen) return;
@@ -2445,6 +3228,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         setAttachMenuOpen(false);
         setAttachFilePickerMode(false);
         setCrewCapsuleOpen(false);
+        setSlashOpen(false);
+        setMentionOpen(false);
       }
     };
     document.addEventListener('mousedown', handleMouseDown);
@@ -2455,6 +3240,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const isSessionView = jam.role === 'session' || !captain;
   const isCaptainMainView = !isSessionView && !isCrewView;
   const allowNativeSwarm = isCrewView || isSessionView;
+  const captainTasks = useCaptainTasks(!isSessionView ? captain?.jamId : null);
 
   // Effective workspace path & Drive detection (never leak internal cap_01M8... IDs)
   const effectiveWorkspacePath = jam.workspacePath || captain?.defaultWorkspacePath || '';
@@ -2583,7 +3369,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     };
     loadSkills();
     const unsubDrive = bridge.onDriveChanged((info) => {
-      if (targetCaptainId && info.captainId === targetCaptainId) {
+      if (
+        targetCaptainId &&
+        info.captainId === targetCaptainId &&
+        (!info.path || info.path.startsWith('skills/'))
+      ) {
         loadSkills();
       }
     });
@@ -2605,6 +3395,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       const detail = (ev as CustomEvent<{ text?: string; focus?: boolean }>).detail;
       if (!detail || typeof detail.text !== 'string' || !detail.text) return;
       const incoming = detail.text;
+      resetHistoryBrowsing();
       setDraft((prev) => {
         if (!prev.trim()) return incoming;
         if (incoming.startsWith('/')) {
@@ -2634,7 +3425,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     return () => {
       window.removeEventListener('captain-insert-prompt', handleInsertPrompt as EventListener);
     };
-  }, [isCrewView]);
+  }, [isCrewView, resetHistoryBrowsing, setDraft]);
 
   // Slash commands list:
   // - Crew view allows all official Antigravity commands (including /boost & /swarm) + all Poteto skills
@@ -2812,7 +3603,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     slashItemRefs.current[activeSlashIdx]?.scrollIntoView({ block: 'nearest' });
   }, [activeSlashIdx, slashOpen]);
 
-  // @ Workspace file mention search (debounced)
+  // @ Mention search: workspace files (debounced) + captain Drive file listing
   useEffect(() => {
     if (!mentionOpen) return;
     let cancelled = false;
@@ -2845,9 +3636,57 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   }, [mentionOpen, mentionQuery, effectiveWorkspacePath, jam.id]);
 
   useEffect(() => {
+    if (!mentionOpen || isSessionView || !captain?.jamId) {
+      if (!captain?.jamId || isSessionView) setMentionDriveFiles([]);
+      return;
+    }
+    let cancelled = false;
+    void bridge
+      .listDriveFiles(captain.jamId)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.files)) {
+          setMentionDriveFiles(res.files);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setMentionDriveFiles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mentionOpen, isSessionView, captain?.jamId]);
+
+  const { items: mentionOptions, sections: mentionSections } = useMemo(
+    () =>
+      buildMentionCatalog({
+        query: mentionQuery,
+        isCaptainContext: !isSessionView && Boolean(captain),
+        isUsingDriveOnly,
+        canAttachDriveDocs: Boolean(captain?.driveDir),
+        crewList,
+        tasks: captainTasks,
+        driveFiles: mentionDriveFiles,
+        workspaceFiles: mentionFiles,
+      }),
+    [
+      mentionQuery,
+      isSessionView,
+      captain,
+      isUsingDriveOnly,
+      crewList,
+      captainTasks,
+      mentionDriveFiles,
+      mentionFiles,
+    ],
+  );
+
+  const safeMentionIdx =
+    mentionOptions.length > 0 ? Math.min(activeMentionIdx, mentionOptions.length - 1) : 0;
+
+  useEffect(() => {
     if (!mentionOpen) return;
-    mentionItemRefs.current[activeMentionIdx]?.scrollIntoView({ block: 'nearest' });
-  }, [activeMentionIdx, mentionOpen]);
+    mentionItemRefs.current[safeMentionIdx]?.scrollIntoView({ block: 'nearest' });
+  }, [safeMentionIdx, mentionOpen]);
 
   // + Attach workspace file picker search
   useEffect(() => {
@@ -3245,6 +4084,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       setSendError(null);
       try {
         await bridge.cancelPendingQueueItem(jam.id, item.id);
+        resetHistoryBrowsing();
         setDraft((prev) => (prev.trim() ? `${item.text}\n${prev}` : item.text));
         requestAnimationFrame(() => {
           const el = textareaRef.current;
@@ -3259,7 +4099,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         setPendingQueueBusyId(null);
       }
     },
-    [jam.id, pendingQueueBusyId],
+    [jam.id, pendingQueueBusyId, resetHistoryBrowsing, setDraft],
   );
 
   const handleCancelQueueItem = useCallback(
@@ -3280,13 +4120,23 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   // Send & Stop handlers (Honest Queue / Interrupt — zero fake steer!)
   const handleSend = useCallback(
-    async (overrideText?: string, overrideDelivery?: ChatDelivery) => {
+    async (
+      overrideText?: string,
+      overrideDelivery?: ChatDelivery,
+      overrideAttachments?: ChatAttachment[],
+    ) => {
       if (isCaptainPaused) {
         setSendError('船长当前已暂停，请先点击「恢复船长」后再发送消息。');
         return;
       }
-      const text = (overrideText ?? draft).trim();
-      const outgoingAttachments = overrideText ? [] : [...attachments];
+      const targetJamId = jam.id;
+      const isOverride = overrideText !== undefined || overrideAttachments !== undefined;
+      const text = (overrideText !== undefined ? overrideText : draft).trim();
+      const outgoingAttachments = overrideAttachments
+        ? [...overrideAttachments]
+        : overrideText !== undefined
+          ? []
+          : [...attachments];
       if ((!text && outgoingAttachments.length === 0) || isSubmitting) return;
 
       // Block `/swarm` on Captain so native swarm never bypasses Crew orchestration
@@ -3307,10 +4157,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       setIsSubmitting(true);
       setSlashOpen(false);
       setMentionOpen(false);
+      resetHistoryBrowsing();
+      if (!isWorkingNow) {
+        setLiveCapsuleOpen(false);
+      }
 
-      if (!overrideText) {
-        setDraft('');
-        setAttachments([]);
+      if (!isOverride) {
+        clearPersistedDraft(targetJamId);
+        setAttachmentsForJam(targetJamId, []);
       }
 
       const optId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -3319,8 +4173,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (shouldShowOptimistic) {
         setOptimisticMsgs((prev) => ({
           ...prev,
-          [jam.id]: [
-            ...(prev[jam.id] ?? []),
+          [targetJamId]: [
+            ...(prev[targetJamId] ?? []),
             {
               id: optId,
               text,
@@ -3331,20 +4185,28 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           ],
         }));
       }
-      if (text) {
-        setLastSentPromptByJam((prev) => ({ ...prev, [jam.id]: text }));
+      if (text || outgoingAttachments.length > 0) {
+        setLastSentPromptByJam((prev) => ({
+          ...prev,
+          [targetJamId]: {
+            text,
+            ...(outgoingAttachments.length > 0 ? { attachments: outgoingAttachments } : {}),
+          },
+        }));
       }
       if (!isWorkingNow) {
-        awaitingAfterSeqRef.current[jam.id] = lastEventSeq;
-        setAwaitingRunJams((prev) => ({ ...prev, [jam.id]: true }));
-        scheduleAwaitingFallback(jam.id);
+        const startedAt = new Date().toISOString();
+        setAwaitingRunByJam((prev) => ({
+          ...prev,
+          [targetJamId]: { afterSeq: lastEventSeq, startedAt },
+        }));
       }
       isNearBottomRef.current = true;
       scrollToBottom('auto');
 
       try {
-        await bridge.sendMessage({
-          jamId: jam.id,
+        const res = await bridge.sendMessage({
+          jamId: targetJamId,
           text,
           delivery: chosenDelivery,
           ...(outgoingAttachments.length > 0 ? { attachments: outgoingAttachments } : {}),
@@ -3352,17 +4214,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           acpThoughtLevel: acpThought,
           acpMode: currentModeValue,
         });
+        if (res && res.accepted === false) {
+          clearAwaitingRun(targetJamId);
+        }
       } catch (err) {
-        clearAwaitingRun(jam.id);
+        clearAwaitingRun(targetJamId);
         if (shouldShowOptimistic) {
           setOptimisticMsgs((prev) => ({
             ...prev,
-            [jam.id]: (prev[jam.id] ?? []).filter((m) => m.id !== optId),
+            [targetJamId]: (prev[targetJamId] ?? []).filter((m) => m.id !== optId),
           }));
         }
-        if (!overrideText) {
-          setDraft(text);
-          setAttachments(outgoingAttachments);
+        if (!isOverride) {
+          restoreDraft(targetJamId, text);
+          setAttachmentsForJam(targetJamId, outgoingAttachments);
         }
         setSendError(err instanceof Error ? err.message : '发送消息失败');
       } finally {
@@ -3382,7 +4247,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       canAdjustEffort,
       currentThoughtValue,
       currentModeValue,
-      scheduleAwaitingFallback,
+      resetHistoryBrowsing,
+      clearPersistedDraft,
+      restoreDraft,
+      setAttachmentsForJam,
       clearAwaitingRun,
       scrollToBottom,
     ],
@@ -3394,20 +4262,22 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setSendError(null);
     try {
       await bridge.stopRun(jam.id);
+      clearAwaitingRun(jam.id);
     } catch (err) {
       setIsStopping(false);
       setSendError(err instanceof Error ? err.message : '停止当前回合失败');
     }
-  }, [jam.id, isStopping]);
+  }, [jam.id, isStopping, clearAwaitingRun]);
 
   const handleRetryLastPrompt = useCallback(
-    (text: string) => {
-      void handleSend(text, 'queue');
+    (prompt: RetryPromptPayload) => {
+      void handleSend(prompt.text, 'queue', prompt.attachments);
     },
     [handleSend],
   );
 
   const fillDraftAndFocus = useCallback((text: string) => {
+    resetHistoryBrowsing();
     setDraft(text);
     setSlashOpen(false);
     setSlashQuery('');
@@ -3419,7 +4289,147 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         el.setSelectionRange(el.value.length, el.value.length);
       }
     });
-  }, []);
+  }, [resetHistoryBrowsing, setDraft]);
+
+  const handleQuoteReply = useCallback((replyText: string) => {
+    const cleaned = replyText
+      .replace(/```(?:openui|openui-lang|ui|genui|widget|html-widget|ui-html|mermaid)[\s\S]*?```/gi, '[交互视图]')
+      .trim();
+    const lines = cleaned
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter(Boolean)
+      .slice(0, 6);
+    const snippet = lines.join('\n').slice(0, 320);
+    const quoted = snippet
+      .split('\n')
+      .map((line) => `> ${line}`)
+      .join('\n');
+    const addition = `${quoted}\n\n`;
+    resetHistoryBrowsing();
+    setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${addition}` : addition));
+    setSlashOpen(false);
+    setMentionOpen(false);
+    setSendError(null);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    });
+  }, [resetHistoryBrowsing, setDraft]);
+
+  const handleExcerptToNotes = useCallback(
+    async (replyText: string): Promise<boolean> => {
+      const targetCaptainId = captain?.jamId;
+      if (!targetCaptainId || !replyText.trim()) return false;
+      try {
+        let existing = '';
+        try {
+          const res = await bridge.readDriveFile(targetCaptainId, 'NOTES.md');
+          existing = res.content || '';
+        } catch {
+          existing = '';
+        }
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+        const sourceLabel = jam.code || '对话摘录';
+        const header = `## 摘录 · ${stamp}（${sourceLabel}）`;
+        const entry = `${header}\n\n${replyText.trim()}\n`;
+        const prefix = existing.trim() ? `${existing.trimEnd()}\n\n---\n\n` : '# 航行笔记 (NOTES)\n\n';
+        await bridge.writeDriveFile(targetCaptainId, 'NOTES.md', `${prefix}${entry}`);
+        return true;
+      } catch (err) {
+        setSendError(`摘录到 NOTES.md 失败：${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+    },
+    [captain?.jamId, jam.code],
+  );
+
+  const handleGenUiAction = useCallback(
+    async (action: GenUiHostAction) => {
+      onGenUiAction?.(action);
+      if (action.type === 'fill_prompt') {
+        if (isCaptainPaused) {
+          setSendError('船长当前已暂停，请先点击「恢复船长」。');
+          return;
+        }
+        setPendingGenUiAction(null);
+        fillDraftAndFocus(action.text);
+        return;
+      }
+      if (action.type === 'send_prompt') {
+        if (isCaptainPaused) {
+          setSendError('船长当前已暂停，请先点击「恢复船长」。');
+          return;
+        }
+        setPendingGenUiAction({
+          text: action.text,
+          label: action.source ? `来自 ${action.source} 的发送请求` : '由交互视图发起的消息发送请求',
+        });
+        return;
+      }
+      if (action.type === 'open_file') {
+        const resolved =
+          resolvePathAgainstBase(action.path, effectiveWorkspacePath) ??
+          resolvePathAgainstBase(action.path, captain?.driveDir) ??
+          action.path;
+        try {
+          await bridge.openFileInHost(resolved);
+        } catch (err) {
+          setSendError(`打开文件失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+        return;
+      }
+      if (action.type === 'focus_crew') {
+        if (!onSelectCrew) return;
+        let targetId = action.crewId?.trim() || '';
+        if (!targetId && action.crewCode) {
+          const codeUpper = action.crewCode.trim().toUpperCase();
+          const matched = crewList.find((c) => c.code.toUpperCase() === codeUpper);
+          if (matched) targetId = matched.id;
+        }
+        if (targetId) {
+          onSelectCrew(targetId, Boolean(action.openDiff));
+        }
+        return;
+      }
+      if (action.type === 'open_bridge_tab') {
+        onOpenBridge?.(action.tab);
+        return;
+      }
+      if (action.type === 'copy') {
+        await copyTextToClipboard(action.text);
+      }
+    },
+    [
+      onGenUiAction,
+      isCaptainPaused,
+      fillDraftAndFocus,
+      effectiveWorkspacePath,
+      captain?.driveDir,
+      onSelectCrew,
+      crewList,
+      onOpenBridge,
+    ],
+  );
+
+  // Receive forwarded GenUI actions from sibling BridgePanel / Artifacts tab
+  useEffect(() => {
+    const onExternalGenUiAction = (ev: Event) => {
+      if (isCrewView) return;
+      const detail = (ev as CustomEvent<GenUiHostAction | undefined>).detail;
+      if (!detail || typeof detail !== 'object' || !('type' in detail)) return;
+      void handleGenUiAction(detail);
+    };
+    window.addEventListener('captain-genui-action', onExternalGenUiAction as EventListener);
+    return () => {
+      window.removeEventListener('captain-genui-action', onExternalGenUiAction as EventListener);
+    };
+  }, [isCrewView, handleGenUiAction]);
 
   const handleWorkflowChipClick = useCallback(
     (chip: WorkflowStarterChip) => {
@@ -3456,6 +4466,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const handleDraftChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     const cursor = e.target.selectionStart ?? val.length;
+    resetHistoryBrowsing();
     setDraft(val);
 
     const slashMatch = findSlashCommandAtStart(val);
@@ -3467,7 +4478,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
     setSlashOpen(false);
 
-    const mentionMatch = findMentionAtCursor(val, cursor);
+    const mentionMatch = findMentionSpanAtCursor(val, cursor);
     if (mentionMatch) {
       setMentionOpen(true);
       setMentionQuery(mentionMatch.query);
@@ -3488,31 +4499,31 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     fillDraftAndFocus(`/${entry.name} `);
   };
 
-  const applyMentionFile = (file: WorkspaceFileEntry) => {
+  const applyMentionOption = (option: MentionOption, opts?: { attachContent?: boolean }) => {
     const el = textareaRef.current;
     const cursor = el?.selectionStart ?? draft.length;
-    const match = findMentionAtCursor(draft, cursor);
-    const relLabel = file.path;
-    if (match) {
-      const next = `${draft.slice(0, match.start)}@${relLabel} ${draft.slice(match.end)}`;
-      setDraft(next);
-      const nextPos = match.start + relLabel.length + 2;
-      requestAnimationFrame(() => {
-        el?.focus();
-        el?.setSelectionRange(nextPos, nextPos);
-      });
-    } else {
-      setDraft((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}@${relLabel} `);
-    }
+    const { nextValue, nextCursor } = applyMentionInsertion(draft, cursor, option.insertText);
+    resetHistoryBrowsing();
+    setDraft(nextValue);
     setMentionOpen(false);
     setMentionQuery('');
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(nextCursor, nextCursor);
+    });
 
-    if (!file.isDir) {
-      const fullPath =
-        /^[A-Za-z]:[\\/]|^\//.test(file.path) || !effectiveWorkspacePath
-          ? file.path
-          : `${effectiveWorkspacePath.replace(/[\\/]+$/, '')}\\${file.path.replace(/\//g, '\\')}`;
-      void addAttachmentsFromPaths([fullPath]);
+    if (opts?.attachContent && option.canAttach) {
+      if (option.group === 'file' && !option.file.isDir) {
+        const rel = option.file.path;
+        const fullPath =
+          /^[A-Za-z]:[\\/]|^\//.test(rel) || !effectiveWorkspacePath
+            ? rel
+            : `${effectiveWorkspacePath.replace(/[\\/]+$/, '')}\\${rel.replace(/\//g, '\\')}`;
+        void addAttachmentsFromPaths([fullPath], jam.id);
+      } else if (option.group === 'drive' && captain?.driveDir) {
+        const fullPath = `${captain.driveDir.replace(/[\\/]+$/, '')}\\${option.path.replace(/\//g, '\\')}`;
+        void addAttachmentsFromPaths([fullPath], jam.id);
+      }
     }
   };
 
@@ -3530,11 +4541,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
     if (imageFiles.length === 0) return;
     e.preventDefault();
+    const targetJamId = jam.id;
     for (const file of imageFiles) {
       try {
         const b64 = await readFileAsBase64(file);
         const name = file.name || `截图-${new Date().toLocaleTimeString('zh-CN', { hour12: false }).replace(/:/g, '')}.png`;
-        setAttachments((prev) => [
+        setAttachmentsForJam(targetJamId, (prev) => [
           ...prev,
           {
             id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3554,11 +4566,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const handleImageFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    const targetJamId = jam.id;
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       try {
         const b64 = await readFileAsBase64(file);
-        setAttachments((prev) => [
+        setAttachmentsForJam(targetJamId, (prev) => [
           ...prev,
           {
             id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3580,6 +4593,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   // Textarea keyboard shortcuts:
   // Idle: Enter -> send ('queue'), Shift+Enter -> newline
   // Working: Enter -> queue ('queue'), Alt+Enter / Ctrl+Enter -> interrupt ('interrupt'), Shift+Enter -> newline
+  // Mention open: Enter / Tab -> path reference only; Shift+Enter / Alt+Enter -> insert reference + attach file content
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (isComposingRef.current || e.nativeEvent.isComposing) return;
 
@@ -3602,23 +4616,30 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }
     }
 
-    if (mentionOpen && mentionFiles.length > 0) {
+    if (mentionOpen && mentionOptions.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setActiveMentionIdx((i) => (i + 1) % mentionFiles.length);
+        setActiveMentionIdx((i) => (i + 1) % mentionOptions.length);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setActiveMentionIdx((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
+        setActiveMentionIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
         return;
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
-        const item = mentionFiles[activeMentionIdx];
-        if (item) applyMentionFile(item);
+        const item = mentionOptions[safeMentionIdx];
+        if (item) {
+          const wantsAttach = (e.shiftKey || e.altKey) && item.canAttach;
+          applyMentionOption(item, { attachContent: wantsAttach });
+        }
         return;
       }
+    }
+
+    if (handleHistoryKeyDown(e)) {
+      return;
     }
 
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -3664,73 +4685,77 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const transcriptItems = useMemo(() => buildTranscriptItems(events), [events]);
 
-  const minimapEntries = useMemo(() => {
-    const entries: Array<{ id: string; kind: 'user' | 'assistant'; label: string }> = [];
-    for (const item of transcriptItems) {
-      if (item.kind === 'assistant_turn') {
-        const first = item.events[0];
-        if (!first) continue;
-        let preview = '助手回复';
-        for (const ev of item.events) {
-          const p = ev.payload as ExtendedAssistantPayload | undefined;
-          const textBlock = p?.blocks?.find((b) => b?.type === 'text' && b.text?.trim());
-          if (textBlock && textBlock.type === 'text') {
-            const clean = textBlock.text.replace(/^\[SILENT\]\s*/i, '');
-            preview = stripMarkdownForPreview(clean, 44) || preview;
-            break;
-          }
+  const virtualTranscriptItems = useMemo(
+    () =>
+      transcriptItems.map((item) => {
+        let estimatedHeight = 140;
+        if (item.kind === 'assistant_turn') {
+          estimatedHeight = 220;
+        } else if (item.event.type === 'message') {
+          estimatedHeight = 84;
+        } else if (
+          item.event.type === 'compact' ||
+          item.event.type === 'control' ||
+          item.event.type === 'notification'
+        ) {
+          estimatedHeight = 42;
+        } else {
+          estimatedHeight = 112;
         }
-        entries.push({
-          id: `ev-${jam.id}-${first.seq}`,
-          kind: 'assistant',
-          label: preview,
-        });
-      } else if (item.event.type === 'message') {
-        const p = item.event.payload as Partial<MessageEventPayload> | undefined;
-        if (p?.actor?.type === 'user') {
-          entries.push({
-            id: `ev-${jam.id}-${item.event.seq}`,
-            kind: 'user',
-            label: stripMarkdownForPreview(p.text || '用户消息', 44) || '用户消息',
-          });
-        }
-      }
-    }
-    return entries;
-  }, [transcriptItems, jam.id]);
+        return { ...item, estimatedHeight };
+      }),
+    [transcriptItems],
+  );
 
-  // Keep minimap anchor IDs synced for scroll-spy highlighting
+  const minimapEntries = useMemo(
+    () => buildIncrementalMinimapEntries(transcriptItems, jam.id, minimapCacheRef.current),
+    [transcriptItems, jam.id],
+  );
+
+  const minimapEntryById = useMemo(() => {
+    const map = new Map<string, MinimapEntry>();
+    for (const entry of minimapEntries) {
+      map.set(entry.id, entry);
+    }
+    return map;
+  }, [minimapEntries]);
+
+  // Keep minimap entries synced for scroll-spy highlighting
   useEffect(() => {
-    minimapIdsRef.current = minimapEntries.map((e) => e.id);
+    minimapEntriesRef.current = minimapEntries;
     if (minimapEntries.length >= 2 && isNearBottomRef.current) {
       setActiveMinimapId(minimapEntries[minimapEntries.length - 1].id);
     }
   }, [minimapEntries]);
 
-  // Minimap jump: disengage auto-scroll & pause programmatic lock during smooth scroll so streaming deltas never pull back
-  const jumpToAnchor = useCallback((anchorId: string) => {
-    const el = document.getElementById(anchorId);
-    if (!el) return;
-    setActiveMinimapId(anchorId);
-    isNearBottomRef.current = false;
-    isProgrammaticScrollRef.current = true;
-    setShowScrollBottom(true);
-    if (smoothScrollTimerRef.current !== null) {
-      window.clearTimeout(smoothScrollTimerRef.current);
-    }
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    smoothScrollTimerRef.current = window.setTimeout(() => {
-      isProgrammaticScrollRef.current = false;
-      smoothScrollTimerRef.current = null;
-      const cur = scrollRef.current;
-      if (cur) {
-        const dist = cur.scrollHeight - cur.scrollTop - cur.clientHeight;
-        const near = dist < 36;
-        isNearBottomRef.current = near;
-        setShowScrollBottom(!near);
+  // Minimap jump: force-mounts virtualized target if needed & smoothly scrolls to exact anchor
+  const jumpToAnchor = useCallback(
+    (anchorId: string) => {
+      const targetEntry = minimapEntryById.get(anchorId);
+      setActiveMinimapId(anchorId);
+      isNearBottomRef.current = false;
+      setShowScrollBottom(true);
+
+      if (virtualTranscriptRef.current) {
+        const ok = virtualTranscriptRef.current.scrollToAnchor(anchorId, targetEntry?.itemIndex);
+        if (ok) return;
       }
-    }, 650);
-  }, []);
+
+      const el = document.getElementById(anchorId);
+      if (!el) return;
+      isProgrammaticScrollRef.current = true;
+      if (smoothScrollTimerRef.current !== null) {
+        window.clearTimeout(smoothScrollTimerRef.current);
+      }
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      smoothScrollTimerRef.current = window.setTimeout(() => {
+        isProgrammaticScrollRef.current = false;
+        smoothScrollTimerRef.current = null;
+        syncScrollBottomIndicator();
+      }, 650);
+    },
+    [minimapEntryById, syncScrollBottomIndicator],
+  );
 
   const pendingQueue: PendingQueueItem[] = jam.pendingQueue ?? [];
 
@@ -3742,18 +4767,69 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       return !events.some((ev) => {
         if (ev.seq <= opt.afterSeq || ev.type !== 'message') return false;
         const p = ev.payload as Partial<MessageEventPayload> | undefined;
-        return p?.actor?.type === 'user' && (p.text ?? '').trim() === opt.text.trim();
+        if (p?.actor?.type !== 'user') return false;
+        if ((p.text ?? '').trim() !== opt.text.trim()) return false;
+        if (opt.text.trim()) return true;
+        return (p.attachments?.length ?? 0) === (opt.attachments?.length ?? 0);
       });
     });
   }, [currentOptimisticList, events, pendingQueue]);
 
-  const toggleStep = useCallback((key: string) => {
-    setExpandedSteps((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
+  const crewSnapshotRef = useRef<{ sig: string; list: Jam[] }>({ sig: '', list: [] });
+  const stableCrewList = useMemo(() => {
+    if (!isCaptainMainView) return undefined;
+    const sig = crewList
+      .map((c) => `${c.id}\0${c.code}\0${c.title}\0${c.status}`)
+      .join('\n');
+    if (sig === crewSnapshotRef.current.sig) {
+      return crewSnapshotRef.current.list;
+    }
+    crewSnapshotRef.current = { sig, list: crewList };
+    return crewList;
+  }, [isCaptainMainView, crewList]);
 
   const hasConversationContent = transcriptItems.length > 0;
   const isWorking = jam.status === 'working';
-  const showAwaitingShimmer = !isWorking && Boolean(awaitingRunJams[jam.id]);
+  const selfLiveAsks = useMemo(
+    () => liveAsks.filter((a) => a.jamId === jam.id),
+    [liveAsks, jam.id],
+  );
+  const awaitingMeta = awaitingRunByJam[jam.id];
+  const nonWorkingStageInfo = useMemo<{
+    stage: RunStageKey;
+    startedAt: string;
+    hint: string;
+  } | null>(() => {
+    if (isWorking) return null;
+    if (jam.status === 'waiting' || selfLiveAsks.length > 0) {
+      const firstAsk = selfLiveAsks[0];
+      return {
+        stage: 'waiting_approval',
+        startedAt: firstAsk?.createdAt || jam.activeRunStartedAt || awaitingMeta?.startedAt || jam.updatedAt,
+        hint: firstAsk?.title ? `待处理：${firstAsk.title}` : RUN_STAGE_META.waiting_approval.defaultHint,
+      };
+    }
+    if (awaitingMeta || pendingQueue.length > 0) {
+      return {
+        stage: 'queued',
+        startedAt: awaitingMeta?.startedAt || pendingQueue[0]?.createdAt || jam.updatedAt,
+        hint:
+          pendingQueue.length > 0
+            ? `队列中已有 ${pendingQueue.length} 条消息，等待执行…`
+            : RUN_STAGE_META.queued.defaultHint,
+      };
+    }
+    return null;
+  }, [
+    isWorking,
+    jam.status,
+    jam.activeRunStartedAt,
+    jam.updatedAt,
+    selfLiveAsks,
+    awaitingMeta,
+    pendingQueue,
+  ]);
+  const showAwaitingShimmer = nonWorkingStageInfo !== null;
   const canSend =
     !isCaptainPaused && Boolean(draft.trim() || attachments.length > 0) && !isSubmitting;
 
@@ -3801,11 +4877,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         if (isNativeDesktopWebView()) return;
         const files = e.dataTransfer?.files;
         if (files && files.length > 0) {
+          const targetJamId = jam.id;
           for (let i = 0; i < files.length; i++) {
             const f = files[i];
             if (f.type.startsWith('image/')) {
               void readFileAsBase64(f).then((b64) => {
-                setAttachments((prev) => [
+                setAttachmentsForJam(targetJamId, (prev) => [
                   ...prev,
                   {
                     id: `drop_${Date.now()}_${i}`,
@@ -3822,37 +4899,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         }
       }}
     >
-      {/* Connection / Offline Banners */}
-      {!isOnline && (
-        <div className="offline-banner">
-          <span className="offline-banner-text">
-            <IconAlertCircle size={13} />
-            <span>当前网络已离线，恢复连接后将自动同步状态。</span>
-          </span>
-        </div>
-      )}
-
-      {(bridgeStatus === 'reconnecting' || bridgeStatus === 'error') && (
-        <div className="header-error-banner">
-          <span className="header-error-banner-text">
-            <IconAlertCircle size={13} />
-            <span>
-              {bridgeStatus === 'reconnecting'
-                ? '正在重新连接本地 Captain 服务…'
-                : '与本地 Captain 服务连接中断'}
-            </span>
-          </span>
-          {onReconnect && (
-            <div className="header-error-banner-actions">
-              <button type="button" className="btn sm" onClick={onReconnect}>
-                <IconRefresh size={12} />
-                <span>重新连接</span>
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
       {sendError && (
         <div className="header-error-banner">
           <span className="header-error-banner-text">
@@ -3954,48 +5000,73 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               </div>
             )}
 
-            {transcriptItems.map((item, idx) => {
-              const prevItem = idx > 0 ? transcriptItems[idx - 1] : null;
-              const showTimeDivider =
-                !prevItem ||
-                Math.abs(Date.parse(item.ts) - Date.parse(prevItem.ts)) > 10 * 60 * 1000;
-              const isLastTurn = idx === transcriptItems.length - 1;
+            <VirtualTranscript
+              key={jam.id}
+              ref={virtualTranscriptRef}
+              items={virtualTranscriptItems}
+              scrollContainerRef={scrollRef}
+              isNearBottomRef={isNearBottomRef}
+              isProgrammaticScrollRef={isProgrammaticScrollRef}
+              onScrollSettlement={syncScrollBottomIndicator}
+              renderItem={(item, idx) => {
+                const prevItem = idx > 0 ? virtualTranscriptItems[idx - 1] : null;
+                const showTimeDivider =
+                  !prevItem ||
+                  Math.abs(Date.parse(item.ts) - Date.parse(prevItem.ts)) > 10 * 60 * 1000;
+                const isLastTurn = idx === virtualTranscriptItems.length - 1;
 
-              return (
-                <React.Fragment key={item.key}>
-                  {showTimeDivider && item.ts && (
-                    <div className="time-divider">
-                      {new Date(item.ts).toLocaleTimeString('zh-CN', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </div>
-                  )}
-                  {item.kind === 'assistant_turn' ? (
-                    <AssistantTurnGroupRow
-                      jamId={jam.id}
-                      group={item}
-                      isLastTurn={isLastTurn}
-                      toolResultsByCallId={toolResultsByCallId}
-                      modelDisplayById={modelDisplayById}
-                      expandedSteps={expandedSteps}
-                      onToggleStep={toggleStep}
-                      crewList={isCaptainMainView ? crewList : undefined}
-                      onSelectCrew={isCaptainMainView ? onSelectCrew : undefined}
-                    />
-                  ) : (
-                    <EventRow
-                      jamId={jam.id}
-                      event={item.event}
-                      lastUserPrompt={item.lastUserPrompt ?? lastSentPromptByJam[jam.id] ?? null}
-                      onRetryLastPrompt={handleRetryLastPrompt}
-                      onSelectCrew={onSelectCrew}
-                      onOpenSettings={onOpenSettings}
-                    />
-                  )}
-                </React.Fragment>
-              );
-            })}
+                return (
+                  <React.Fragment key={item.key}>
+                    {showTimeDivider && item.ts && (
+                      <div className="time-divider">
+                        {new Date(item.ts).toLocaleTimeString('zh-CN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </div>
+                    )}
+                    {item.kind === 'assistant_turn' ? (
+                      <AssistantTurnGroupRow
+                        jamId={jam.id}
+                        jamCode={jam.code}
+                        group={item}
+                        isLastTurn={isLastTurn}
+                        defaultStepsOpen={isLastTurn ? liveCapsuleOpen : false}
+                        toolResultsByCallId={toolResultsByCallId}
+                        modelDisplayById={modelDisplayById}
+                        crewList={stableCrewList}
+                        canRegenerate={!isCaptainPaused && !isSubmitting}
+                        canExcerptToNotes={Boolean(captain?.jamId)}
+                        workspacePath={effectiveWorkspacePath || undefined}
+                        driveDir={captain?.driveDir}
+                        onSelectCrew={isCaptainMainView ? onSelectCrew : undefined}
+                        onGenUiAction={handleGenUiAction}
+                        onPreviewImage={handlePreviewImage}
+                        onQuoteReply={handleQuoteReply}
+                        onRegenerateTurn={(prompt) => {
+                          setLiveCapsuleOpen(false);
+                          void handleSend(prompt.text, 'queue', prompt.attachments);
+                        }}
+                        onExcerptToNotes={handleExcerptToNotes}
+                      />
+                    ) : (
+                      <EventRow
+                        jamId={jam.id}
+                        event={item.event}
+                        lastUserPrompt={item.lastUserPrompt ?? lastSentPromptByJam[jam.id] ?? null}
+                        workspacePath={effectiveWorkspacePath || undefined}
+                        driveDir={captain?.driveDir}
+                        onRetryLastPrompt={handleRetryLastPrompt}
+                        onSelectCrew={onSelectCrew}
+                        onOpenSettings={onOpenSettings}
+                        onGenUiAction={handleGenUiAction}
+                        onPreviewImage={handlePreviewImage}
+                      />
+                    )}
+                  </React.Fragment>
+                );
+              }}
+            />
 
             {/* Honest Empty Guidance State */}
             {!hasConversationContent &&
@@ -4004,6 +5075,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               !showAwaitingShimmer &&
               (isSessionView ? (
                 <div className="captain-empty-hero">
+                  <IconBrandBadge size={42} />
                   <div className="captain-empty-title">新会话已就绪</div>
                   <div className="captain-empty-sub">
                     {workspaceDisplayName
@@ -4188,23 +5260,51 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             {unmatchedOptimistic.map((opt) => (
               <div key={opt.id} className="user-row msg-enter">
                 {opt.text && <div className="user-capsule">{opt.text}</div>}
-                <MessageAttachmentsRow attachments={opt.attachments} />
+                <MessageAttachmentsRow
+                  attachments={opt.attachments}
+                  onPreviewImage={handlePreviewImage}
+                />
                 {opt.delivery === 'interrupt' && (
                   <span className="user-meta">打断发送</span>
                 )}
               </div>
             ))}
 
-            {/* Awaiting Server Start Shimmer */}
-            {showAwaitingShimmer && (
+            {/* Persistent Stage Status Badge when queued or waiting approval (zero arbitrary timeout hiding) */}
+            {nonWorkingStageInfo && (
               <div className="agent-turn live-turn msg-enter">
-                <div className="live-working-header">
-                  <span>工作中</span>
+                <div className="live-working-header" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  {nonWorkingStageInfo.stage === 'waiting_approval' ? (
+                    <IconShield size={13} />
+                  ) : (
+                    <DotMatrix3x3 small />
+                  )}
+                  <span
+                    className={RUN_STAGE_META[nonWorkingStageInfo.stage].badgeClass}
+                    data-run-stage={nonWorkingStageInfo.stage}
+                  >
+                    {RUN_STAGE_META[nonWorkingStageInfo.stage].label}
+                  </span>
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      fontSize: 12,
+                      color: 'var(--fg-tertiary)',
+                    }}
+                  >
+                    <IconClock size={11.5} />
+                    <span>已等待</span>
+                    <LiveTimer startedAt={nonWorkingStageInfo.startedAt} />
+                  </span>
                 </div>
                 <div className="capy-step-stream live">
                   <div className="capy-step-entry">
                     <div className="capy-step-row static">
-                      <span className="capy-thinking-pulse">思考中</span>
+                      <span className="capy-thinking-pulse" style={{ fontSize: 12.5 }}>
+                        {nonWorkingStageInfo.hint}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -4215,9 +5315,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             {isWorking && (
               <LiveStreamingTurn
                 jam={jam}
-                delta={delta}
-                expandedSteps={expandedSteps}
-                onToggleStep={toggleStep}
+                delta={activeDelta}
+                crewList={stableCrewList}
+                isOpen={liveCapsuleOpen}
+                onToggleOpen={() => setLiveCapsuleOpen((v) => !v)}
+                hasSelfLiveAsk={selfLiveAsks.length > 0}
+                pendingQueueCount={pendingQueue.length}
+                fallbackStartedAt={runStartFallbackRef.current[jam.id] ?? awaitingMeta?.startedAt}
+                workspacePath={effectiveWorkspacePath || undefined}
+                driveDir={captain?.driveDir}
+                onSelectCrew={isCaptainMainView ? onSelectCrew : undefined}
+                onGenUiAction={handleGenUiAction}
+                onPreviewImage={handlePreviewImage}
               />
             )}
 
@@ -4426,7 +5535,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   </div>
 
                   {focusedAsk.description && (
-                    <div className="acp-permission-prompt">{focusedAsk.description}</div>
+                    <div className="acp-permission-prompt">
+                      <Markdown
+                        text={focusedAsk.description}
+                        workspacePath={effectiveWorkspacePath || undefined}
+                        driveDir={captain?.driveDir}
+                        onGenUiAction={handleGenUiAction}
+                        onPreviewImage={handlePreviewImage}
+                        stateScopeKey={`ask:${focusedAsk.id}`}
+                      />
+                    </div>
                   )}
 
                   <div className="acp-permission-detail">
@@ -4649,7 +5767,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                 {meta.tone === 'allow-always' && (
                                   <span style={{ fontSize: 10.5, opacity: 0.8 }}>（本次会话）</span>
                                 )}
-                                {isPrimaryApprove && <kbd className="ask-kbd">Alt+1</kbd>}
+                                {isPrimaryApprove && <kbd className="ask-kbd">{formatAltShortcut('1')}</kbd>}
                                 {isPrimaryDeny && <kbd className="ask-kbd">Esc</kbd>}
                               </button>
                             );
@@ -4664,7 +5782,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             onClick={() => void handleRespondAsk(focusedAsk, { decision: 'approve' })}
                           >
                             <span>允许</span>
-                            <kbd className="ask-kbd">Alt+1</kbd>
+                            <kbd className="ask-kbd">{formatAltShortcut('1')}</kbd>
                           </button>
                           <button
                             type="button"
@@ -4688,7 +5806,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         onClick={() => void handleRespondAsk(focusedAsk, { decision: 'approve' })}
                       >
                         <span>确认派发</span>
-                        <kbd className="ask-kbd">Alt+1</kbd>
+                        <kbd className="ask-kbd">{formatAltShortcut('1')}</kbd>
                       </button>
                       <button
                         type="button"
@@ -4813,6 +5931,52 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </div>
           )}
 
+          {/* GenUI / OpenUI Host Confirmation Bar for send_prompt actions */}
+          {pendingGenUiAction && (
+            <div className="capy-genui-confirm-bar" role="alert">
+              <div className="capy-genui-confirm-main">
+                <span className="badge primary">交互视图请求发送</span>
+                <span className="capy-genui-confirm-desc">
+                  {pendingGenUiAction.label}：<code>{pendingGenUiAction.text}</code>
+                </span>
+              </div>
+              <div className="capy-genui-confirm-actions">
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={isCaptainPaused || isSubmitting}
+                  onClick={() => {
+                    const textToSend = pendingGenUiAction.text;
+                    setPendingGenUiAction(null);
+                    setLiveCapsuleOpen(false);
+                    void handleSend(textToSend, 'queue');
+                  }}
+                >
+                  <IconSend size={11} />
+                  <span>确认发送</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    const textToFill = pendingGenUiAction.text;
+                    setPendingGenUiAction(null);
+                    fillDraftAndFocus(textToFill);
+                  }}
+                >
+                  <span>填回编辑框</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  onClick={() => setPendingGenUiAction(null)}
+                >
+                  <span>取消</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Single-Layer Capy-Style Floating Composer */}
           <div className="composer-shell">
             {/* Floating Overlays: 5-Group Slash Command Menu */}
@@ -4857,44 +6021,157 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               </div>
             )}
 
-            {/* Floating Overlays: @ Workspace File Mention Menu */}
+            {/* Floating Overlays: 4-Group @ Mention Menu (Crew / Task / Drive / Workspace Files) */}
             {mentionOpen && (
               <div
                 className="mention-popup"
                 role="listbox"
-                aria-label={!isSessionView && isUsingDriveOnly ? '引用 Drive 文件' : '引用工作区文件'}
+                aria-label="提及船员、任务、Drive 文档或工作区文件"
+                style={{ width: 'min(440px, calc(100vw - 48px))' }}
               >
-                <div className="popover-section-label">
-                  {!isSessionView && isUsingDriveOnly
-                    ? 'Drive 文件'
-                    : `工作区文件${workspaceDisplayName ? ` · ${workspaceDisplayName}` : ''}`}
-                </div>
-                {mentionLoading ? (
-                  <div className="model-popover-empty">检索文件中…</div>
-                ) : mentionFiles.length === 0 ? (
-                  <div className="model-popover-empty">未找到匹配文件</div>
+                {mentionSections.length === 0 ? (
+                  <div className="model-popover-empty">
+                    {mentionLoading ? '检索中…' : '未找到匹配的船员、任务、文档或文件'}
+                  </div>
                 ) : (
-                  <div className="mention-popup-list">
-                    {mentionFiles.map((file, idx) => (
-                      <button
-                        key={file.path}
-                        ref={(el) => {
-                          mentionItemRefs.current[idx] = el;
-                        }}
-                        type="button"
-                        className={`mention-item ${idx === activeMentionIdx ? 'active' : ''}`}
-                        onMouseEnter={() => setActiveMentionIdx(idx)}
-                        onClick={() => applyMentionFile(file)}
-                      >
-                        {file.isDir ? <IconFolder size={13} /> : <IconFile size={13} />}
-                        <span className="mention-item-path mask-fade-r">{file.path}</span>
-                        {file.size ? (
-                          <span className="mention-item-size">{formatBytes(file.size)}</span>
-                        ) : null}
-                      </button>
+                  <div className="mention-popup-list" style={{ maxHeight: 280 }}>
+                    {mentionSections.map((section) => (
+                      <React.Fragment key={section.key}>
+                        <div className="popover-section-label capy-slash-group-label">
+                          {section.label}
+                          {section.key === 'file' && mentionLoading ? '（检索中…）' : ''}
+                        </div>
+                        {section.items.map(({ item, idx }) => {
+                          const isActive = idx === safeMentionIdx;
+                          const canAttachContent = item.canAttach;
+                          const icon =
+                            item.group === 'crew' ? (
+                              <IconUsers size={13} />
+                            ) : item.group === 'task' ? (
+                              <IconCheckSquare size={13} />
+                            ) : item.group === 'drive' ? (
+                              <IconDrive size={13} />
+                            ) : item.file.isDir ? (
+                              <IconFolder size={13} />
+                            ) : (
+                              <IconFile size={13} />
+                            );
+                          return (
+                            <div
+                              key={item.id}
+                              ref={(el) => {
+                                mentionItemRefs.current[idx] = el;
+                              }}
+                              role="option"
+                              aria-selected={isActive}
+                              tabIndex={-1}
+                              className={`mention-item ${isActive ? 'active' : ''}`}
+                              style={{ cursor: 'pointer', gap: 6 }}
+                              onMouseEnter={() => setActiveMentionIdx(idx)}
+                              onClick={() => applyMentionOption(item, { attachContent: false })}
+                            >
+                              <span style={{ display: 'inline-flex', flexShrink: 0, opacity: 0.85 }}>
+                                {icon}
+                              </span>
+                              <span
+                                className="mention-item-path mask-fade-r"
+                                style={{
+                                  flex: item.group === 'file' ? 1 : '0 0 auto',
+                                  maxWidth: item.group === 'file' ? undefined : '44%',
+                                  fontWeight: item.group === 'crew' || item.group === 'task' ? 600 : 500,
+                                }}
+                                title={item.label}
+                              >
+                                {item.label}
+                              </span>
+                              {item.group !== 'file' && item.description && (
+                                <span
+                                  className="mask-fade-r"
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    fontSize: 11.5,
+                                    color: 'var(--fg-tertiary)',
+                                  }}
+                                  title={item.description}
+                                >
+                                  {item.description}
+                                </span>
+                              )}
+                              {'badge' in item && item.badge && (
+                                <span
+                                  className="badge"
+                                  style={{ height: 17, fontSize: 10.5, flexShrink: 0 }}
+                                >
+                                  {item.badge}
+                                </span>
+                              )}
+                              {item.group === 'file' && item.file.size ? (
+                                <span className="mention-item-size">
+                                  {formatBytes(item.file.size)}
+                                </span>
+                              ) : null}
+                              {canAttachContent && (
+                                <div
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    flexShrink: 0,
+                                  }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    className="step-mini-btn"
+                                    title="仅插入路径引用 (Enter)"
+                                    onClick={() =>
+                                      applyMentionOption(item, { attachContent: false })
+                                    }
+                                    style={{
+                                      fontSize: 10.5,
+                                      padding: '1px 5px',
+                                      borderRadius: 4,
+                                      border: '1px solid var(--border-secondary)',
+                                      background: 'var(--bg-secondary)',
+                                      color: 'var(--fg-secondary)',
+                                    }}
+                                  >
+                                    仅引用
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="step-mini-btn"
+                                    title={`插入引用并读取文件内容作为附件 (Shift+Enter / ${formatAltShortcut('Enter')})`}
+                                    onClick={() =>
+                                      applyMentionOption(item, { attachContent: true })
+                                    }
+                                    style={{
+                                      fontSize: 10.5,
+                                      padding: '1px 5px',
+                                      borderRadius: 4,
+                                      border: '1px solid var(--primary-border-subtle)',
+                                      background: 'var(--primary-soft)',
+                                      color: 'var(--primary)',
+                                    }}
+                                  >
+                                    + 附带
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </React.Fragment>
                     ))}
                   </div>
                 )}
+                <div className="slash-menu-footer">
+                  <span>↑↓ 选择</span>
+                  <span>Enter 仅引用路径</span>
+                  <span>Shift+Enter 附带文件内容</span>
+                  <span>Esc 关闭</span>
+                </div>
               </div>
             )}
 
@@ -4924,7 +6201,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     return (
                       <div key={key} className="composer-attach-chip">
                         {imgSrc ? (
-                          <img src={imgSrc} alt={att.name} className="composer-attach-thumb" />
+                          <button
+                            type="button"
+                            title={`预览大图：${att.name}`}
+                            aria-label={`预览图片 ${att.name}`}
+                            style={{
+                              display: 'inline-flex',
+                              padding: 0,
+                              borderRadius: 4,
+                              cursor: 'zoom-in',
+                              flexShrink: 0,
+                            }}
+                            onClick={() => handlePreviewImage(imgSrc, att.name)}
+                          >
+                            <img src={imgSrc} alt={att.name} className="composer-attach-thumb" />
+                          </button>
                         ) : (
                           <IconFile size={12.5} />
                         )}
@@ -5256,27 +6547,26 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   {isWorking ? (
                     <>
                       {canSend && (
-                        <>
+                        <div className="composer-steer-split">
                           <button
                             type="button"
-                            className="btn sm primary"
+                            className="steer-main-btn"
                             disabled={isSubmitting}
                             onClick={() => void handleSend(undefined, 'queue')}
                             title="加入待发队列，待本轮完成后自动发送 (Enter)"
                           >
-                            <IconSend size={12} />
-                            <span>排队待发</span>
+                            排队待发
                           </button>
                           <button
                             type="button"
-                            className="btn sm"
+                            className="steer-interrupt-btn"
                             disabled={isSubmitting}
                             onClick={() => void handleSend(undefined, 'interrupt')}
                             title={`中止当前回合并立即发送 (${formatAltShortcut('Enter')} / ${formatShortcut('Enter')})`}
                           >
-                            <span>打断并发送</span>
+                            打断发送
                           </button>
-                        </>
+                        </div>
                       )}
                       <button
                         type="button"
@@ -5446,6 +6736,42 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         </div>
       </div>
+
+      {fallbackLightbox &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="capy-genui-modal-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label={fallbackLightbox.alt || '图片预览'}
+            onClick={() => setFallbackLightbox(null)}
+          >
+            <div className="capy-image-lightbox" onClick={(e) => e.stopPropagation()}>
+              <div className="capy-genui-modal-head">
+                <span className="genui-card-title">{fallbackLightbox.alt || '图片预览'}</span>
+                <button
+                  type="button"
+                  className="genui-action-btn"
+                  onClick={() => setFallbackLightbox(null)}
+                >
+                  <IconClose size={13} />
+                  <span>关闭</span>
+                </button>
+              </div>
+              <div className="capy-image-lightbox-body">
+                <img
+                  src={fallbackLightbox.src}
+                  alt={fallbackLightbox.alt || '预览图片'}
+                  className="capy-image-lightbox-img"
+                />
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </section>
   );
 };
+
+export const ChatPane = React.memo(ChatPaneInner);

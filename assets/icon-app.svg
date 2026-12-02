@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bgBase" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111c3d" />
+      <stop offset="48%" stop-color="#0d1734" />
+      <stop offset="100%" stop-color="#070c1b" />
+    </linearGradient>
+
+    <radialGradient id="nebulaCobalt" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(152 128) rotate(42) scale(340 280)">
+      <stop offset="0%" stop-color="#5c7cfa" stop-opacity="0.48" />
+      <stop offset="45%" stop-color="#3b5bdb" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#3b5bdb" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="nebulaCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(384 372) rotate(-135) scale(290 250)">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28" />
+      <stop offset="55%" stop-color="#7950f2" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#7950f2" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="rimHighlight" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dbe4ff" stop-opacity="0.42" />
+      <stop offset="35%" stop-color="#748ffc" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#090f24" stop-opacity="0.65" />
+    </linearGradient>
+
+    <linearGradient id="wheelMetal" x1="176" y1="92" x2="336" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="48%" stop-color="#eef2ff" />
+      <stop offset="100%" stop-color="#bac8ff" />
+    </linearGradient>
+
+    <linearGradient id="innerRingMetal" x1="256" y1="168" x2="256" y2="344" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#74c0fc" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#5c7cfa" stop-opacity="0.72" />
+    </linearGradient>
+
+    <linearGradient id="orbitStroke" x1="88" y1="308" x2="424" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#74c0fc" stop-opacity="0.15" />
+      <stop offset="38%" stop-color="#a5d8ff" stop-opacity="0.88" />
+      <stop offset="72%" stop-color="#ffffff" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#748ffc" stop-opacity="0.2" />
+    </linearGradient>
+
+    <linearGradient id="northBeacon" x1="256" y1="84" x2="256" y2="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe066" />
+      <stop offset="100%" stop-color="#f59f00" />
+    </linearGradient>
+
+    <radialGradient id="coreGem" cx="0.38" cy="0.32" r="0.72">
+      <stop offset="0%" stop-color="#a5f3fc" />
+      <stop offset="45%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#3b5bdb" />
+    </radialGradient>
+
+    <filter id="wheelShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#030712" flood-opacity="0.58" />
+    </filter>
+
+    <filter id="orbGlow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    <clipPath id="squircleClip">
+      <rect x="24" y="24" width="464" height="464" rx="108" />
+    </clipPath>
+  </defs>
+
+  <!-- Squircle container with clean transparent outer margin -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgBase)" />
+    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#nebulaCobalt)" />
+    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#nebulaCyan)" />
+
+    <!-- Subtle starfield points -->
+    <circle cx="114" cy="118" r="2.2" fill="#e0e7ff" fill-opacity="0.45" />
+    <circle cx="386" cy="108" r="1.8" fill="#a5f3fc" fill-opacity="0.5" />
+    <circle cx="102" cy="378" r="1.8" fill="#bac8ff" fill-opacity="0.35" />
+    <circle cx="406" cy="396" r="2.4" fill="#91a7ff" fill-opacity="0.4" />
+
+    <!-- Back half of orbital ring -->
+    <g transform="rotate(-24 256 256)">
+      <path
+        d="M 78 256 A 178 58 0 0 1 434 256"
+        stroke="url(#orbitStroke)"
+        stroke-width="6"
+        stroke-opacity="0.32"
+        stroke-linecap="round"
+      />
+    </g>
+
+    <!-- Helm Wheel -->
+    <g filter="url(#wheelShadow)">
+      <!-- Diagonal minor spokes -->
+      <g stroke="url(#wheelMetal)" stroke-width="14" stroke-linecap="round">
+        <line x1="150" y1="150" x2="362" y2="362" />
+        <line x1="362" y1="150" x2="150" y2="362" />
+      </g>
+      <circle cx="150" cy="150" r="11.5" fill="url(#wheelMetal)" />
+      <circle cx="362" cy="150" r="11.5" fill="url(#wheelMetal)" />
+      <circle cx="150" cy="362" r="11.5" fill="url(#wheelMetal)" />
+      <circle cx="362" cy="362" r="11.5" fill="url(#wheelMetal)" />
+
+      <!-- Cardinal primary spokes (East, South, West) -->
+      <g stroke="url(#wheelMetal)" stroke-width="18" stroke-linecap="round">
+        <line x1="256" y1="256" x2="256" y2="412" />
+        <line x1="100" y1="256" x2="412" y2="256" />
+      </g>
+      <circle cx="412" cy="256" r="14" fill="url(#wheelMetal)" />
+      <circle cx="256" cy="412" r="14" fill="url(#wheelMetal)" />
+      <circle cx="100" cy="256" r="14" fill="url(#wheelMetal)" />
+
+      <!-- Outer primary helm ring -->
+      <circle cx="256" cy="256" r="106" stroke="url(#wheelMetal)" stroke-width="25" />
+
+      <!-- Precision inner orbital ring -->
+      <circle cx="256" cy="256" r="64" stroke="url(#innerRingMetal)" stroke-width="6" />
+
+      <!-- North beacon spoke & tip (gold commander handle) -->
+      <line x1="256" y1="256" x2="256" y2="146" stroke="url(#wheelMetal)" stroke-width="18" stroke-linecap="round" />
+      <path d="M 247 150 L 244 102 C 244 93 268 93 268 102 L 265 150 Z" fill="url(#northBeacon)" />
+      <circle cx="256" cy="100" r="15.5" fill="url(#northBeacon)" />
+    </g>
+
+    <!-- Front half of orbital ring wrapping over the helm -->
+    <g transform="rotate(-24 256 256)">
+      <path
+        d="M 434 256 A 178 58 0 0 1 78 256"
+        stroke="url(#orbitStroke)"
+        stroke-width="7.5"
+        stroke-linecap="round"
+      />
+      <!-- Satellite node -->
+      <circle cx="408" cy="226" r="10.5" fill="#e0f2fe" filter="url(#orbGlow)" />
+      <circle cx="408" cy="226" r="6" fill="#ffffff" />
+    </g>
+
+    <!-- Center hub bezel & opaque glowing crystal core -->
+    <circle cx="256" cy="256" r="36" fill="#0c152e" stroke="url(#wheelMetal)" stroke-width="10" />
+    <circle cx="256" cy="256" r="24" fill="url(#coreGem)" />
+    <ellipse cx="249" cy="248" rx="8" ry="5" transform="rotate(-30 249 248)" fill="#ffffff" fill-opacity="0.65" />
+  </g>
+
+  <!-- Crisp outer glass border -->
+  <rect x="25" y="25" width="462" height="462" rx="107" stroke="url(#rimHighlight)" stroke-width="2" />
+</svg>

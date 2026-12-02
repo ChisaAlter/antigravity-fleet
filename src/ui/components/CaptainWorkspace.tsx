@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CAPTAIN_ALIAS_MAX_LEN,
   CREW_TIER_META,
   extractConfigOption,
   findAvatarPreset,
@@ -23,9 +24,10 @@ import {
   type WorktreeReviewKind,
   type WorktreeReviewStatus,
 } from '../../shared/protocol';
-import { bridge, type BridgeStatus, type StreamDelta } from '../bridge';
+import { bridge, useJamEvents, type BridgeStatus, type StreamDelta } from '../bridge';
 import { BridgePanel, type BridgeTab } from './BridgePanel';
 import { ChatPane } from './ChatPane';
+import { resolvePathAgainstBase, type GenUiHostAction } from './GenerativeUI';
 import {
   CaptainAvatar,
   DotMatrix3x3,
@@ -42,6 +44,7 @@ import {
   IconGitMerge,
   IconMoreH,
   IconOverview,
+  IconPalette,
   IconPause,
   IconPlay,
   IconPlus,
@@ -51,7 +54,9 @@ import {
   IconThread,
   IconTrash,
   IconUndo,
+  type CaptainAvatarStatus,
 } from './Icons';
+import { useToast } from './Toast';
 
 export interface CaptainWorkspaceProps {
   captain: CaptainMeta;
@@ -60,9 +65,8 @@ export interface CaptainWorkspaceProps {
   crewList: Jam[];
   pinnedCrewTabIds: JamId[];
   tasks: CaptainTask[];
-  events: EventRecord[];
+  events?: EventRecord[];
   delta?: StreamDelta;
-  eventsByJam?: Record<JamId, EventRecord[]>;
   deltas?: Record<JamId, StreamDelta | undefined>;
   asks: PendingAsk[];
   worktrees: WorktreeRecord[];
@@ -90,6 +94,7 @@ export interface CaptainWorkspaceProps {
   onSelectMainTabCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
   onPinCrewTab: (captainId: CaptainId, crewJamId: JamId) => void;
   onUnpinCrewTab: (crewJamId: JamId) => void;
+  onReorderPinnedCrewTabs?: (captainId: CaptainId, nextOrder: JamId[]) => void;
   onBackToCaptain: () => void;
   onOpenDispatchCrew: (defaultTaskId?: TaskId) => void;
   onOpenMergeModal: (worktree: WorktreeRecord, crewJam: Jam) => void;
@@ -97,6 +102,9 @@ export interface CaptainWorkspaceProps {
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
   onReconnect: () => void;
+  onEditCaptain?: (captain: CaptainMeta) => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
 }
 
 const MODE_MENU_OPTIONS: Array<{ value: AcpMode; label: string; desc: string }> = [
@@ -125,6 +133,141 @@ function formatCrewTabTitle(crew: Jam): string {
     : '';
   return `${crew.code}${roleLabel ? ` [${roleLabel}]` : ''}${tierText}${isRemoteCloud ? ' · 云端 SSH' : ''}${crewTitle ? ` · ${crewTitle}` : ''}`;
 }
+
+export function reorderPinnedTabIds(
+  currentIds: JamId[],
+  sourceId: JamId,
+  targetId: JamId,
+  position: 'before' | 'after',
+): JamId[] {
+  if (!sourceId || !targetId || sourceId === targetId) return currentIds;
+  if (!currentIds.includes(sourceId) || !currentIds.includes(targetId)) return currentIds;
+  const without = currentIds.filter((id) => id !== sourceId);
+  const targetIdx = without.indexOf(targetId);
+  if (targetIdx < 0) return currentIds;
+  const insertAt = position === 'before' ? targetIdx : targetIdx + 1;
+  return [...without.slice(0, insertAt), sourceId, ...without.slice(insertAt)];
+}
+
+export function computeTabCloseOthers(currentIds: JamId[], keepId: JamId): JamId[] {
+  return currentIds.filter((id) => id === keepId);
+}
+
+export function computeTabCloseRight(currentIds: JamId[], anchorId: JamId): JamId[] {
+  const idx = currentIds.indexOf(anchorId);
+  if (idx < 0) return currentIds;
+  return currentIds.slice(0, idx + 1);
+}
+
+export interface TabContextMenuState {
+  x: number;
+  y: number;
+  tabId: JamId;
+  label: string;
+  isActive: boolean;
+  canCloseOne: boolean;
+  hasOthers: boolean;
+  hasRight: boolean;
+}
+
+export const TabContextMenu: React.FC<{
+  menu: TabContextMenuState | null;
+  onClose: () => void;
+  onActivate: (tabId: JamId) => void;
+  onCloseOne: (tabId: JamId) => void;
+  onCloseOthers: (tabId: JamId) => void;
+  onCloseRight: (tabId: JamId) => void;
+}> = ({ menu, onClose, onActivate, onCloseOne, onCloseOthers, onCloseRight }) => {
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [menu, onClose]);
+
+  if (!menu) return null;
+  const clampedX = Math.max(8, Math.min(menu.x, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 196));
+  const clampedY = Math.max(8, Math.min(menu.y, (typeof window !== 'undefined' ? window.innerHeight : 720) - 180));
+
+  return (
+    <div
+      ref={menuRef}
+      className="popover-menu capy-tab-context-menu"
+      role="menu"
+      aria-label={`${menu.label} 标签操作`}
+      style={{ left: clampedX, top: clampedY }}
+    >
+      <div className="capy-menu-section-label mask-fade-r">{menu.label}</div>
+      {!menu.isActive && (
+        <button
+          type="button"
+          role="menuitem"
+          className="capy-menu-item"
+          onClick={() => {
+            onActivate(menu.tabId);
+            onClose();
+          }}
+        >
+          <span>切换到此标签</span>
+        </button>
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        className="capy-menu-item"
+        disabled={!menu.canCloseOne}
+        onClick={() => {
+          onCloseOne(menu.tabId);
+          onClose();
+        }}
+      >
+        <span>关闭此标签</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="capy-menu-item"
+        disabled={!menu.hasOthers}
+        onClick={() => {
+          onCloseOthers(menu.tabId);
+          onClose();
+        }}
+      >
+        <span>关闭其他标签</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="capy-menu-item"
+        disabled={!menu.hasRight}
+        onClick={() => {
+          onCloseRight(menu.tabId);
+          onClose();
+        }}
+      >
+        <span>关闭右侧标签</span>
+      </button>
+    </div>
+  );
+};
 
 const WORKTREE_REVIEW_OPTIONS: Array<{
   kind: WorktreeReviewKind;
@@ -203,7 +346,7 @@ function isCaptainDrivePath(pathStr?: string | null, driveDir?: string | null): 
   return false;
 }
 
-export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
+const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   captain,
   captainJam,
   activeJam,
@@ -211,9 +354,6 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   pinnedCrewTabIds,
   tasks,
   events,
-  delta,
-  eventsByJam,
-  deltas,
   asks,
   worktrees,
   settings,
@@ -240,6 +380,7 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   onSelectMainTabCrew,
   onPinCrewTab,
   onUnpinCrewTab,
+  onReorderPinnedCrewTabs,
   onBackToCaptain,
   onOpenDispatchCrew,
   onOpenMergeModal,
@@ -247,11 +388,14 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   onOpenNeedsYou,
   onOpenSettings,
   onReconnect,
+  onEditCaptain,
+  onGenUiAction,
+  onPreviewImage,
 }) => {
+  const { showToast } = useToast();
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
-  const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [confirmDeleteCrew, setConfirmDeleteCrew] = useState(false);
@@ -259,11 +403,18 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   const [renameDraft, setRenameDraft] = useState('');
   const [menuBusy, setMenuBusy] = useState(false);
   const [isTabDragOver, setIsTabDragOver] = useState(false);
+  const [draggingCrewId, setDraggingCrewId] = useState<JamId | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ tabId: JamId; pos: 'before' | 'after' } | null>(null);
+  const [tabMenu, setTabMenu] = useState<TabContextMenuState | null>(null);
+  const [bridgeDrawerTab, setBridgeDrawerTab] = useState<BridgeTab | null>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const overflowMenuRef = useRef<HTMLDivElement>(null);
 
+  const subscribedEvents = useJamEvents(events === undefined ? activeJam.id : null);
+  const resolvedEvents = events ?? subscribedEvents;
+
   const isCrewView = activeJam.id !== captainJam.id;
-  const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
+  const lastEventSeq = resolvedEvents.length > 0 ? resolvedEvents[resolvedEvents.length - 1].seq : 0;
 
   useEffect(() => {
     setMoreMenuOpen(false);
@@ -271,7 +422,26 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
     setConfirmDeleteCrew(false);
     setRenamingCaptain(false);
     setDiffFilesCount(null);
+    setTabMenu(null);
   }, [activeJam.id, captain.jamId]);
+
+  useEffect(() => {
+    setBridgeDrawerTab(null);
+  }, [captain.jamId]);
+
+  useEffect(() => {
+    if (!bridgeDrawerTab) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setBridgeDrawerTab(null);
+      }
+    };
+    window.addEventListener('keydown', handleEscape, true);
+    return () => window.removeEventListener('keydown', handleEscape, true);
+  }, [bridgeDrawerTab]);
 
   // Close menus on outside click or capture-phase Escape (prevent Escape bleed-through to ChatPane)
   useEffect(() => {
@@ -381,6 +551,7 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   const hasSidebarCrewDrag = (dt: DataTransfer | null): boolean => {
     if (!dt) return false;
     const types = Array.from(dt.types ?? []);
+    if (types.includes('application/x-agy-crew-tab')) return false;
     return types.includes('application/x-agy-sidebar-crew') || types.includes('text/plain');
   };
 
@@ -435,14 +606,15 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
     const runProbe = async () => {
       if (activeWorktree) {
         try {
-          const [info, dirty] = await Promise.all([
-            bridge
-              .getGitInfo({ jamId: activeJam.id, path: activeWorktree.wtPath })
-              .catch(() => null),
-            bridge
-              .checkWorktreeDirty({ worktreeId: activeWorktree.id, jamId: activeJam.id })
-              .catch(() => null),
-          ]);
+          const info = await bridge
+            .getGitInfo({ jamId: activeJam.id, path: activeWorktree.wtPath })
+            .catch(() => null);
+          const dirty =
+            info === null
+              ? await bridge
+                  .checkWorktreeDirty({ worktreeId: activeWorktree.id, jamId: activeJam.id })
+                  .catch(() => null)
+              : null;
           if (canceled) return;
           const liveDirty = Math.max(info?.dirtyCount ?? 0, dirty?.total ?? 0);
           setRepoInfo({
@@ -479,7 +651,7 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
 
     const timer = window.setTimeout(() => {
       void runProbe();
-    }, 120);
+    }, 600);
 
     return () => {
       canceled = true;
@@ -488,7 +660,6 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   }, [
     activeJam.id,
     activeJam.status,
-    activeJam.updatedAt,
     lastEventSeq,
     boundWorkspacePath,
     activeWorktree,
@@ -523,9 +694,9 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
     try {
       await bridge.setChatConfig(activeJam.id, 'mode', nextMode);
       const label = MODE_MENU_OPTIONS.find((m) => m.value === nextMode)?.label ?? nextMode;
-      setActionBanner(`已切换权限模式为「${label}」`);
+      showToast({ tone: 'success', message: `已切换权限模式为「${label}」` });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setMenuBusy(false);
     }
@@ -541,25 +712,29 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
       );
       if (!picked) return;
       await bridge.setWorkspace(captain.jamId, picked);
-      setActionBanner(`已绑定项目目录「${pathBasename(picked) || picked}」`);
+      showToast({
+        tone: 'success',
+        message: `已绑定项目目录「${pathBasename(picked) || picked}」`,
+      });
       setGitRefreshTick((n) => n + 1);
     } catch (err) {
-      setActionBanner(
-        `绑定项目目录失败：${err instanceof Error ? err.message : String(err)}`,
-      );
+      showToast({
+        tone: 'error',
+        message: `绑定项目目录失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setMenuBusy(false);
     }
-  }, [boundWorkspacePath, captain.jamId]);
+  }, [boundWorkspacePath, captain.jamId, showToast]);
 
   const handleResetContext = async () => {
     setMoreMenuOpen(false);
     setMenuBusy(true);
     try {
       await bridge.resetCaptainContext(captain.jamId);
-      setActionBanner('已清空船长对话上下文');
+      showToast({ tone: 'success', message: '已清空船长对话上下文' });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setMenuBusy(false);
     }
@@ -570,9 +745,12 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
     setMenuBusy(true);
     try {
       await bridge.updateCaptain({ captainId: captain.jamId, paused: !captain.paused });
-      setActionBanner(captain.paused ? `已恢复船长 ${captain.alias}` : `已暂停船长 ${captain.alias}`);
+      showToast({
+        tone: 'info',
+        message: captain.paused ? `已恢复船长 ${captain.alias}` : `已暂停船长 ${captain.alias}`,
+      });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setMenuBusy(false);
     }
@@ -583,9 +761,9 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
     setMenuBusy(true);
     try {
       await bridge.releaseCrewPerson(activeJam.id);
-      setActionBanner(`已将船员 ${activeJam.code} 交还船长统筹`);
+      showToast({ tone: 'success', message: `已将船员 ${activeJam.code} 交还船长统筹` });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setMenuBusy(false);
     }
@@ -597,10 +775,13 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
     setMenuBusy(true);
     try {
       await bridge.deleteCrew(activeJam.id);
-      setActionBanner(`已删除船员 ${activeJam.code}`);
+      showToast({ tone: 'success', message: `已删除船员 ${activeJam.code}` });
       onBackToCaptain();
     } catch (err) {
-      setActionBanner(`删除船员失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({
+        tone: 'error',
+        message: `删除船员失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setMenuBusy(false);
     }
@@ -614,13 +795,14 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   };
 
   const commitInlineRename = async () => {
-    const trimmed = renameDraft.trim().slice(0, 32);
+    const trimmed = Array.from(renameDraft.trim()).slice(0, CAPTAIN_ALIAS_MAX_LEN).join('');
     setRenamingCaptain(false);
     if (!trimmed || trimmed === captain.alias) return;
     try {
       await bridge.updateCaptain({ captainId: captain.jamId, alias: trimmed });
+      showToast({ tone: 'success', message: `已重命名船长为「${trimmed}」` });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -631,10 +813,137 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
   const avatarPreset = findAvatarPreset(captain.avatar);
   const wtActive = Boolean(activeWorktree && activeWorktree.status === 'active');
   const hasWorkingCrew = useMemo(() => crewList.some((c) => c.status === 'working'), [crewList]);
+  const captainSelfAsksCount = liveAsksByJamId.get(captainJam.id) ?? 0;
+  const captainNeedsYou =
+    captainSelfAsksCount > 0 ||
+    captainJam.status === 'waiting' ||
+    captainJam.finalState === 'pending_user';
+  const captainHasUnread = Boolean(captainJam.unread);
+  const captainAvatarStatus: CaptainAvatarStatus = captain.paused
+    ? 'paused'
+    : captainNeedsYou
+      ? 'needs_you'
+      : captainJam.status === 'working'
+        ? 'working'
+        : 'idle';
   const showSplitCrewPane = Boolean(
     bridgeOpen && canSplitSideBySide && rightPaneMode === 'crew' && splitCrewJam,
   );
   const selectMainPinnedCrew = onSelectMainTabCrew ?? onSelectCrew;
+
+  const handleRequestOpenBridge = useCallback(
+    (tab?: BridgeTab) => {
+      const targetTab = tab ?? bridgeTab ?? 'overview';
+      if (showSplitCrewPane) {
+        onBridgeTabChange(targetTab);
+        setBridgeDrawerTab(targetTab);
+        return;
+      }
+      onOpenBridge(tab);
+    },
+    [bridgeTab, onBridgeTabChange, onOpenBridge, showSplitCrewPane],
+  );
+
+  const handleCloseOtherCrewTabs = useCallback(
+    (keepId: JamId) => {
+      const next = computeTabCloseOthers(pinnedCrewTabIds, keepId);
+      if (onReorderPinnedCrewTabs) {
+        onReorderPinnedCrewTabs(captain.jamId, next);
+      } else {
+        for (const id of pinnedCrewTabIds) {
+          if (id !== keepId) onUnpinCrewTab(id);
+        }
+      }
+    },
+    [captain.jamId, onReorderPinnedCrewTabs, onUnpinCrewTab, pinnedCrewTabIds],
+  );
+
+  const handleCloseRightCrewTabs = useCallback(
+    (anchorId: JamId) => {
+      const next = computeTabCloseRight(pinnedCrewTabIds, anchorId);
+      if (onReorderPinnedCrewTabs) {
+        onReorderPinnedCrewTabs(captain.jamId, next);
+      } else {
+        const keep = new Set(next);
+        for (const id of pinnedCrewTabIds) {
+          if (!keep.has(id)) onUnpinCrewTab(id);
+        }
+      }
+    },
+    [captain.jamId, onReorderPinnedCrewTabs, onUnpinCrewTab, pinnedCrewTabIds],
+  );
+
+  const handleBridgeGenUiAction = useCallback(
+    (action: GenUiHostAction) => {
+      if (action.type === 'open_bridge_tab') {
+        handleRequestOpenBridge(action.tab);
+        onGenUiAction?.(action);
+        return;
+      }
+      if (action.type === 'focus_crew') {
+        let targetId = action.crewId?.trim() || '';
+        if (!targetId && action.crewCode) {
+          const codeUpper = action.crewCode.trim().toUpperCase();
+          const matched = crewList.find((c) => c.code.toUpperCase() === codeUpper);
+          if (matched) targetId = matched.id;
+        }
+        if (targetId) onSelectCrew(targetId, Boolean(action.openDiff));
+        onGenUiAction?.(action);
+        return;
+      }
+      if (action.type === 'open_file') {
+        const resolved =
+          resolvePathAgainstBase(action.path, boundWorkspacePath || captain.defaultWorkspacePath) ??
+          resolvePathAgainstBase(action.path, captain.driveDir) ??
+          action.path;
+        void bridge.openFileInHost(resolved).catch((err) => {
+          showToast({
+            tone: 'error',
+            message: `打开文件失败：${err instanceof Error ? err.message : String(err)}`,
+          });
+        });
+        onGenUiAction?.(action);
+        return;
+      }
+      if (action.type === 'copy') {
+        void navigator.clipboard
+          ?.writeText(action.text)
+          .then(() => {
+            showToast({ tone: 'success', message: '已复制到剪贴板' });
+          })
+          .catch(() => {
+            showToast({ tone: 'warning', message: '复制失败，请手动选中复制' });
+          });
+        onGenUiAction?.(action);
+        return;
+      }
+      if (action.type === 'fill_prompt' || action.type === 'send_prompt') {
+        if (isCrewView) {
+          onBackToCaptain();
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: action }));
+          }, 40);
+        } else {
+          window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: action }));
+        }
+        onGenUiAction?.(action);
+        return;
+      }
+      onGenUiAction?.(action);
+    },
+    [
+      boundWorkspacePath,
+      captain.defaultWorkspacePath,
+      captain.driveDir,
+      crewList,
+      handleRequestOpenBridge,
+      isCrewView,
+      onBackToCaptain,
+      onGenUiAction,
+      onSelectCrew,
+      showToast,
+    ],
+  );
 
   return (
     <div className={`capy-workspace-split ${showSplitCrewPane ? 'is-crew-split' : ''}`}>
@@ -655,11 +964,18 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
             {renamingCaptain && !isCrewView ? (
               <div className="capy-pane-tab is-captain active">
                 <span className="capy-pane-tab-avatar" style={{ color: avatarPreset.color }}>
-                  <CaptainAvatar avatar={captain.avatar} name={captain.alias} size={18} />
+                  <CaptainAvatar
+                    avatar={captain.avatar}
+                    name={captain.alias}
+                    size={18}
+                    accentColor={captain.accentColor}
+                    status={captainAvatarStatus}
+                  />
                 </span>
                 <input
                   className="capy-inline-rename-input"
                   autoFocus
+                  maxLength={CAPTAIN_ALIAS_MAX_LEN}
                   value={renameDraft}
                   onChange={(e) => setRenameDraft(e.target.value)}
                   onBlur={() => void commitInlineRename()}
@@ -694,14 +1010,49 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
                   }
                 }}
               >
-                <span className="capy-pane-tab-avatar" style={{ color: avatarPreset.color }}>
-                  <CaptainAvatar avatar={captain.avatar} name={captain.alias} size={18} />
+                <span
+                  className={`capy-pane-tab-avatar ${onEditCaptain ? 'is-editable' : ''}`}
+                  style={{ color: captain.accentColor || avatarPreset.color }}
+                  role={onEditCaptain ? 'button' : undefined}
+                  tabIndex={onEditCaptain ? 0 : undefined}
+                  title={onEditCaptain ? `编辑船长资料与头像（${captain.alias}）` : undefined}
+                  aria-label={onEditCaptain ? `编辑船长 ${captain.alias} 资料与头像` : undefined}
+                  onClick={(e) => {
+                    if (!onEditCaptain) return;
+                    e.stopPropagation();
+                    onEditCaptain(captain);
+                  }}
+                  onKeyDown={(e) => {
+                    if (!onEditCaptain) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onEditCaptain(captain);
+                    }
+                  }}
+                >
+                  <CaptainAvatar
+                    avatar={captain.avatar}
+                    name={captain.alias}
+                    size={18}
+                    accentColor={captain.accentColor}
+                    status={captainAvatarStatus}
+                  />
                 </span>
                 <span className="capy-pane-tab-label mask-fade-r">{captain.alias}</span>
                 {captain.paused ? (
                   <span className="capy-pane-tab-state paused">暂停</span>
                 ) : captainJam.status === 'working' ? (
                   <DotMatrix3x3 small />
+                ) : null}
+                {captainNeedsYou ? (
+                  <span
+                    className="capy-tab-alert-dot"
+                    title={captainSelfAsksCount > 0 ? `${captainSelfAsksCount} 条待审批` : '等待你的回复或确认'}
+                    aria-label="待你处理"
+                  />
+                ) : captainHasUnread ? (
+                  <span className="unread-blue-dot" title="未读消息" aria-label="未读" />
                 ) : null}
               </button>
             )}
@@ -713,15 +1064,83 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
               const crewTitle = crew.title && crew.title !== crew.code ? crew.title : '';
               const isRemoteCloud = crew.executionTarget === 'remote_ssh';
               const isReviewer = crew.crewRole === 'reviewer';
+              const isDropBefore = dropTarget?.tabId === crew.id && dropTarget.pos === 'before';
+              const isDropAfter = dropTarget?.tabId === crew.id && dropTarget.pos === 'after';
               return (
                 <button
                   key={crew.id}
                   type="button"
                   role="tab"
                   aria-selected={isActiveCrew}
-                  className={`capy-pane-tab is-crew ${isActiveCrew ? 'active' : ''}`}
+                  draggable={Boolean(onReorderPinnedCrewTabs)}
+                  className={`capy-pane-tab is-crew ${isActiveCrew ? 'active' : ''} ${draggingCrewId === crew.id ? 'is-dragging' : ''} ${isDropBefore ? 'is-drop-before' : ''} ${isDropAfter ? 'is-drop-after' : ''}`}
                   title={formatCrewTabTitle(crew)}
                   onClick={() => selectMainPinnedCrew(crew.id, false)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onUnpinCrewTab(crew.id);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const fullIdx = headerCrewTabs.findIndex((c) => c.id === crew.id);
+                    setTabMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      tabId: crew.id,
+                      label: crew.code,
+                      isActive: isActiveCrew,
+                      canCloseOne: true,
+                      hasOthers: headerCrewTabs.length > 1,
+                      hasRight: fullIdx >= 0 && fullIdx < headerCrewTabs.length - 1,
+                    });
+                  }}
+                  onDragStart={(e) => {
+                    if (!onReorderPinnedCrewTabs) return;
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('application/x-agy-crew-tab', crew.id);
+                    setDraggingCrewId(crew.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!onReorderPinnedCrewTabs) return;
+                    const types = Array.from(e.dataTransfer?.types ?? []);
+                    if (!draggingCrewId && !types.includes('application/x-agy-crew-tab')) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: 'before' | 'after' =
+                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                    if (dropTarget?.tabId !== crew.id || dropTarget.pos !== pos) {
+                      setDropTarget({ tabId: crew.id, pos });
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!onReorderPinnedCrewTabs) return;
+                    const sourceId = e.dataTransfer.getData('application/x-agy-crew-tab') || draggingCrewId;
+                    if (!sourceId) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: 'before' | 'after' =
+                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                    const nextOrder = reorderPinnedTabIds(pinnedCrewTabIds, sourceId, crew.id, pos);
+                    if (nextOrder !== pinnedCrewTabIds) {
+                      onReorderPinnedCrewTabs(captain.jamId, nextOrder);
+                    }
+                    setDraggingCrewId(null);
+                    setDropTarget(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingCrewId(null);
+                    setDropTarget(null);
+                  }}
                 >
                   {crewWorking ? (
                     <DotMatrix3x3 small />
@@ -1052,6 +1471,20 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
                           </span>
                         </div>
                       </button>
+                      {onEditCaptain && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="capy-menu-item"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            onEditCaptain(captain);
+                          }}
+                        >
+                          <IconPalette size={13} />
+                          <span>编辑船长资料/头像…</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         role="menuitem"
@@ -1112,19 +1545,16 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
           </div>
         </header>
 
-        {/* Notice Banner */}
-        {(actionBanner || noticeMsg) && (
+        {/* Notice Banner (retained only when caller explicitly passes noticeMsg) */}
+        {noticeMsg && (
           <div className="capy-notice-banner">
-            <span>{actionBanner || noticeMsg}</span>
+            <span>{noticeMsg}</span>
             <button
               type="button"
               className="capy-header-icon-btn"
               style={{ width: 22, height: 22 }}
               title="关闭"
-              onClick={() => {
-                setActionBanner(null);
-                onDismissNotice?.();
-              }}
+              onClick={() => onDismissNotice?.()}
             >
               <IconClose size={11} />
             </button>
@@ -1146,11 +1576,11 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
               }
               onDiffRefreshed={handleDiffRefreshed}
               onRebaseDispatched={(msg) => {
-                setActionBanner(msg);
+                showToast({ tone: 'success', message: msg });
                 onSubViewChange('chat');
               }}
               onDiscarded={(msg) => {
-                setActionBanner(msg);
+                showToast({ tone: 'info', message: msg });
                 onSubViewChange('chat');
               }}
             />
@@ -1159,8 +1589,7 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
               jam={activeJam}
               captain={captain}
               crewList={crewList}
-              events={events}
-              delta={delta}
+              events={resolvedEvents}
               asks={asks}
               worktree={activeWorktree}
               settings={settings}
@@ -1171,7 +1600,9 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
               onBindWorkspace={!isCrewView ? handleBindWorkspace : undefined}
               onSelectCrew={onSelectCrew}
               onBackToCaptain={onBackToCaptain}
-              onOpenBridge={onOpenBridge}
+              onOpenBridge={handleRequestOpenBridge}
+              onGenUiAction={onGenUiAction}
+              onPreviewImage={onPreviewImage}
               onOpenNeedsYou={onOpenNeedsYou}
               onOpenSettings={onOpenSettings}
               onReconnect={onReconnect}
@@ -1180,11 +1611,18 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
         </div>
       </section>
 
-      {/* Drawer Backdrop on Compact Screens */}
-      {bridgeOpen && !showSplitCrewPane && isCompactViewport && (
+      {/* Drawer Backdrop on Compact Screens OR Slide-Over Bridge Drawer over Split Crew */}
+      {((bridgeOpen && !showSplitCrewPane && isCompactViewport) ||
+        (showSplitCrewPane && bridgeDrawerTab !== null)) && (
         <div
           className="capy-drawer-backdrop"
-          onClick={onToggleBridge}
+          onClick={() => {
+            if (showSplitCrewPane && bridgeDrawerTab !== null) {
+              setBridgeDrawerTab(null);
+            } else {
+              onToggleBridge();
+            }
+          }}
           aria-hidden="true"
         />
       )}
@@ -1196,8 +1634,6 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
           splitCrewJam={splitCrewJam}
           crewList={crewList}
           tasks={tasks}
-          events={eventsByJam?.[splitCrewJam.id] ?? []}
-          delta={deltas?.[splitCrewJam.id]}
           asks={asks}
           worktrees={worktrees}
           settings={settings}
@@ -1209,7 +1645,7 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
           onClose={onToggleBridge}
           onSwitchToBridgeTab={(tab) => {
             onBridgeTabChange(tab);
-            onRightPaneModeChange?.('bridge');
+            setBridgeDrawerTab(tab);
           }}
           onSelectSplitCrew={(crewJamId, openDiff) => {
             if (onSelectSplitCrew) {
@@ -1225,6 +1661,8 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
           onOpenNeedsYou={onOpenNeedsYou}
           onOpenSettings={onOpenSettings}
           onReconnect={onReconnect}
+          onGenUiAction={onGenUiAction}
+          onPreviewImage={onPreviewImage}
         />
       ) : bridgeOpen ? (
         <BridgePanel
@@ -1244,11 +1682,57 @@ export const CaptainWorkspace: React.FC<CaptainWorkspaceProps> = ({
           onSelectCrew={onSelectCrew}
           onOpenDispatchCrew={onOpenDispatchCrew}
           onRequestArchiveCrew={onRequestArchiveCrew}
+          onGenUiAction={handleBridgeGenUiAction}
+          onPreviewImage={onPreviewImage}
         />
       ) : null}
+
+      {/* Slide-Over Bridge/Artifacts Drawer while Split Crew Remains Visible */}
+      {showSplitCrewPane && splitCrewJam && bridgeDrawerTab !== null && (
+        <BridgePanel
+          captain={captain}
+          captainJam={captainJam}
+          crewList={crewList}
+          tasks={tasks}
+          asks={asks}
+          worktrees={worktrees}
+          activeTab={bridgeDrawerTab}
+          isDrawer={true}
+          canSwitchToCrewSplit={true}
+          splitCrewJam={splitCrewJam}
+          onSwitchToCrewSplit={() => setBridgeDrawerTab(null)}
+          onTabChange={(tab) => {
+            setBridgeDrawerTab(tab);
+            onBridgeTabChange(tab);
+          }}
+          onClose={() => setBridgeDrawerTab(null)}
+          onSelectCrew={(crewJamId, openDiff) => {
+            setBridgeDrawerTab(null);
+            onSelectCrew(crewJamId, openDiff);
+          }}
+          onOpenDispatchCrew={(defaultTaskId) => {
+            setBridgeDrawerTab(null);
+            onOpenDispatchCrew(defaultTaskId);
+          }}
+          onRequestArchiveCrew={onRequestArchiveCrew}
+          onGenUiAction={handleBridgeGenUiAction}
+          onPreviewImage={onPreviewImage}
+        />
+      )}
+
+      <TabContextMenu
+        menu={tabMenu}
+        onClose={() => setTabMenu(null)}
+        onActivate={(tabId) => selectMainPinnedCrew(tabId, false)}
+        onCloseOne={onUnpinCrewTab}
+        onCloseOthers={handleCloseOtherCrewTabs}
+        onCloseRight={handleCloseRightCrewTabs}
+      />
     </div>
   );
 };
+
+export const CaptainWorkspace = React.memo(CaptainWorkspaceInner);
 
 /* ==========================================================================
    Right Split Pane: Full Live Crew Chat + Diff + Switcher + Bridge Tabs
@@ -1259,8 +1743,7 @@ const SplitCrewPane: React.FC<{
   splitCrewJam: Jam;
   crewList: Jam[];
   tasks: CaptainTask[];
-  events: EventRecord[];
-  delta?: StreamDelta;
+  events?: EventRecord[];
   asks: PendingAsk[];
   worktrees: WorktreeRecord[];
   settings: AppSettings | null;
@@ -1279,13 +1762,14 @@ const SplitCrewPane: React.FC<{
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
   onReconnect: () => void;
-}> = ({
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = React.memo(({
   captain,
   splitCrewJam,
   crewList,
   tasks,
   events,
-  delta,
   asks,
   worktrees,
   settings,
@@ -1304,7 +1788,12 @@ const SplitCrewPane: React.FC<{
   onOpenNeedsYou,
   onOpenSettings,
   onReconnect,
+  onGenUiAction,
+  onPreviewImage,
 }) => {
+  const { showToast } = useToast();
+  const subscribedEvents = useJamEvents(events === undefined ? splitCrewJam.id : null);
+  const resolvedEvents = events ?? subscribedEvents;
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [confirmDeleteCrew, setConfirmDeleteCrew] = useState(false);
@@ -1313,18 +1802,16 @@ const SplitCrewPane: React.FC<{
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
-  const [actionBanner, setActionBanner] = useState<string | null>(null);
   const switcherRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
-  const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
+  const lastEventSeq = resolvedEvents.length > 0 ? resolvedEvents[resolvedEvents.length - 1].seq : 0;
 
   useEffect(() => {
     setSwitcherOpen(false);
     setMoreMenuOpen(false);
     setConfirmDeleteCrew(false);
     setDiffFilesCount(null);
-    setActionBanner(null);
   }, [splitCrewJam.id, captain.jamId]);
 
   useEffect(() => {
@@ -1383,14 +1870,15 @@ const SplitCrewPane: React.FC<{
     const runProbe = async () => {
       if (splitCrewWorktree) {
         try {
-          const [info, dirty] = await Promise.all([
-            bridge
-              .getGitInfo({ jamId: splitCrewJam.id, path: splitCrewWorktree.wtPath })
-              .catch(() => null),
-            bridge
-              .checkWorktreeDirty({ worktreeId: splitCrewWorktree.id, jamId: splitCrewJam.id })
-              .catch(() => null),
-          ]);
+          const info = await bridge
+            .getGitInfo({ jamId: splitCrewJam.id, path: splitCrewWorktree.wtPath })
+            .catch(() => null);
+          const dirty =
+            info === null
+              ? await bridge
+                  .checkWorktreeDirty({ worktreeId: splitCrewWorktree.id, jamId: splitCrewJam.id })
+                  .catch(() => null)
+              : null;
           if (canceled) return;
           const liveDirty = Math.max(info?.dirtyCount ?? 0, dirty?.total ?? 0);
           setRepoInfo({
@@ -1430,7 +1918,7 @@ const SplitCrewPane: React.FC<{
 
     const timer = window.setTimeout(() => {
       void runProbe();
-    }, 120);
+    }, 600);
 
     return () => {
       canceled = true;
@@ -1439,7 +1927,6 @@ const SplitCrewPane: React.FC<{
   }, [
     splitCrewJam.id,
     splitCrewJam.status,
-    splitCrewJam.updatedAt,
     lastEventSeq,
     splitBoundWorkspacePath,
     splitCrewWorktree,
@@ -1498,9 +1985,9 @@ const SplitCrewPane: React.FC<{
     try {
       await bridge.setChatConfig(splitCrewJam.id, 'mode', nextMode);
       const label = MODE_MENU_OPTIONS.find((m) => m.value === nextMode)?.label ?? nextMode;
-      setActionBanner(`已切换权限模式为「${label}」`);
+      showToast({ tone: 'success', message: `已切换权限模式为「${label}」` });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setMenuBusy(false);
     }
@@ -1512,9 +1999,12 @@ const SplitCrewPane: React.FC<{
     setUnarchiving(true);
     try {
       await bridge.unarchiveCrew(splitCrewJam.id);
-      setActionBanner(`已恢复船员 ${splitCrewJam.code}`);
+      showToast({ tone: 'success', message: `已恢复船员 ${splitCrewJam.code}` });
     } catch (err) {
-      setActionBanner(`恢复船员失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({
+        tone: 'error',
+        message: `恢复船员失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setUnarchiving(false);
     }
@@ -1525,9 +2015,9 @@ const SplitCrewPane: React.FC<{
     setMenuBusy(true);
     try {
       await bridge.releaseCrewPerson(splitCrewJam.id);
-      setActionBanner(`已将船员 ${splitCrewJam.code} 交还船长统筹`);
+      showToast({ tone: 'success', message: `已将船员 ${splitCrewJam.code} 交还船长统筹` });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setMenuBusy(false);
     }
@@ -1540,7 +2030,10 @@ const SplitCrewPane: React.FC<{
     try {
       await bridge.deleteCrew(splitCrewJam.id);
     } catch (err) {
-      setActionBanner(`删除船员失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({
+        tone: 'error',
+        message: `删除船员失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setMenuBusy(false);
     }
@@ -1678,18 +2171,18 @@ const SplitCrewPane: React.FC<{
             )}
           </div>
 
-          {/* Quick Bridge Tabs: 概览 / 任务 / Drive */}
-          <div className="capy-split-bridge-tabs" role="tablist" aria-label="切回舰桥面板">
+          {/* Quick Bridge Tabs: 概览 / 任务 / Drive / 产物 */}
+          <div className="capy-split-bridge-tabs" role="tablist" aria-label="快览右侧舰桥抽屉">
             <button
               type="button"
               role="tab"
               aria-selected={false}
               className="capy-side-tab"
-              title="切回舰桥概览"
+              title="右滑抽屉快览舰桥概览"
               onClick={() => onSwitchToBridgeTab('overview')}
             >
               <IconOverview size={12.5} />
-              <span>概览</span>
+              <span className="capy-side-tab-label">概览</span>
               {captainLiveAsksCount > 0 && (
                 <span className="capy-side-tab-badge danger">{captainLiveAsksCount}</span>
               )}
@@ -1699,10 +2192,10 @@ const SplitCrewPane: React.FC<{
               role="tab"
               aria-selected={false}
               className="capy-side-tab"
-              title="切回舰桥任务板"
+              title="右滑抽屉快览舰桥任务板"
               onClick={() => onSwitchToBridgeTab('tasks')}
             >
-              <span>任务</span>
+              <span className="capy-side-tab-label">任务</span>
               {openTaskCount > 0 && <span className="capy-side-tab-count">{openTaskCount}</span>}
             </button>
             <button
@@ -1710,10 +2203,20 @@ const SplitCrewPane: React.FC<{
               role="tab"
               aria-selected={false}
               className="capy-side-tab"
-              title="切回 Captain Drive"
+              title="右滑抽屉快览 Captain Drive"
               onClick={() => onSwitchToBridgeTab('drive')}
             >
-              <span>Drive</span>
+              <span className="capy-side-tab-label">Drive</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={false}
+              className="capy-side-tab"
+              title="右滑抽屉快览产物画廊"
+              onClick={() => onSwitchToBridgeTab('artifacts')}
+            >
+              <span className="capy-side-tab-label">产物</span>
             </button>
           </div>
         </div>
@@ -1942,21 +2445,6 @@ const SplitCrewPane: React.FC<{
         </div>
       </header>
 
-      {actionBanner && (
-        <div className="capy-notice-banner">
-          <span>{actionBanner}</span>
-          <button
-            type="button"
-            className="capy-header-icon-btn"
-            style={{ width: 22, height: 22 }}
-            title="关闭"
-            onClick={() => setActionBanner(null)}
-          >
-            <IconClose size={11} />
-          </button>
-        </div>
-      )}
-
       <div className="capy-main-card-body">
         {splitCrewSubView === 'diff' && canShowDiffTab ? (
           <EmbeddedGitDiffView
@@ -1971,11 +2459,11 @@ const SplitCrewPane: React.FC<{
             }
             onDiffRefreshed={handleDiffRefreshed}
             onRebaseDispatched={(msg) => {
-              setActionBanner(msg);
+              showToast({ tone: 'success', message: msg });
               onSplitSubViewChange('chat');
             }}
             onDiscarded={(msg) => {
-              setActionBanner(msg);
+              showToast({ tone: 'info', message: msg });
               onSplitSubViewChange('chat');
             }}
           />
@@ -1984,8 +2472,7 @@ const SplitCrewPane: React.FC<{
             jam={splitCrewJam}
             captain={captain}
             crewList={crewList}
-            events={events}
-            delta={delta}
+            events={resolvedEvents}
             asks={splitCrewAsks}
             worktree={splitCrewWorktree}
             settings={settings}
@@ -1996,6 +2483,8 @@ const SplitCrewPane: React.FC<{
             onSelectCrew={onSelectCrew}
             onBackToCaptain={() => onSwitchToBridgeTab('overview')}
             onOpenBridge={(tab) => onSwitchToBridgeTab(tab ?? 'overview')}
+            onGenUiAction={onGenUiAction}
+            onPreviewImage={onPreviewImage}
             onOpenNeedsYou={onOpenNeedsYou}
             onOpenSettings={onOpenSettings}
             onReconnect={onReconnect}
@@ -2004,7 +2493,7 @@ const SplitCrewPane: React.FC<{
       </div>
     </aside>
   );
-};
+});
 
 /* ==========================================================================
    Embedded Git / Worktree Diff Viewer
@@ -2189,7 +2678,7 @@ export const EmbeddedGitDiffView: React.FC<{
       }}
     >
       {/* Toolbar */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0 }}>
+      <div className="capy-diff-toolbar">
         <span className="badge primary" style={{ fontFamily: 'var(--font-code)' }}>
           <IconBranch size={11} />
           <span style={{ marginLeft: 4 }}>{diff?.branch || worktree?.branch || 'HEAD'}</span>
@@ -2245,7 +2734,7 @@ export const EmbeddedGitDiffView: React.FC<{
         )}
 
         {worktree && worktree.status === 'active' && (
-          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="capy-diff-toolbar-actions">
             {/* Independent Review Gate Status Badge */}
             <span
               className={`badge capy-review-badge ${reviewMeta.className}`}
@@ -2440,7 +2929,8 @@ export const EmbeddedGitDiffView: React.FC<{
                     fontSize: 11.5,
                     padding: '2px 6px',
                     borderRadius: 4,
-                    background: 'rgba(0,0,0,0.08)',
+                    background: 'var(--bg-tertiary)',
+                    color: 'var(--fg-primary)',
                   }}
                 >
                   {file}
@@ -2519,8 +3009,30 @@ export const EmbeddedGitDiffView: React.FC<{
   );
 };
 
-const PatchViewer: React.FC<{ patch: string; mode: 'stacked' | 'split' }> = ({ patch, mode }) => {
-  const lines = (patch || '').split('\n');
+const MAX_INITIAL_PATCH_LINES = 1200;
+
+const PatchViewer: React.FC<{ patch: string; mode: 'stacked' | 'split' }> = React.memo(({ patch, mode }) => {
+  const [showFull, setShowFull] = useState(false);
+  useEffect(() => {
+    setShowFull(false);
+  }, [patch]);
+
+  const allLines = useMemo(() => (patch || '').split('\n'), [patch]);
+  const isTruncated = !showFull && allLines.length > MAX_INITIAL_PATCH_LINES;
+  const lines = isTruncated ? allLines.slice(0, MAX_INITIAL_PATCH_LINES) : allLines;
+  const remainingCount = allLines.length - lines.length;
+
+  const truncateBanner = isTruncated ? (
+    <div style={{ padding: '10px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderTop: '1px solid var(--border-secondary)', background: 'var(--bg-secondary)' }}>
+      <span style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
+        单文件 Diff 较长（共 {allLines.length} 行），当前仅渲染前 {MAX_INITIAL_PATCH_LINES} 行以保持流畅
+      </span>
+      <button type="button" className="btn sm" onClick={() => setShowFull(true)}>
+        展开剩余 {remainingCount} 行
+      </button>
+    </div>
+  ) : null;
+
   if (mode === 'stacked') {
     return (
       <div className="diff-stacked">
@@ -2539,6 +3051,7 @@ const PatchViewer: React.FC<{ patch: string; mode: 'stacked' | 'split' }> = ({ p
             </div>
           );
         })}
+        {truncateBanner}
       </div>
     );
   }
@@ -2562,21 +3075,24 @@ const PatchViewer: React.FC<{ patch: string; mode: 'stacked' | 'split' }> = ({ p
   }
 
   return (
-    <div className="diff-split">
-      <div style={{ borderRight: '1px solid var(--border-secondary)', minWidth: 0, overflowX: 'auto' }}>
-        {leftLines.map((l, i) => (
-          <div key={i} className={`diff-line ${l.cls}`}>
-            {l.text || ' '}
-          </div>
-        ))}
+    <div style={{ display: 'flex', flexDirection: 'column' }}>
+      <div className="diff-split">
+        <div style={{ borderRight: '1px solid var(--border-secondary)', minWidth: 0, overflowX: 'auto' }}>
+          {leftLines.map((l, i) => (
+            <div key={i} className={`diff-line ${l.cls}`}>
+              {l.text || ' '}
+            </div>
+          ))}
+        </div>
+        <div style={{ minWidth: 0, overflowX: 'auto' }}>
+          {rightLines.map((l, i) => (
+            <div key={i} className={`diff-line ${l.cls}`}>
+              {l.text || ' '}
+            </div>
+          ))}
+        </div>
       </div>
-      <div style={{ minWidth: 0, overflowX: 'auto' }}>
-        {rightLines.map((l, i) => (
-          <div key={i} className={`diff-line ${l.cls}`}>
-            {l.text || ' '}
-          </div>
-        ))}
-      </div>
+      {truncateBanner}
     </div>
   );
-};
+});

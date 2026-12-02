@@ -175,6 +175,11 @@ func (s *Store) readEventsLocked(jamID string, limit int) ([]EventRecord, error)
 	return readJSONLEvents(path, limit)
 }
 
+const (
+	jsonlTailThresholdBytes = 64 * 1024
+	jsonlTailMaxChunkBytes  = 4 * 1024 * 1024
+)
+
 func readJSONLEvents(path string, limit int) ([]EventRecord, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -184,6 +189,12 @@ func readJSONLEvents(path string, limit int) ([]EventRecord, error) {
 		return nil, fmt.Errorf("open session log %s: %w", path, err)
 	}
 	defer f.Close()
+
+	if limit > 0 {
+		if stat, statErr := f.Stat(); statErr == nil && stat.Size() > jsonlTailThresholdBytes {
+			return readJSONLEventsTail(f, stat.Size(), limit)
+		}
+	}
 
 	out := []EventRecord{}
 	reader := bufio.NewReaderSize(f, 64*1024)
@@ -210,6 +221,96 @@ func readJSONLEvents(path string, limit int) ([]EventRecord, error) {
 		return trimmed, nil
 	}
 	return out, nil
+}
+
+func readJSONLEventsTail(f *os.File, fileSize int64, limit int) ([]EventRecord, error) {
+	chunkSize := int64(jsonlTailThresholdBytes)
+	offset := fileSize
+	var carry []byte
+	revOut := make([]EventRecord, 0, limit)
+
+	parseCompleteBlock := func(block []byte) bool {
+		end := len(block)
+		for end > 0 {
+			nl := bytes.LastIndexByte(block[:end], '\n')
+			var rawLine []byte
+			if nl >= 0 {
+				rawLine = block[nl+1 : end]
+				end = nl
+			} else {
+				rawLine = block[:end]
+				end = 0
+			}
+			trimmed := bytes.TrimSpace(rawLine)
+			if len(trimmed) == 0 {
+				continue
+			}
+			var rec EventRecord
+			if err := json.Unmarshal(trimmed, &rec); err == nil {
+				revOut = append(revOut, rec)
+				if len(revOut) >= limit {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	for offset > 0 && len(revOut) < limit {
+		readSize := chunkSize
+		if readSize > offset {
+			readSize = offset
+		}
+		readStart := offset - readSize
+		buf := make([]byte, int(readSize)+len(carry))
+		n, err := f.ReadAt(buf[:readSize], readStart)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("read session log tail: %w", err)
+		}
+		if n == 0 {
+			break
+		}
+		if n < int(readSize) {
+			copy(buf[n:], carry)
+			buf = buf[:n+len(carry)]
+		} else if len(carry) > 0 {
+			copy(buf[readSize:], carry)
+		}
+
+		offset = readStart
+		if offset == 0 {
+			parseCompleteBlock(buf)
+			carry = nil
+			break
+		}
+
+		firstNL := bytes.IndexByte(buf, '\n')
+		if firstNL < 0 {
+			carry = buf
+			if chunkSize < jsonlTailMaxChunkBytes {
+				chunkSize *= 2
+			}
+			continue
+		}
+
+		complete := buf[firstNL+1:]
+		carry = append([]byte(nil), buf[:firstNL]...)
+		if parseCompleteBlock(complete) {
+			break
+		}
+		if chunkSize < jsonlTailMaxChunkBytes {
+			chunkSize *= 2
+		}
+	}
+
+	if len(revOut) < limit && len(carry) > 0 {
+		parseCompleteBlock(carry)
+	}
+
+	for i, j := 0, len(revOut)-1; i < j; i, j = i+1, j-1 {
+		revOut[i], revOut[j] = revOut[j], revOut[i]
+	}
+	return revOut, nil
 }
 
 // scanMaxSessionSeq scans sessions/*.jsonl so LatestSeq remains monotonically increasing

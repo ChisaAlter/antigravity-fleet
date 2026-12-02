@@ -416,10 +416,15 @@ type captainWakeBuffer struct {
 // per-jam serial prompt queues with honest queue/interrupt delivery and controllable pending queues,
 // Captain & isolated Crew MCP injection, Drive hot-reload, skills catalog injection,
 // debounced/person-aware wakeups, idle crew hibernation, and clean shutdown with persistence drain.
+type inFlightTurnCancel struct {
+	cancel context.CancelFunc
+}
+
 type ACPManager struct {
 	store   *store.Store
 	factory ClientFactory
 	bus     serverBus
+	piHost  *piagent.Host
 
 	// Tunable timings (overridable in unit tests for deterministic fast verification).
 	wakeDebounceNormal            time.Duration
@@ -431,6 +436,7 @@ type ACPManager struct {
 	mu                   sync.Mutex
 	sessions             map[string]*jamSession
 	ensuring             map[string]*ensureCall
+	turnCancels          map[string]*inFlightTurnCancel
 	queues               map[string]*jamQueue
 	permissions          map[string]*pendingPermission
 	wakeSeen             map[string]struct{}
@@ -450,6 +456,7 @@ func newACPManager(st *store.Store, factory ClientFactory, bus serverBus) *ACPMa
 		store:                         st,
 		factory:                       factory,
 		bus:                           bus,
+		piHost:                        piagent.NewHost(),
 		wakeDebounceNormal:            defaultWakeDebounce,
 		wakeDebounceUrgent:            defaultUrgentWakeDelay,
 		personActiveGrace:             defaultPersonActiveGrace,
@@ -457,6 +464,7 @@ func newACPManager(st *store.Store, factory ClientFactory, bus serverBus) *ACPMa
 		lightweightIdleHibernateAfter: lightweightCrewIdleHibernate,
 		sessions:                      make(map[string]*jamSession),
 		ensuring:                      make(map[string]*ensureCall),
+		turnCancels:                   make(map[string]*inFlightTurnCancel),
 		queues:                        make(map[string]*jamQueue),
 		permissions:                   make(map[string]*pendingPermission),
 		wakeSeen:                      make(map[string]struct{}),
@@ -464,6 +472,34 @@ func newACPManager(st *store.Store, factory ClientFactory, bus serverBus) *ACPMa
 		lastUserSendAt:                make(map[string]time.Time),
 		rehydrateNextSession:          make(map[string]bool),
 	}
+}
+
+func (m *ACPManager) WarmPiHostIfNeeded() {
+	if m == nil || m.piHost == nil || m.store == nil || m.isShuttingDown() {
+		return
+	}
+	if !piagent.DetectPiHostRuntime().Available {
+		return
+	}
+	settings := m.store.GetSettings()
+	hasEnabledCustom := false
+	for _, cm := range settings.CustomModels {
+		if cm.Enabled {
+			hasEnabledCustom = true
+			break
+		}
+	}
+	if !hasEnabledCustom {
+		return
+	}
+	go func() {
+		if m.isShuttingDown() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = m.piHost.EnsureRunning(ctx)
+	}()
 }
 
 func (m *ACPManager) getWakeDebounce(urgent bool) time.Duration {
@@ -1142,6 +1178,20 @@ func extractPromptPlainText(req PromptRequest) string {
 	return ""
 }
 
+func (m *ACPManager) settleAbortedTurn(jamID string, req PromptRequest) {
+	finalJam, _ := m.store.UpdateJam(jamID, func(j *store.Jam) {
+		if j.Status == store.JamStatusWorking || j.Status == store.JamStatusWaiting {
+			j.Status = store.JamStatusIdle
+		}
+		j.FinalState = "aborted"
+		j.ActiveRunStartedAt = ""
+		j.UpdatedAt = nowISO()
+	})
+	m.emitJamAndCardPatch(finalJam)
+	m.syncTaskbar()
+	m.notifyCrewTurnEnded(jamID, "aborted", "", req)
+}
+
 func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 	jam, ok := m.store.GetJam(jamID)
 	if !ok {
@@ -1169,23 +1219,32 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		}
 	}
 
-	sess, err := m.ensureSession(context.Background(), jam)
+	turnCtx, turnCancel := context.WithCancel(context.Background())
+	tc := &inFlightTurnCancel{cancel: turnCancel}
+	m.mu.Lock()
+	if m.turnCancels == nil {
+		m.turnCancels = make(map[string]*inFlightTurnCancel)
+	}
+	m.turnCancels[jamID] = tc
+	m.mu.Unlock()
+	defer func() {
+		turnCancel()
+		m.mu.Lock()
+		if m.turnCancels[jamID] == tc {
+			delete(m.turnCancels, jamID)
+		}
+		m.mu.Unlock()
+	}()
+
+	sess, err := m.ensureSession(turnCtx, jam)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
 			// Cancelled while connecting/starting session — settle cleanly as aborted without error noise.
-			finalJam, _ := m.store.UpdateJam(jamID, func(j *store.Jam) {
-				if j.Status == store.JamStatusWorking || j.Status == store.JamStatusWaiting {
-					j.Status = store.JamStatusIdle
-				}
-				j.FinalState = "aborted"
-				j.ActiveRunStartedAt = ""
-				j.UpdatedAt = nowISO()
-			})
-			m.emitJamAndCardPatch(finalJam)
-			m.syncTaskbar()
+			m.settleAbortedTurn(jamID, req)
 			return nil
 		}
 		m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_START_FAILED", err)
+		m.notifyCrewTurnEnded(jamID, "error", compactSummary(err.Error(), 180), req)
 		return err
 	}
 
@@ -1195,8 +1254,13 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		jam = latest
 	}
 
-	if err := m.syncSessionConfigs(context.Background(), sess, &jam); err != nil {
+	if err := m.syncSessionConfigs(turnCtx, sess, &jam); err != nil {
+		if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
+			m.settleAbortedTurn(jamID, req)
+			return nil
+		}
 		m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_CONFIG_FAILED", err)
+		m.notifyCrewTurnEnded(jamID, "error", compactSummary(err.Error(), 180), req)
 		return err
 	}
 
@@ -1204,7 +1268,10 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 	copy(blocks, req.Blocks)
 	if len(blocks) == 0 {
 		if strings.TrimSpace(req.Text) == "" {
-			return errors.New("prompt 内容不能为空")
+			emptyErr := errors.New("prompt 内容不能为空")
+			m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_PROMPT_ERROR", emptyErr)
+			m.notifyCrewTurnEnded(jamID, "error", emptyErr.Error(), req)
+			return emptyErr
 		}
 		blocks = []acp.ContentBlock{{Type: "text", Text: req.Text}}
 	}
@@ -1218,21 +1285,27 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		blocks = prependTextBlock(blocks, rehydrateText)
 	}
 
-	turnCtx, cancel := context.WithCancel(context.Background())
 	turn := &turnState{
 		runID:      "run_" + randomHexID(8),
 		jamID:      jamID,
 		isAutoWake: req.IsAutoWake,
 		startedAt:  time.Now(),
-		cancel:     cancel,
+		cancel:     turnCancel,
 		steps:      make(map[string]*toolStepState),
 	}
 
 	sess.mu.Lock()
+	if turnCtx.Err() != nil {
+		sess.mu.Unlock()
+		m.settleAbortedTurn(jamID, req)
+		return nil
+	}
 	if sess.closed {
 		sess.mu.Unlock()
-		cancel()
-		return errors.New("ACP 会话已关闭")
+		closedErr := errors.New("ACP 会话已关闭")
+		m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_SESSION_CLOSED", closedErr)
+		m.notifyCrewTurnEnded(jamID, "error", closedErr.Error(), req)
+		return closedErr
 	}
 	sess.turnGen++
 	turn.gen = sess.turnGen
@@ -1267,7 +1340,7 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		sess.activeTurn = nil
 	}
 	sess.mu.Unlock()
-	cancel()
+	turnCancel()
 
 	durationMs := time.Since(turn.startedAt).Milliseconds()
 	latestJam, exists := m.store.GetJam(jamID)
@@ -1293,18 +1366,12 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 			})
 			m.emitJamAndCardPatch(finalJam)
 			m.syncTaskbar()
-			if finalJam.Role == store.RoleCrew && finalJam.CaptainID != "" {
-				m.handleCrewTurnCompleted(finalJam, "aborted", partialSummary, req)
-			}
+			m.notifyCrewTurnEnded(jamID, "aborted", partialSummary, req)
 			return nil
 		}
 
 		m.handleAuthOrTurnFailureForTurn(jamID, turn, "ACP_PROMPT_ERROR", promptErr)
-		if latestJam.Role == store.RoleCrew && latestJam.CaptainID != "" {
-			if failedJam, ok := m.store.GetJam(jamID); ok {
-				m.handleCrewTurnCompleted(failedJam, "error", compactSummary(promptErr.Error(), 180), req)
-			}
-		}
+		m.notifyCrewTurnEnded(jamID, "error", compactSummary(promptErr.Error(), 180), req)
 		return promptErr
 	}
 
@@ -1367,12 +1434,12 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 	m.emitJamAndCardPatch(finalJam)
 	m.syncTaskbar()
 
-	if finalJam.Role == store.RoleCrew && finalJam.CaptainID != "" {
+	if finalJam.Role == store.RoleCrew {
 		outcome := "completed"
 		if finalState == "aborted" {
 			outcome = "aborted"
 		}
-		m.handleCrewTurnCompleted(finalJam, outcome, summary, req)
+		m.notifyCrewTurnEnded(jamID, outcome, summary, req)
 	}
 
 	// Auto-compact check: if usage crossed AutoCompactAt during this turn (and this wasn't already /compact),
@@ -1604,6 +1671,20 @@ func (m *ACPManager) IsJamBusy(jamID string) bool {
 		}
 	}
 	return false
+}
+
+func (m *ACPManager) notifyCrewTurnEnded(jamID, outcome, summary string, req PromptRequest) {
+	if m == nil || m.store == nil {
+		return
+	}
+	latest, ok := m.store.GetJam(jamID)
+	if !ok || latest.Role != store.RoleCrew {
+		return
+	}
+	if strings.TrimSpace(latest.CaptainID) == "" && strings.TrimSpace(latest.ReviewTargetWorktreeID) == "" {
+		return
+	}
+	m.handleCrewTurnCompleted(latest, outcome, summary, req)
 }
 
 func (m *ACPManager) handleCrewTurnCompleted(crew store.Jam, outcome, summary string, _ PromptRequest) {
@@ -1948,10 +2029,15 @@ func isCodeDigit(b byte) bool {
 func (m *ACPManager) CancelTurn(jamID string) bool {
 	m.mu.Lock()
 	ens := m.ensuring[jamID]
+	tc := m.turnCancels[jamID]
 	sess := m.sessions[jamID]
 	m.mu.Unlock()
 
 	cancelledConnect := false
+	if tc != nil && tc.cancel != nil {
+		tc.cancel()
+		cancelledConnect = true
+	}
 	if ens != nil && ens.cancel != nil {
 		ens.cancel()
 		cancelledConnect = true
@@ -2061,6 +2147,84 @@ func (m *ACPManager) InvalidateSessionsForEngine(engineKey string) {
 	for _, jamID := range affected {
 		m.InvalidateSession(jamID)
 	}
+}
+
+// ReleaseWorktreeSessions stops queued/in-flight turns and closes active ACP/Pi
+// sessions for all Jams bound to wt or operating inside wt.WtPath so Windows can
+// remove the worktree directory without file-lock errors.
+func (m *ACPManager) ReleaseWorktreeSessions(wt store.WorktreeRecord) {
+	if m == nil {
+		return
+	}
+	wtID := strings.TrimSpace(wt.ID)
+	wtPath := strings.TrimSpace(wt.WtPath)
+
+	seen := make(map[string]struct{})
+	var targetJamIDs []string
+	addID := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		targetJamIDs = append(targetJamIDs, id)
+	}
+
+	addID(wt.JamID)
+	addID(wt.ReviewCrewID)
+
+	if m.store != nil {
+		for _, j := range m.store.ListJams() {
+			if (wtID != "" && (strings.TrimSpace(j.WorktreeID) == wtID || strings.TrimSpace(j.ReviewTargetWorktreeID) == wtID)) ||
+				isSameOrSubPath(wtPath, j.WorkspacePath) {
+				addID(j.ID)
+			}
+		}
+	}
+
+	type sessionEntry struct {
+		jamID string
+		sess  *jamSession
+	}
+	m.mu.Lock()
+	sessionEntries := make([]sessionEntry, 0, len(m.sessions))
+	for jamID, sess := range m.sessions {
+		if sess != nil {
+			sessionEntries = append(sessionEntries, sessionEntry{jamID: jamID, sess: sess})
+		}
+	}
+	m.mu.Unlock()
+
+	for _, entry := range sessionEntries {
+		if !entry.sess.isClosed() && isSameOrSubPath(wtPath, entry.sess.cwd) {
+			addID(entry.jamID)
+		}
+	}
+
+	for _, id := range targetJamIDs {
+		m.StopJam(id)
+		m.InvalidateSession(id)
+	}
+}
+
+func isSameOrSubPath(root, target string) bool {
+	trimmedRoot := strings.TrimSpace(root)
+	trimmedTarget := strings.TrimSpace(target)
+	if trimmedRoot == "" || trimmedTarget == "" {
+		return false
+	}
+	if isPathInside(trimmedRoot, trimmedTarget) {
+		return true
+	}
+	realRoot, err1 := filepath.EvalSymlinks(trimmedRoot)
+	realTarget, err2 := filepath.EvalSymlinks(trimmedTarget)
+	if err1 == nil && err2 == nil {
+		return isPathInside(realRoot, realTarget)
+	}
+	return false
 }
 
 // SetConfig updates a jam's ACP config option (mode, model, thought_level) and,
@@ -2267,6 +2431,11 @@ func (m *ACPManager) Shutdown() {
 	for _, ens := range m.ensuring {
 		ensCalls = append(ensCalls, ens)
 	}
+	turnCancels := make([]*inFlightTurnCancel, 0, len(m.turnCancels))
+	for id, tc := range m.turnCancels {
+		turnCancels = append(turnCancels, tc)
+		delete(m.turnCancels, id)
+	}
 	perms := make([]*pendingPermission, 0, len(m.permissions))
 	for id, p := range m.permissions {
 		perms = append(perms, p)
@@ -2278,7 +2447,12 @@ func (m *ACPManager) Shutdown() {
 	}
 	m.mu.Unlock()
 
-	// 1. Stop accepting or starting queued items & cancel any in-flight session connects.
+	// 1. Stop accepting or starting queued items & cancel any in-flight turns / session connects.
+	for _, tc := range turnCancels {
+		if tc != nil && tc.cancel != nil {
+			tc.cancel()
+		}
+	}
 	for _, ens := range ensCalls {
 		if ens != nil && ens.cancel != nil {
 			ens.cancel()
@@ -2317,7 +2491,7 @@ func (m *ACPManager) Shutdown() {
 	case <-time.After(shutdownDrainTimeout):
 	}
 
-	// 5. Close all sessions cleanly (CloseSession + Close).
+	// 5. Close all active sessions concurrently so parallel shutdown fits within host drain budget.
 	m.mu.Lock()
 	remaining := make([]*jamSession, 0, len(m.sessions))
 	for id, s := range m.sessions {
@@ -2327,15 +2501,25 @@ func (m *ACPManager) Shutdown() {
 	m.mu.Unlock()
 
 	seen := make(map[*jamSession]bool, len(sessions)+len(remaining))
+	var closeWG sync.WaitGroup
 	for _, s := range append(sessions, remaining...) {
 		if s == nil || seen[s] {
 			continue
 		}
 		seen[s] = true
-		s.closeWithSessionClose()
+		closeWG.Add(1)
+		go func(sess *jamSession) {
+			defer closeWG.Done()
+			sess.closeWithSessionClose()
+		}(s)
+	}
+	closeWG.Wait()
+
+	if m.piHost != nil {
+		_ = m.piHost.Close()
 	}
 
-	// 6. Zero-zombie sweep in store: ensure no jam stays stuck in working.
+	// 6. Zero-zombie sweep in store: ensure no jam stays stuck in working and no worktree review stays stuck running.
 	for _, j := range m.store.ListJams() {
 		if j.Status == store.JamStatusWorking || len(j.PendingQueue) > 0 {
 			_, _ = m.store.UpdateJam(j.ID, func(cur *store.Jam) {
@@ -2347,24 +2531,62 @@ func (m *ACPManager) Shutdown() {
 			})
 		}
 	}
+	for _, wt := range m.store.ListWorktrees() {
+		if wt.ReviewStatus == store.WorktreeReviewRunning {
+			_, _ = m.store.UpdateWorktreeReview(wt.ID, store.WorktreeReviewNone, "", "服务退出时独立审查中断，请重新发起审查")
+		}
+	}
 	m.syncTaskbar()
+}
+
+func (m *ACPManager) resetRunningWorktreeReview(wtID, expectedCrewID, reason string) (store.WorktreeRecord, bool) {
+	id := strings.TrimSpace(wtID)
+	if id == "" || m == nil || m.store == nil {
+		return store.WorktreeRecord{}, false
+	}
+	wt, ok := m.store.GetWorktree(id)
+	if !ok || wt.ReviewStatus != store.WorktreeReviewRunning {
+		return store.WorktreeRecord{}, false
+	}
+	curCrew := strings.TrimSpace(wt.ReviewCrewID)
+	expCrew := strings.TrimSpace(expectedCrewID)
+	if expCrew != "" && curCrew != "" && curCrew != expCrew {
+		return store.WorktreeRecord{}, false
+	}
+	updated, err := m.store.UpdateWorktreeReview(id, store.WorktreeReviewNone, "", compactSummary(reason, 240))
+	if err != nil {
+		return store.WorktreeRecord{}, false
+	}
+	return updated, true
 }
 
 func (m *ACPManager) finalizeWorktreeReviewIfNeeded(crew store.Jam, outcome, summary string) {
 	wtID := strings.TrimSpace(crew.ReviewTargetWorktreeID)
-	if wtID == "" || outcome == "aborted" {
+	if wtID == "" {
 		return
 	}
 	wt, ok := m.store.GetWorktree(wtID)
 	if !ok {
 		return
 	}
+	// Ownership check: stale/superseded reviewer turns must never overwrite a newer active or finalized review.
+	if curCrew := strings.TrimSpace(wt.ReviewCrewID); curCrew != "" && curCrew != crew.ID {
+		return
+	}
 	// Preserve explicit final verdict already set by report_to_captain(reviewVerdict=...).
 	if wt.ReviewStatus == store.WorktreeReviewPassed || wt.ReviewStatus == store.WorktreeReviewIssues {
 		return
 	}
+	if outcome == "aborted" {
+		if updatedWT, reset := m.resetRunningWorktreeReview(wtID, crew.ID, "独立审查已手动中止，请重新发起审查"); reset && m.bus != nil {
+			m.bus.BroadcastStatePatch(store.StatePatch{
+				Worktrees: []store.WorktreeRecord{updatedWT},
+			})
+		}
+		return
+	}
 
-	verdict := store.WorktreeReviewPassed
+	verdict := store.WorktreeReviewIssues
 	revSummary := strings.TrimSpace(summary)
 	if outcome == "error" {
 		verdict = store.WorktreeReviewIssues
@@ -2374,13 +2596,18 @@ func (m *ACPManager) finalizeWorktreeReviewIfNeeded(crew store.Jam, outcome, sum
 			revSummary = "独立审查执行异常：" + revSummary
 		}
 	} else {
-		fullText := m.latestAssistantText(crew.ID)
-		verdict = inferReviewVerdict(fullText, summary)
-		if revSummary == "" {
-			if verdict == store.WorktreeReviewPassed {
-				revSummary = "独立审查通过"
-			} else {
-				revSummary = "独立审查发现待修复问题"
+		fullText := strings.TrimSpace(m.latestAssistantText(crew.ID))
+		if fullText == "" && revSummary == "" {
+			verdict = store.WorktreeReviewIssues
+			revSummary = "独立审查未输出有效结论（空响应），已阻断自动放行"
+		} else {
+			verdict = inferReviewVerdict(fullText, revSummary)
+			if revSummary == "" {
+				if verdict == store.WorktreeReviewPassed {
+					revSummary = "独立审查通过"
+				} else {
+					revSummary = "独立审查发现待修复问题"
+				}
 			}
 		}
 	}
@@ -2403,10 +2630,9 @@ func (m *ACPManager) latestAssistantText(jamID string) string {
 			continue
 		}
 		if pm, ok := events[i].Payload.(map[string]any); ok {
-			if txt := strings.TrimSpace(extractAssistantPayloadSummary(pm)); txt != "" {
-				return txt
-			}
+			return strings.TrimSpace(extractAssistantPayloadSummary(pm))
 		}
+		return ""
 	}
 	return ""
 }
@@ -2417,7 +2643,7 @@ func inferReviewVerdict(fullText, summary string) string {
 		combined = strings.TrimSpace(summary)
 	}
 	if combined == "" {
-		return store.WorktreeReviewPassed
+		return store.WorktreeReviewIssues
 	}
 
 	upper := strings.ToUpper(combined)
@@ -2696,8 +2922,9 @@ func (m *ACPManager) createClientForJam(jam store.Jam, opts acp.ClientOptions) (
 			ModelID:          cm.ModelID,
 			ContextWindow:    cm.ContextWindow,
 			SupportsThinking: cm.SupportsThinking,
+			SessionsDir:      filepath.Join(m.store.DataDir(), "pi-sessions"),
 		}
-		return piagent.NewClient(cfg, opts), nil
+		return piagent.NewClientWithHost(cfg, opts, m.piHost), nil
 	}
 	return m.factory.NewClient(opts)
 }
@@ -2890,9 +3117,12 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 	}
 
 	m.mu.Lock()
-	if m.shutting {
+	if m.shutting || ctx.Err() != nil {
 		m.mu.Unlock()
 		sess.closeWithSessionClose()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, errors.New("服务正在关闭")
 	}
 	m.sessions[jam.ID] = sess
@@ -3251,7 +3481,23 @@ func (m *ACPManager) buildSessionSystemPromptAppend(jam store.Jam, effectiveCwd 
 		sb.WriteString(fmt.Sprintf("- 工作目录：`%s`\n", cw))
 	}
 	sb.WriteString("- 当前为独立全功能编码与对话会话，完整保留官方 `/boost`、`/swarm` 及全部 `pstack` 技能与原生工具能力，可直接按用户需求调研代码、编辑文件、执行命令与实证验证。\n")
+	appendGenUIGuidanceSection(&sb, false)
 	return sb.String()
+}
+
+func appendGenUIGuidanceSection(sb *strings.Builder, isCaptain bool) {
+	sb.WriteString("\n---\n### 生成式 UI 与高信噪比输出契约\n")
+	sb.WriteString("- **克制优先**：日常问答、简短结论、单条状态更新一律使用精炼纯文本 / Markdown，**严禁为了形式感强行套 UI 卡片**。\n")
+	sb.WriteString("- **OpenUI（```` ```openui ````）**：仅用于 KPI 指标、状态清单、方案对比决策、动态表单与图表/表格。\n")
+	sb.WriteString("  - 核心语法：首行写 `root = Card([...])` 利好流式渐进渲染；每行 `id = Comp(posArg1, ...)`；**严格位置参数（严禁 `key: val` 冒号命名参数）**；所有非 `root` 变量必须被引用否则静默丢弃；按钮动作用 `@ToAssistant(msg, ctx?)`、`@OpenUrl(url)`、`Action([...])`，支持 `$var` 双向绑定；`Form(name, buttons, fields?)` 第 2 参必传 `Buttons(...)`（表单外可点击选项用 `Buttons`，不用裸 `OptionCards`/`Chips`）。\n")
+	sb.WriteString("  - 常用组件：`Card`、`CardHeader`、`TextContent`、`Callout`、`OverviewCardBlock`/`OverviewCardItem`/`MetricIndicatorInline`、`ContextCardBlock`/`ContextCardItem`、`Table`/`Col`、`BarChart`/`LineChart`/`PieChart`/`Series`、`ListBlock`/`ListItem`、`FollowUpBlock`/`FollowUpItem`、`Tabs`/`TabItem`、`Form`/`FormControl`/`Input`/`Select`/`SwitchGroup`、`Buttons`/`Button`/`Icon`。\n")
+	sb.WriteString("- **Mermaid（```` ```mermaid ````）**：用于架构图、时序图、状态机、ER 与依赖图；含括号或特殊字符的节点标签加双引号（`id[\"Label (Info)\"]`）。\n")
+	sb.WriteString("- **HTML 挂件与落盘页面**：轻量交互用 ```` ```widget ````；长篇自包含报告（零外部 CDN、可用 `--primary`/`--background`/`--card`/`--foreground` 等主题变量）保存 `.html` 后在正文独立成行写 `<agent-embed src=\"文件路径\"></agent-embed>`。\n")
+	if isCaptain {
+		sb.WriteString("- **按需详查**：需要完整组件位置签名或长篇 HTML 模板时，可在 `dispatch_crew` 任务中要求船员按需阅读 `skills/genui/SKILL.md` 与 `skills/make-a-page/SKILL.md`（船长自身不直接调 `read_file`）。\n")
+	} else {
+		sb.WriteString("- **按需详查**：需要完整组件位置签名、复杂表单或 HTML 模板时，按需 `read_file` 阅读 `skills/genui/SKILL.md` 与 `skills/make-a-page/SKILL.md`。\n")
+	}
 }
 
 func (m *ACPManager) appendSkillsCatalogSection(sb *strings.Builder, captainID string, isCaptain bool, includePotetoQuickRef bool) {
@@ -3477,6 +3723,7 @@ func (m *ACPManager) buildCaptainSystemPromptAppend(jam store.Jam, capMeta store
 	}
 
 	m.appendSkillsCatalogSection(&sb, jam.ID, true, policy.Enabled)
+	appendGenUIGuidanceSection(&sb, true)
 
 	sb.WriteString("\n---\n### 最高优先级铁律重申\n")
 	sb.WriteString("- 船长**严禁**亲自调用 `run_command` / `read_file` / `list_dir` / `find_by_name` / `grep_search` / `write_file` / `edit_file` 去找项目、看目录、读代码或改文件。\n")
@@ -3522,7 +3769,8 @@ func (m *ACPManager) buildCrewSystemPromptAppend(jam store.Jam, capMeta store.Ca
 		sb.WriteString("- **内置 `crew` MCP 工具（优先使用，免跨目录权限弹窗）**：\n")
 		sb.WriteString("  - `report_to_captain`（`mcp_crew_report_to_captain`）：直接将结构化交付报告写入船长 Drive 的 `reports/" + jam.Code + ".md` 并回报进展/完工；\n")
 		sb.WriteString("  - `issue_read`（`mcp_crew_issue_read`）与 `issue_update`（`mcp_crew_issue_update`）：读取或更新自身关联任务（`TSK-N`）的状态与进展评论；\n")
-		sb.WriteString("  - `clarify_questions`（`mcp_crew_clarify_questions`）：遇到必须由人拍板的业务/产品歧义时发起结构化澄清提问。\n")
+		sb.WriteString("  - `clarify_questions`（`mcp_crew_clarify_questions`）：遇到必须由人拍板的业务/产品歧义时发起结构化澄清提问；\n")
+		sb.WriteString("  - `worktree_diff`（`mcp_crew_worktree_diff`）与 `git_inspect`（`mcp_crew_git_inspect`）：只读查看关联 Worktree 或仓库的完整变更 Diff、Git 状态、提交历史与指定提交详情（在 `plan` 只读模式下同样可用）。\n")
 		sb.WriteString(fmt.Sprintf("- **完工交付要求**：优先通过 `report_to_captain` 提交完整交付报告（也可落盘至 `%s`，包含改动清单、核心实现摘要、实测验证命令与结果、未决风险），并在最终回复中给出简明中文结论。\n", reportPath))
 	}
 	sb.WriteString("- 严格遵守 Brief 划定的范围与文件所有权，不做未授权扩散；遇阻塞立即明确回报。\n")
@@ -3562,7 +3810,8 @@ func (m *ACPManager) buildCrewSystemPromptAppend(jam store.Jam, capMeta store.Ca
 		if remoteSSH {
 			sb.WriteString("- **明确审查结论**：请在最终回复正文开头显式标注 `[VERDICT: PASSED]`（审查通过、无阻塞问题）或 `[VERDICT: ISSUES]`（发现问题并附文件、行号与复现依据）。\n")
 		} else {
-			sb.WriteString("- **明确审查结论**：调用 `report_to_captain` 时请传入 `reviewVerdict`（`\"passed\"` 或 `\"issues\"`），并在报告与最终回复中显式标注 `[VERDICT: PASSED]` 或 `[VERDICT: ISSUES]`。\n")
+			sb.WriteString("- **只读取证工具（尤其在 `plan` 只读模式下）**：`plan` 模式已禁用 `bash`/`write`/`edit`，请优先调用内置只读 MCP 工具 `worktree_diff`（`mcp_crew_worktree_diff`）查看完整变更 Diff，并调用 `git_inspect`（`mcp_crew_git_inspect`，支持 `action=\"status\"|\"log\"|\"diff\"|\"show\"`）查看 Git 状态与提交历史，再结合 `read`/`grep`/`find`/`ls`（或 `read_file`）只读文件工具审查代码。\n")
+			sb.WriteString("- **明确审查结论**：审查完成后请调用 `report_to_captain(state=\"final\", reviewVerdict=\"passed\"|\"issues\", summary=..., reportMarkdown=...)` 回传结构化结论，并在报告与最终回复中显式标注 `[VERDICT: PASSED]` 或 `[VERDICT: ISSUES]`。\n")
 		}
 	}
 
@@ -4808,6 +5057,8 @@ var builtInCrewMCPTools = map[string]struct{}{
 	"issue_read":        {},
 	"issue_update":      {},
 	"clarify_questions": {},
+	"worktree_diff":     {},
+	"git_inspect":       {},
 }
 
 var builtInCrewMCPPrefixes = []string{

@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { bridge } from '../bridge';
 import {
   DotMatrix3x3,
@@ -7,6 +8,7 @@ import {
   IconCheck,
   IconChevDown,
   IconChevRight,
+  IconClose,
   IconCode,
   IconCopy,
   IconExpand,
@@ -15,6 +17,69 @@ import {
   IconSearch,
   IconSparkles,
 } from './Icons';
+
+// ============================================================================
+// Unified Safe Host Actions & Bounded In-Memory State Cache
+// ============================================================================
+
+export type GenUiBridgeTab = 'overview' | 'tasks' | 'drive' | 'artifacts';
+
+export type GenUiHostAction =
+  | {
+      type: 'fill_prompt';
+      text: string;
+      source?: string;
+      context?: unknown;
+    }
+  | {
+      type: 'send_prompt';
+      text: string;
+      requireConfirm?: boolean;
+      source?: string;
+      context?: unknown;
+    }
+  | {
+      type: 'open_file';
+      path: string;
+      line?: number;
+    }
+  | {
+      type: 'focus_crew';
+      crewId?: string;
+      crewCode?: string;
+      openDiff?: boolean;
+    }
+  | {
+      type: 'open_bridge_tab';
+      tab: GenUiBridgeTab;
+    }
+  | {
+      type: 'copy';
+      text: string;
+    };
+
+const GENUI_STATE_CACHE = new Map<string, unknown>();
+const MAX_GENUI_STATE_CACHE = 400;
+
+export function getGenUiCachedState<T>(key: string | undefined, fallback: T): T {
+  if (!key) return fallback;
+  if (!GENUI_STATE_CACHE.has(key)) return fallback;
+  const val = GENUI_STATE_CACHE.get(key) as T;
+  GENUI_STATE_CACHE.delete(key);
+  GENUI_STATE_CACHE.set(key, val);
+  return val;
+}
+
+export function setGenUiCachedState<T>(key: string | undefined, value: T): void {
+  if (!key) return;
+  if (GENUI_STATE_CACHE.has(key)) {
+    GENUI_STATE_CACHE.delete(key);
+  } else if (GENUI_STATE_CACHE.size >= MAX_GENUI_STATE_CACHE) {
+    const oldest = GENUI_STATE_CACHE.keys().next().value;
+    if (oldest !== undefined) GENUI_STATE_CACHE.delete(oldest);
+  }
+  GENUI_STATE_CACHE.set(key, value);
+}
 
 // ============================================================================
 // Shared Helpers
@@ -44,6 +109,36 @@ function fallbackCopy(text: string): boolean {
   } catch {
     return false;
   }
+}
+
+function sanitizeDownloadFilename(rawName: string, fallbackName: string): string {
+  const base = rawName
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .pop()
+    // eslint-disable-next-line no-control-regex
+    ?.replace(/[\u0000-\u001F\u007F<>:"|?*]/g, '_')
+    .trim();
+  if (!base || base === '.' || base === '..') return fallbackName;
+  return base.slice(0, 120);
+}
+
+function triggerBrowserDownload(
+  filename: string,
+  content: string,
+  mimeType = 'text/plain;charset=utf-8',
+): void {
+  if (typeof document === 'undefined') return;
+  const safeName = sanitizeDownloadFilename(filename, 'export.txt');
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = safeName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1200);
 }
 
 function asString(v: unknown): string {
@@ -76,6 +171,75 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+const SAFE_HTTP_URL_RE = /^https?:\/\/\S+$/i;
+
+function isSafeHttpUrl(raw: string): boolean {
+  if (!SAFE_HTTP_URL_RE.test(raw.trim())) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function resolvePathAgainstBase(rawPath: string, baseDir?: string): string {
+  const cleaned = rawPath.trim();
+  if (!cleaned) return '';
+  if (/^file:\/\//i.test(cleaned)) {
+    const withoutScheme = cleaned.replace(/^file:\/\//i, '').split('#')[0];
+    let decoded = withoutScheme;
+    try {
+      decoded = decodeURIComponent(withoutScheme);
+    } catch {
+      // keep raw
+    }
+    return /^\/[A-Za-z]:/.test(decoded)
+      ? decoded.slice(1).replace(/\//g, '\\')
+      : /^[A-Za-z]:/.test(decoded)
+        ? decoded.replace(/\//g, '\\')
+        : decoded;
+  }
+  if (/^[A-Za-z]:[\\/]|^\/|^\\\\/.test(cleaned) || !baseDir?.trim()) {
+    return cleaned;
+  }
+  const rel = cleaned.replace(/^\.[\\/]+/, '');
+  const normBase = baseDir.trim().replace(/[\\/]+$/, '');
+  const sep = normBase.includes('\\') && !normBase.startsWith('/') ? '\\' : '/';
+  return `${normBase}${sep}${sep === '\\' ? rel.replace(/\//g, '\\') : rel.replace(/\\/g, '/')}`;
+}
+
+function emitHostActionFallback(action: GenUiHostAction): void {
+  switch (action.type) {
+    case 'copy':
+      void copyPlainText(action.text);
+      break;
+    case 'fill_prompt':
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('captain-insert-prompt', {
+            detail: { text: action.text, focus: true },
+          }),
+        );
+      }
+      break;
+    case 'open_file': {
+      const target = action.path.trim();
+      if (!target) break;
+      const slashPath = target.replace(/\\/g, '/');
+      const uri = /^file:\/\//i.test(slashPath)
+        ? slashPath
+        : slashPath.startsWith('/')
+          ? `file://${slashPath}`
+          : `file:///${slashPath}`;
+      void bridge.openFileInHost(action.line ? `${uri}#L${action.line}` : uri);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 type SemanticTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral';
 
 function normalizeStatusTone(raw: unknown): SemanticTone {
@@ -101,7 +265,10 @@ function normalizeStatusTone(raw: unknown): SemanticTone {
   ) {
     return 'warning';
   }
-  if (/^(running|active|in_progress|in-progress|working|info|building)$/.test(s) || /进行中|运行中|执行中|处理中/.test(s)) {
+  if (
+    /^(running|active|in_progress|in-progress|working|info|building)$/.test(s) ||
+    /进行中|运行中|执行中|处理中/.test(s)
+  ) {
     return 'info';
   }
   return 'neutral';
@@ -164,6 +331,146 @@ const CopyButton: React.FC<{ text: string; label?: string }> = ({ text, label = 
 };
 
 // ============================================================================
+// Structured Action Descriptor Normalization (for comparison / action-bar)
+// ============================================================================
+
+interface ParsedGenUiActionItem {
+  label: string;
+  variant: 'primary' | 'secondary' | 'danger';
+  hostAction?: GenUiHostAction;
+  externalUrl?: string;
+}
+
+function parseGenUiActionItem(
+  raw: unknown,
+  fallbackLabel = '执行操作',
+): ParsedGenUiActionItem | null {
+  if (typeof raw === 'string') {
+    const clean = raw.trim();
+    if (!clean) return null;
+    return {
+      label: clean.length > 26 ? `${clean.slice(0, 25)}…` : clean,
+      variant: 'secondary',
+      hostAction: { type: 'fill_prompt', text: clean, source: 'action-bar' },
+    };
+  }
+  if (!isPlainObject(raw)) return null;
+
+  const label = asString(raw.label ?? raw.title ?? raw.text_label ?? raw.name).trim() || fallbackLabel;
+  const variantRaw = asString(raw.variant ?? raw.tone ?? raw.style).trim().toLowerCase();
+  const variant: 'primary' | 'secondary' | 'danger' =
+    variantRaw === 'primary' || raw.primary === true
+      ? 'primary'
+      : variantRaw === 'danger' || variantRaw === 'destructive'
+        ? 'danger'
+        : 'secondary';
+
+  const kind = asString(raw.type ?? raw.kind ?? raw.action ?? raw.hostAction).trim().toLowerCase();
+  const url = asString(raw.url ?? raw.href).trim();
+  if ((kind === 'open_url' || kind === 'url' || (!kind && url)) && url) {
+    if (!isSafeHttpUrl(url)) return null;
+    return { label, variant, externalUrl: url };
+  }
+
+  const filePath = asString(raw.path ?? raw.file ?? raw.filePath).trim();
+  if (kind === 'open_file' || (!kind && filePath)) {
+    if (!filePath) return null;
+    const lineNum = asNumber(raw.line);
+    return {
+      label,
+      variant,
+      hostAction: {
+        type: 'open_file',
+        path: filePath,
+        ...(lineNum !== null && lineNum > 0 ? { line: Math.round(lineNum) } : {}),
+      },
+    };
+  }
+
+  const crewId = asString(raw.crewId ?? raw.jamId).trim();
+  const crewCode = asString(raw.crewCode ?? raw.code).trim();
+  if (kind === 'focus_crew' || (!kind && (crewId || crewCode))) {
+    if (!crewId && !crewCode) return null;
+    return {
+      label,
+      variant,
+      hostAction: {
+        type: 'focus_crew',
+        ...(crewId ? { crewId } : {}),
+        ...(crewCode ? { crewCode } : {}),
+        ...(raw.openDiff !== undefined ? { openDiff: Boolean(raw.openDiff) } : {}),
+      },
+    };
+  }
+
+  const tabRaw = asString(raw.tab ?? raw.bridgeTab).trim().toLowerCase();
+  if (
+    (kind === 'open_bridge_tab' || kind === 'bridge_tab' || (!kind && tabRaw)) &&
+    (tabRaw === 'overview' || tabRaw === 'tasks' || tabRaw === 'drive' || tabRaw === 'artifacts')
+  ) {
+    return {
+      label,
+      variant,
+      hostAction: { type: 'open_bridge_tab', tab: tabRaw },
+    };
+  }
+
+  if (kind === 'copy') {
+    const copyVal = asString(raw.text ?? raw.value ?? raw.content).trim();
+    if (!copyVal) return null;
+    return {
+      label,
+      variant,
+      hostAction: { type: 'copy', text: copyVal },
+    };
+  }
+
+  const promptText = asString(raw.prompt ?? raw.text ?? raw.message ?? raw.command).trim();
+  if (!promptText) return null;
+
+  if (kind === 'send_prompt' || kind === 'propose_send' || kind === 'send') {
+    return {
+      label,
+      variant,
+      hostAction: {
+        type: 'send_prompt',
+        text: promptText,
+        requireConfirm: raw.requireConfirm !== false,
+        source: 'genui-card',
+        ...(raw.context !== undefined ? { context: raw.context } : {}),
+      },
+    };
+  }
+
+  return {
+    label,
+    variant,
+    hostAction: {
+      type: 'fill_prompt',
+      text: promptText,
+      source: 'genui-card',
+      ...(raw.context !== undefined ? { context: raw.context } : {}),
+    },
+  };
+}
+
+function triggerParsedAction(
+  item: ParsedGenUiActionItem,
+  onAction?: (action: GenUiHostAction) => void,
+): void {
+  if (item.externalUrl) {
+    void bridge.openExternalLink(item.externalUrl);
+    return;
+  }
+  if (!item.hostAction) return;
+  if (onAction) {
+    onAction(item.hostAction);
+  } else {
+    emitHostActionFallback(item.hostAction);
+  }
+}
+
+// ============================================================================
 // 1. Native Structured Generative UI Renderer (```ui / ```genui)
 // ============================================================================
 
@@ -172,6 +479,8 @@ export interface GenerativeUiBlockProps {
   isClosed: boolean;
   lang?: string;
   renderMarkdown?: (md: string) => React.ReactNode;
+  onAction?: (action: GenUiHostAction) => void;
+  stateScopeKey?: string;
 }
 
 function safeParseGenUiJson(
@@ -210,6 +519,10 @@ function inferSectionType(sec: Record<string, unknown>): string {
   if (Array.isArray(sec.bars)) return 'bar-chart';
   if (Array.isArray(sec.checks) || Array.isArray(sec.checklist)) return 'status-list';
   if (Array.isArray(sec.tabs) || Array.isArray(sec.panes)) return 'tabs';
+  if (isPlainObject(sec.kv) || isPlainObject(sec.fields) || Array.isArray(sec.pairs) || Array.isArray(sec.entries)) {
+    return 'kv-grid';
+  }
+  if (Array.isArray(sec.actions) || Array.isArray(sec.buttons)) return 'action-bar';
   if (typeof sec.markdown === 'string') return 'markdown';
   if (typeof sec.message === 'string' || typeof sec.variant === 'string') return 'callout';
   return 'unknown';
@@ -242,11 +555,7 @@ const GenUiMetrics: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
             <div className="genui-metric-label">{label}</div>
             <div className="genui-metric-val-row">
               <span className="genui-metric-value">{value}</span>
-              {delta && (
-                <span className={`genui-pill tone-${deltaTone}`}>
-                  {delta}
-                </span>
-              )}
+              {delta && <span className={`genui-pill tone-${deltaTone}`}>{delta}</span>}
             </div>
             {hint && <div className="genui-metric-hint">{hint}</div>}
           </div>
@@ -256,16 +565,50 @@ const GenUiMetrics: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
   );
 };
 
-// --- View 2: Searchable & Sortable Table ---
+// --- View 2: Searchable, Sortable & Exportable Table ---
 interface TableColDef {
   key: string;
   label: string;
   align?: 'left' | 'center' | 'right';
 }
 
-const GenUiTable: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
-  const [query, setQuery] = useState('');
-  const [sortState, setSortState] = useState<{ colIdx: number; dir: 'asc' | 'desc' } | null>(null);
+function escapeCsvCell(raw: string): string {
+  if (/[",\r\n]/.test(raw)) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+function escapeMarkdownTableCell(raw: string): string {
+  return raw.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+}
+
+const GenUiTable: React.FC<{
+  sec: Record<string, unknown>;
+  scopeKey?: string;
+}> = ({ sec, scopeKey }) => {
+  const tableStateKey = scopeKey ? `${scopeKey}:table` : undefined;
+  const cachedInit = getGenUiCachedState<{
+    query: string;
+    sortState: { colIdx: number; dir: 'asc' | 'desc' } | null;
+  }>(tableStateKey, { query: '', sortState: null });
+
+  const [query, setQuery] = useState<string>(() => cachedInit.query);
+  const [sortState, setSortState] = useState<{ colIdx: number; dir: 'asc' | 'desc' } | null>(
+    () => cachedInit.sortState,
+  );
+  const [copiedMd, setCopiedMd] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setGenUiCachedState(tableStateKey, { query, sortState });
+  }, [tableStateKey, query, sortState]);
 
   const rawRows = asArray<unknown>(sec.rows ?? sec.data);
   const columns: TableColDef[] = useMemo(() => {
@@ -338,6 +681,41 @@ const GenUiTable: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
     });
   };
 
+  const handleExportCsv = () => {
+    const headerRow = columns.map((c) => escapeCsvCell(c.label)).join(',');
+    const bodyRows = filteredRows.map((cells) =>
+      columns.map((_, idx) => escapeCsvCell(asString(cells[idx] ?? ''))).join(','),
+    );
+    const csvContent = `\uFEFF${[headerRow, ...bodyRows].join('\r\n')}`;
+    const rawTitle = asString(sec.title).trim();
+    triggerBrowserDownload(
+      rawTitle ? `${rawTitle}.csv` : 'table-export.csv',
+      csvContent,
+      'text/csv;charset=utf-8',
+    );
+  };
+
+  const handleCopyMarkdown = () => {
+    const header = `| ${columns.map((c) => escapeMarkdownTableCell(c.label)).join(' | ')} |`;
+    const divider = `| ${columns
+      .map((c) => (c.align === 'right' ? '---:' : c.align === 'center' ? ':---:' : '---'))
+      .join(' | ')} |`;
+    const rows = filteredRows.map(
+      (cells) =>
+        `| ${columns.map((_, idx) => escapeMarkdownTableCell(asString(cells[idx] ?? ''))).join(' | ')} |`,
+    );
+    const md = [header, divider, ...rows].join('\n');
+    void copyPlainText(md).then((ok) => {
+      if (!ok) return;
+      setCopiedMd(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedMd(false);
+        copyTimerRef.current = null;
+      }, 1500);
+    });
+  };
+
   if (columns.length === 0) return null;
 
   return (
@@ -363,11 +741,30 @@ const GenUiTable: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
             </button>
           )}
         </div>
-        <span className="genui-table-count">
-          {filteredRows.length === normalizedRows.length
-            ? `${normalizedRows.length} 行`
-            : `${filteredRows.length} / ${normalizedRows.length} 行`}
-        </span>
+        <div className="genui-table-actions">
+          <span className="genui-table-count">
+            {filteredRows.length === normalizedRows.length
+              ? `${normalizedRows.length} 行`
+              : `${filteredRows.length} / ${normalizedRows.length} 行`}
+          </span>
+          <button
+            type="button"
+            className={`genui-action-btn ${copiedMd ? 'active' : ''}`}
+            onClick={handleCopyMarkdown}
+            title="复制当前表格为 Markdown"
+          >
+            {copiedMd ? <IconCheck size={11.5} /> : <IconCopy size={11.5} />}
+            <span>{copiedMd ? '已复制 MD' : '复制 MD'}</span>
+          </button>
+          <button
+            type="button"
+            className="genui-action-btn"
+            onClick={handleExportCsv}
+            title="导出当前筛选结果为 CSV"
+          >
+            <span>导出 CSV</span>
+          </button>
+        </div>
       </div>
 
       <div className="genui-table-scroll">
@@ -460,8 +857,11 @@ const GenUiTimeline: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
   );
 };
 
-// --- View 4: Comparison / Cards ---
-const GenUiComparison: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
+// --- View 4: Comparison / Cards (with Clickable Host Actions) ---
+const GenUiComparison: React.FC<{
+  sec: Record<string, unknown>;
+  onAction?: (action: GenUiHostAction) => void;
+}> = ({ sec, onAction }) => {
   const items = asArray(
     sec.items ?? sec.cards ?? sec.options ?? sec.plans ?? sec.candidates,
   ).filter(isPlainObject);
@@ -483,6 +883,32 @@ const GenUiComparison: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) =>
           : isPlainObject(item.metrics)
             ? Object.entries(item.metrics)
             : [];
+
+        const rawActions = [
+          ...asArray<unknown>(item.actions),
+          ...(item.action ? [item.action] : []),
+          ...(item.cta ? [item.cta] : []),
+        ];
+        let parsedActions = rawActions
+          .map((a) => parseGenUiActionItem(a, `选择 ${title}`))
+          .filter((a): a is ParsedGenUiActionItem => Boolean(a));
+
+        if (parsedActions.length === 0 && sec.hideActions !== true) {
+          const defaultPrompt =
+            asString(item.prompt).trim() || `采用「${title}」，请按此方案继续推进。`;
+          parsedActions = [
+            {
+              label: recommended ? '采纳推荐方案' : '选择此方案',
+              variant: recommended ? 'primary' : 'secondary',
+              hostAction: {
+                type: 'fill_prompt',
+                text: defaultPrompt,
+                source: 'comparison-card',
+                context: { title, idx },
+              },
+            },
+          ];
+        }
 
         return (
           <div
@@ -536,6 +962,21 @@ const GenUiComparison: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) =>
                   <span key={ti} className="genui-tag">
                     {t}
                   </span>
+                ))}
+              </div>
+            )}
+
+            {parsedActions.length > 0 && (
+              <div className="genui-compare-actions">
+                {parsedActions.map((act, ai) => (
+                  <button
+                    key={`${act.label}-${ai}`}
+                    type="button"
+                    className={`genui-card-cta-btn is-${act.variant}`}
+                    onClick={() => triggerParsedAction(act, onAction)}
+                  >
+                    {act.label}
+                  </button>
                 ))}
               </div>
             )}
@@ -613,10 +1054,23 @@ const GenUiBars: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
 };
 
 // --- View 6: Status List / Checklist ---
-const GenUiStatusList: React.FC<{ sec: Record<string, unknown> }> = ({ sec }) => {
+const GenUiStatusList: React.FC<{
+  sec: Record<string, unknown>;
+  scopeKey?: string;
+}> = ({ sec, scopeKey }) => {
+  const statusStateKey = scopeKey ? `${scopeKey}:status` : undefined;
+  const cachedInit = getGenUiCachedState<{
+    filterMode: 'all' | 'abnormal';
+    expanded: Record<number, boolean>;
+  }>(statusStateKey, { filterMode: 'all', expanded: {} });
+
   const items = asArray(sec.items ?? sec.checks ?? sec.checklist ?? sec.list).filter(isPlainObject);
-  const [filterMode, setFilterMode] = useState<'all' | 'abnormal'>('all');
-  const [expanded, setExpanded] = useState<Record<number, boolean>>({});
+  const [filterMode, setFilterMode] = useState<'all' | 'abnormal'>(() => cachedInit.filterMode);
+  const [expanded, setExpanded] = useState<Record<number, boolean>>(() => cachedInit.expanded);
+
+  useEffect(() => {
+    setGenUiCachedState(statusStateKey, { filterMode, expanded });
+  }, [statusStateKey, filterMode, expanded]);
 
   if (items.length === 0) return null;
 
@@ -699,7 +1153,9 @@ const GenUiCallout: React.FC<{
   sec: Record<string, unknown>;
   renderMarkdown?: (md: string) => React.ReactNode;
 }> = ({ sec, renderMarkdown }) => {
-  const variantRaw = asString(sec.variant ?? sec.tone ?? sec.level ?? sec.status ?? 'note').toLowerCase();
+  const variantRaw = asString(
+    sec.variant ?? sec.tone ?? sec.level ?? sec.status ?? 'note',
+  ).toLowerCase();
   const variant =
     variantRaw === 'tip' || variantRaw === 'success'
       ? 'tip'
@@ -736,13 +1192,148 @@ const GenUiCallout: React.FC<{
   );
 };
 
+// --- View 9: Key-Value Properties Grid (kv-grid) ---
+const GenUiKvGrid: React.FC<{
+  sec: Record<string, unknown>;
+  onAction?: (action: GenUiHostAction) => void;
+}> = ({ sec, onAction }) => {
+  const entries = useMemo(() => {
+    const rawList = asArray(sec.items ?? sec.pairs ?? sec.entries);
+    if (rawList.length > 0) {
+      return rawList
+        .filter(isPlainObject)
+        .map((item, idx) => ({
+          key: asString(item.key ?? item.label ?? item.name ?? `属性 ${idx + 1}`),
+          value: asString(item.value ?? item.val ?? item.text ?? '—'),
+          path: asString(item.path).trim(),
+          mono: Boolean(item.mono ?? item.code),
+        }));
+    }
+    const obj = isPlainObject(sec.fields)
+      ? sec.fields
+      : isPlainObject(sec.kv)
+        ? sec.kv
+        : isPlainObject(sec.data)
+          ? sec.data
+          : null;
+    if (!obj) return [];
+    return Object.entries(obj).map(([k, v]) => ({
+      key: k,
+      value: asString(v) || '—',
+      path: '',
+      mono: false,
+    }));
+  }, [sec]);
+
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  if (entries.length === 0) return null;
+
+  return (
+    <div className="genui-kv-grid">
+      {entries.map((entry, idx) => {
+        const badge = detectTableStatusBadge(entry.value);
+        return (
+          <div key={`${entry.key}-${idx}`} className="genui-kv-item">
+            <span className="genui-kv-key">{entry.key}</span>
+            <div className="genui-kv-val-row">
+              {entry.path ? (
+                <button
+                  type="button"
+                  className="md-file-link"
+                  onClick={() => {
+                    const act: GenUiHostAction = { type: 'open_file', path: entry.path };
+                    if (onAction) onAction(act);
+                    else emitHostActionFallback(act);
+                  }}
+                >
+                  {entry.value || entry.path}
+                </button>
+              ) : badge ? (
+                <span className={`genui-pill tone-${badge.tone}`}>{badge.text}</span>
+              ) : (
+                <span className={`genui-kv-val ${entry.mono ? 'is-mono' : ''}`}>
+                  {entry.value}
+                </span>
+              )}
+              {entry.value && entry.value !== '—' && (
+                <button
+                  type="button"
+                  className="genui-kv-copy-btn"
+                  title="复制值"
+                  onClick={() => {
+                    void copyPlainText(entry.value).then((ok) => {
+                      if (!ok) return;
+                      setCopiedIdx(idx);
+                      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+                      timerRef.current = window.setTimeout(() => {
+                        setCopiedIdx(null);
+                        timerRef.current = null;
+                      }, 1200);
+                    });
+                  }}
+                >
+                  {copiedIdx === idx ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+// --- View 10: Action Bar ---
+const GenUiActionBar: React.FC<{
+  sec: Record<string, unknown>;
+  onAction?: (action: GenUiHostAction) => void;
+}> = ({ sec, onAction }) => {
+  const rawActions = asArray<unknown>(sec.actions ?? sec.buttons ?? sec.items);
+  const actions = rawActions
+    .map((a) => parseGenUiActionItem(a))
+    .filter((a): a is ParsedGenUiActionItem => Boolean(a));
+  if (actions.length === 0) return null;
+
+  return (
+    <div className="genui-action-bar">
+      {actions.map((act, idx) => (
+        <button
+          key={`${act.label}-${idx}`}
+          type="button"
+          className={`genui-card-cta-btn is-${act.variant}`}
+          onClick={() => triggerParsedAction(act, onAction)}
+        >
+          {act.label}
+        </button>
+      ))}
+    </div>
+  );
+};
+
 // --- View 7: Tabs ---
 const GenUiTabs: React.FC<{
   sec: Record<string, unknown>;
   renderMarkdown?: (md: string) => React.ReactNode;
-}> = ({ sec, renderMarkdown }) => {
+  onAction?: (action: GenUiHostAction) => void;
+  scopeKey?: string;
+}> = ({ sec, renderMarkdown, onAction, scopeKey }) => {
+  const tabsStateKey = scopeKey ? `${scopeKey}:tabs` : undefined;
   const tabs = asArray(sec.tabs ?? sec.items ?? sec.panes).filter(isPlainObject);
-  const [activeIdx, setActiveIdx] = useState(0);
+  const [activeIdx, setActiveIdx] = useState<number>(() =>
+    getGenUiCachedState<number>(tabsStateKey, 0),
+  );
+
+  useEffect(() => {
+    setGenUiCachedState(tabsStateKey, activeIdx);
+  }, [tabsStateKey, activeIdx]);
 
   if (tabs.length === 0) return null;
   const safeIdx = Math.min(activeIdx, tabs.length - 1);
@@ -774,9 +1365,22 @@ const GenUiTabs: React.FC<{
       <div className="genui-tabs-panel">
         {nestedSections.length > 0 &&
           nestedSections.map((child, ci) => (
-            <GenUiSection key={ci} sec={child} renderMarkdown={renderMarkdown} />
+            <GenUiSection
+              key={ci}
+              sec={child}
+              renderMarkdown={renderMarkdown}
+              onAction={onAction}
+              scopeKey={scopeKey ? `${scopeKey}:tab${safeIdx}:${ci}` : undefined}
+            />
           ))}
-        {nestedSection && <GenUiSection sec={nestedSection} renderMarkdown={renderMarkdown} />}
+        {nestedSection && (
+          <GenUiSection
+            sec={nestedSection}
+            renderMarkdown={renderMarkdown}
+            onAction={onAction}
+            scopeKey={scopeKey ? `${scopeKey}:tab${safeIdx}:single` : undefined}
+          />
+        )}
         {mdText && (
           <div className="genui-tab-markdown">
             {renderMarkdown ? renderMarkdown(mdText) : <p>{mdText}</p>}
@@ -790,8 +1394,10 @@ const GenUiTabs: React.FC<{
 const GenUiSection: React.FC<{
   sec: Record<string, unknown>;
   renderMarkdown?: (md: string) => React.ReactNode;
+  onAction?: (action: GenUiHostAction) => void;
+  scopeKey?: string;
   hideHeading?: boolean;
-}> = ({ sec, renderMarkdown, hideHeading = false }) => {
+}> = ({ sec, renderMarkdown, onAction, scopeKey, hideHeading = false }) => {
   const type = inferSectionType(sec);
   const title = !hideHeading ? asString(sec.title) : '';
   const subtitle = !hideHeading ? asString(sec.subtitle) : '';
@@ -802,13 +1408,13 @@ const GenUiSection: React.FC<{
       case 'kpi':
         return <GenUiMetrics sec={sec} />;
       case 'table':
-        return <GenUiTable sec={sec} />;
+        return <GenUiTable sec={sec} scopeKey={scopeKey} />;
       case 'timeline':
       case 'steps':
         return <GenUiTimeline sec={sec} />;
       case 'comparison':
       case 'cards':
-        return <GenUiComparison sec={sec} />;
+        return <GenUiComparison sec={sec} onAction={onAction} />;
       case 'bar-chart':
       case 'bar_chart':
       case 'bars':
@@ -817,11 +1423,28 @@ const GenUiSection: React.FC<{
       case 'status-list':
       case 'status_list':
       case 'checklist':
-        return <GenUiStatusList sec={sec} />;
+        return <GenUiStatusList sec={sec} scopeKey={scopeKey} />;
       case 'tabs':
-        return <GenUiTabs sec={sec} renderMarkdown={renderMarkdown} />;
+        return (
+          <GenUiTabs
+            sec={sec}
+            renderMarkdown={renderMarkdown}
+            onAction={onAction}
+            scopeKey={scopeKey}
+          />
+        );
       case 'callout':
         return <GenUiCallout sec={sec} renderMarkdown={renderMarkdown} />;
+      case 'kv-grid':
+      case 'kv_grid':
+      case 'kv':
+      case 'properties':
+      case 'metadata':
+        return <GenUiKvGrid sec={sec} onAction={onAction} />;
+      case 'action-bar':
+      case 'action_bar':
+      case 'actions':
+        return <GenUiActionBar sec={sec} onAction={onAction} />;
       case 'markdown':
       case 'text': {
         const md = asString(sec.markdown ?? sec.content ?? sec.text);
@@ -861,6 +1484,8 @@ export const GenerativeUiBlock: React.FC<GenerativeUiBlockProps> = ({
   isClosed,
   lang = 'ui',
   renderMarkdown,
+  onAction,
+  stateScopeKey,
 }) => {
   const [showSource, setShowSource] = useState(false);
   const [fallbackExpanded, setFallbackExpanded] = useState(false);
@@ -919,6 +1544,8 @@ export const GenerativeUiBlock: React.FC<GenerativeUiBlockProps> = ({
   const sections = Array.isArray(data.sections)
     ? data.sections.filter(isPlainObject)
     : [data];
+  const topActions =
+    Array.isArray(data.sections) && Array.isArray(data.actions) ? data.actions : null;
   const topTitle = asString(data.title);
   const topSubtitle = asString(data.subtitle);
   const isSingleSection = !Array.isArray(data.sections);
@@ -966,9 +1593,14 @@ export const GenerativeUiBlock: React.FC<GenerativeUiBlockProps> = ({
                 key={idx}
                 sec={sec}
                 renderMarkdown={renderMarkdown}
+                onAction={onAction}
+                scopeKey={stateScopeKey ? `${stateScopeKey}:sec${idx}` : undefined}
                 hideHeading={isSingleSection && singleType !== 'callout'}
               />
             ))}
+            {topActions && (
+              <GenUiActionBar sec={{ actions: topActions }} onAction={onAction} />
+            )}
           </div>
         )}
       </div>
@@ -977,10 +1609,12 @@ export const GenerativeUiBlock: React.FC<GenerativeUiBlockProps> = ({
 };
 
 // ============================================================================
-// 2. Sandboxed HTML Widget & Agent Embed Renderers
+// 2. Sandboxed HTML Widget & Agent Embed Renderers (Dynamic Host CSS Tokens)
 // ============================================================================
 
 const DEFAULT_WIDGET_CAP_PX = 520;
+const MIN_WIDGET_HEIGHT_PX = 120;
+const MAX_WIDGET_HEIGHT_PX = 1200;
 
 function readDocumentIsDark(): boolean {
   if (typeof document === 'undefined') return false;
@@ -991,67 +1625,81 @@ function readDocumentIsDark(): boolean {
   );
 }
 
-function buildGenerativeUiThemeVars(isDark: boolean): Record<string, string> {
-  if (isDark) {
-    return {
-      '--background': '#1f1f1f',
-      '--content': '#1f1f1f',
-      '--card': '#252628',
-      '--sidebar': '#252628',
-      '--card-border': '#35373a',
-      '--border': '#444746',
-      '--foreground': '#e8eaed',
-      '--muted-foreground': '#9aa0a6',
-      '--placeholder': '#80868b',
-      '--code-foreground': '#e8eaed',
-      '--primary': '#8ab4f8',
-      '--primary-foreground': '#1f1f1f',
-      '--secondary': '#303134',
-      '--secondary-foreground': '#e8eaed',
-      '--accent': 'rgba(138, 180, 248, 0.14)',
-      '--link': '#8ab4f8',
-      '--success': '#81c995',
-      '--warning': '#fdd663',
-      '--error': '#f28b82',
-      '--chart-1': '#8ab4f8',
-      '--chart-2': '#81c995',
-      '--chart-3': '#fdd663',
-      '--chart-4': '#c58af9',
-      '--chart-5': '#4db6ac',
-      '--chart-6': '#ffb74d',
-    };
-  }
+function readHostGenerativeUiThemeVars(isDark: boolean): Record<string, string> {
+  const cs =
+    typeof document !== 'undefined' && typeof getComputedStyle === 'function'
+      ? getComputedStyle(document.documentElement)
+      : null;
+
+  const pick = (name: string, fallback: string): string => {
+    const val = cs?.getPropertyValue(name).trim();
+    return val || fallback;
+  };
+
+  const bgCanvas = pick('--canvas-bg', isDark ? '#161618' : '#f3f3f5');
+  const bgPanel = pick('--panel-bg', isDark ? '#1f1f22' : '#fcfcfd');
+  const bgCard = pick('--card-bg', isDark ? '#26262a' : '#ffffff');
+  const bgSecondary = pick('--bg-secondary', isDark ? '#26262b' : '#f2f2f5');
+  const bgTertiary = pick('--bg-tertiary', isDark ? '#2c2c31' : '#ececef');
+  const borderSecondary = pick('--border-secondary', isDark ? '#2e2e34' : '#e6e6eb');
+  const borderPrimary = pick('--border-primary', isDark ? '#3c3c44' : '#d7d7de');
+  const fgPrimary = pick('--fg-primary', isDark ? '#ececef' : '#18181b');
+  const fgSecondary = pick('--fg-secondary', isDark ? '#a1a1aa' : '#63636e');
+  const fgTertiary = pick('--fg-tertiary', isDark ? '#71717a' : '#94949f');
+  const primary = pick('--primary', isDark ? '#5c7cfa' : '#3b5bdb');
+  const primaryText = pick('--primary-text', '#ffffff');
+  const primarySoft = pick(
+    '--primary-soft',
+    isDark ? 'rgba(92, 124, 250, 0.14)' : 'rgba(59, 91, 219, 0.085)',
+  );
+  const success = pick('--success', isDark ? '#40c057' : '#22a04b');
+  const warning = pick('--warning', isDark ? '#fab005' : '#c27803');
+  const danger = pick('--danger', isDark ? '#ff6b6b' : '#dc3545');
+  const important = pick('--important', isDark ? '#9775fa' : '#7950f2');
+  const fontUi = pick(
+    '--font-ui',
+    '"Inter", "Segoe UI", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif',
+  );
+  const fontCode = pick(
+    '--font-code',
+    '"Geist Mono", "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  );
+
   return {
-    '--background': '#ffffff',
-    '--content': '#ffffff',
-    '--card': '#f8f9fa',
-    '--sidebar': '#f4f5f7',
-    '--card-border': '#e8eaed',
-    '--border': '#dadce0',
-    '--foreground': '#1f1f1f',
-    '--muted-foreground': '#5f6368',
-    '--placeholder': '#80868b',
-    '--code-foreground': '#1f1f1f',
-    '--primary': '#1a73e8',
-    '--primary-foreground': '#ffffff',
-    '--secondary': '#eef0f3',
-    '--secondary-foreground': '#1f1f1f',
-    '--accent': 'rgba(26, 115, 232, 0.08)',
-    '--link': '#1a73e8',
-    '--success': '#188038',
-    '--warning': '#b06000',
-    '--error': '#d93025',
-    '--chart-1': '#1a73e8',
-    '--chart-2': '#1e8e3e',
-    '--chart-3': '#f9ab00',
-    '--chart-4': '#9334e6',
-    '--chart-5': '#00897b',
-    '--chart-6': '#e37400',
+    '--background': bgCanvas,
+    '--content': bgPanel,
+    '--card': bgCard,
+    '--sidebar': bgSecondary,
+    '--card-border': borderSecondary,
+    '--border': borderPrimary,
+    '--foreground': fgPrimary,
+    '--muted-foreground': fgSecondary,
+    '--placeholder': fgTertiary,
+    '--code-foreground': fgPrimary,
+    '--primary': primary,
+    '--primary-foreground': primaryText,
+    '--secondary': bgTertiary,
+    '--secondary-foreground': fgPrimary,
+    '--accent': primarySoft,
+    '--link': primary,
+    '--success': success,
+    '--warning': warning,
+    '--error': danger,
+    '--danger': danger,
+    '--important': important,
+    '--chart-1': primary,
+    '--chart-2': success,
+    '--chart-3': warning,
+    '--chart-4': important,
+    '--chart-5': isDark ? '#20c997' : '#0ca678',
+    '--chart-6': isDark ? '#ff8787' : '#e8590c',
+    '--font-ui': fontUi,
+    '--font-code': fontCode,
   };
 }
 
 function wrapSandboxedWidgetHtml(rawHtml: string, initialDark: boolean, widgetId: string): string {
-  const vars = buildGenerativeUiThemeVars(initialDark);
+  const vars = readHostGenerativeUiThemeVars(initialDark);
   const themeName = initialDark ? 'dark' : 'light';
   const cssVarDecl = Object.entries(vars)
     .map(([k, v]) => `  ${k}: ${v};`)
@@ -1068,7 +1716,7 @@ html, body {
   padding: 0;
   background: transparent;
   color: var(--foreground);
-  font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-ui);
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -1078,12 +1726,14 @@ html, body {
   const injectedBridgeScript = `<script id="captain-genui-bridge">
 (function () {
   var WIDGET_ID = ${JSON.stringify(widgetId)};
+  var currentDark = ${initialDark ? 'true' : 'false'};
   var root = document.documentElement;
   function applyThemeState(isDark, varsMap) {
-    var theme = isDark ? 'dark' : 'light';
+    currentDark = !!isDark;
+    var theme = currentDark ? 'dark' : 'light';
     root.setAttribute('data-theme', theme);
-    root.classList.toggle('dark', !!isDark);
-    root.classList.toggle('light', !isDark);
+    root.classList.toggle('dark', currentDark);
+    root.classList.toggle('light', !currentDark);
     root.style.colorScheme = theme;
     if (varsMap && typeof varsMap === 'object') {
       var keys = Object.keys(varsMap);
@@ -1092,7 +1742,60 @@ html, body {
       }
     }
   }
-  applyThemeState(${initialDark ? 'true' : 'false'}, null);
+  applyThemeState(currentDark, null);
+
+  function postToHost(payload) {
+    try {
+      window.parent.postMessage(Object.assign({ widgetId: WIDGET_ID }, payload), '*');
+    } catch (e) {}
+  }
+
+  window.captainUI = Object.freeze({
+    fillPrompt: function (text, context) {
+      postToHost({
+        type: 'captain-widget-sdk',
+        action: 'fill_prompt',
+        text: String(text == null ? '' : text),
+        context: context
+      });
+    },
+    proposeAction: function (labelOrPayload, maybePayload) {
+      var payload = {};
+      if (typeof labelOrPayload === 'string') {
+        if (maybePayload && typeof maybePayload === 'object') {
+          payload = Object.assign({ label: labelOrPayload }, maybePayload);
+        } else {
+          payload = { label: '确认发送指令', type: 'send_prompt', text: labelOrPayload };
+        }
+      } else if (labelOrPayload && typeof labelOrPayload === 'object') {
+        payload = Object.assign({}, labelOrPayload);
+      }
+      postToHost({
+        type: 'captain-widget-sdk',
+        action: 'propose_action',
+        payload: payload
+      });
+    },
+    copyText: function (text) {
+      postToHost({
+        type: 'captain-widget-sdk',
+        action: 'copy',
+        text: String(text == null ? '' : text)
+      });
+    },
+    downloadFile: function (filename, content, mimeType) {
+      postToHost({
+        type: 'captain-widget-sdk',
+        action: 'download',
+        filename: String(filename || 'export.txt'),
+        content: String(content == null ? '' : content),
+        mimeType: mimeType ? String(mimeType) : 'text/plain;charset=utf-8'
+      });
+    },
+    getTheme: function () {
+      return { isDark: currentDark, theme: currentDark ? 'dark' : 'light' };
+    }
+  });
 
   var lastSentHeight = 0;
   var rafPending = false;
@@ -1102,9 +1805,7 @@ html, body {
     var h = Math.ceil(document.body.scrollHeight || 0);
     if (h > 0 && Math.abs(h - lastSentHeight) >= 1) {
       lastSentHeight = h;
-      try {
-        window.parent.postMessage({ type: 'captain-widget-resize', widgetId: WIDGET_ID, height: h }, '*');
-      } catch (e) {}
+      postToHost({ type: 'captain-widget-resize', height: h });
     }
   }
   function scheduleHeight() {
@@ -1165,44 +1866,135 @@ ${trimmed}
 </html>`;
 }
 
-const SandboxedWidgetFrame: React.FC<{
+interface PendingWidgetProposal {
+  label: string;
+  summary: string;
+  action: GenUiHostAction;
+}
+
+function parseWidgetProposal(rawPayload: unknown): PendingWidgetProposal | null {
+  if (!isPlainObject(rawPayload)) return null;
+  const parsed = parseGenUiActionItem(rawPayload, '执行挂件建议操作');
+  if (!parsed || !parsed.hostAction) return null;
+
+  let action = parsed.hostAction;
+  if (action.type === 'send_prompt') {
+    action = { ...action, requireConfirm: false };
+  }
+
+  const summary =
+    action.type === 'send_prompt' || action.type === 'fill_prompt'
+      ? action.text
+      : action.type === 'open_file'
+        ? action.path
+        : action.type === 'focus_crew'
+          ? action.crewCode || action.crewId || '切换船员'
+          : action.type === 'open_bridge_tab'
+            ? `打开舰桥标签：${action.tab}`
+            : action.text;
+
+  return {
+    label: parsed.label,
+    summary,
+    action,
+  };
+}
+
+export const SandboxedWidgetFrame: React.FC<{
   html: string;
   title?: string;
   badgeText?: string;
-}> = ({ html, title, badgeText = '交互组件' }) => {
+  onAction?: (action: GenUiHostAction) => void;
+  stateScopeKey?: string;
+  defaultExpanded?: boolean;
+}> = ({
+  html,
+  title,
+  badgeText = '交互组件',
+  onAction,
+  stateScopeKey,
+  defaultExpanded = false,
+}) => {
   const widgetId = useId();
+  const modalWidgetId = `${widgetId}-modal`;
+  const scopeKey = stateScopeKey ? `${stateScopeKey}:widget` : undefined;
+  const cachedInit = getGenUiCachedState<{
+    expanded: boolean;
+    manualHeightPx: number | null;
+    showSource: boolean;
+  }>(scopeKey, { expanded: defaultExpanded, manualHeightPx: null, showSource: false });
+
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const modalIframeRef = useRef<HTMLIFrameElement>(null);
   const initialDarkRef = useRef<boolean>(readDocumentIsDark());
+
   const [contentHeight, setContentHeight] = useState<number>(220);
-  const [expanded, setExpanded] = useState(false);
-  const [showSource, setShowSource] = useState(false);
+  const [manualHeightPx, setManualHeightPx] = useState<number | null>(() => cachedInit.manualHeightPx);
+  const [expanded, setExpanded] = useState<boolean>(() => cachedInit.expanded);
+  const [showSource, setShowSource] = useState<boolean>(() => cachedInit.showSource);
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [isResizing, setIsResizing] = useState(false);
+  const [pendingProposal, setPendingProposal] = useState<PendingWidgetProposal | null>(null);
+  const [sdkNotice, setSdkNotice] = useState<string | null>(null);
+  const sdkTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setGenUiCachedState(scopeKey, { expanded, manualHeightPx, showSource });
+  }, [scopeKey, expanded, manualHeightPx, showSource]);
+
+  useEffect(() => {
+    return () => {
+      if (sdkTimerRef.current !== null) window.clearTimeout(sdkTimerRef.current);
+    };
+  }, []);
+
+  const flashSdkNotice = useCallback((msg: string) => {
+    setSdkNotice(msg);
+    if (sdkTimerRef.current !== null) window.clearTimeout(sdkTimerRef.current);
+    sdkTimerRef.current = window.setTimeout(() => {
+      setSdkNotice(null);
+      sdkTimerRef.current = null;
+    }, 2000);
+  }, []);
 
   const srcDoc = useMemo(
     () => wrapSandboxedWidgetHtml(html, initialDarkRef.current, widgetId),
     [html, widgetId],
   );
 
+  const modalSrcDoc = useMemo(
+    () => (fullscreen ? wrapSandboxedWidgetHtml(html, readDocumentIsDark(), modalWidgetId) : ''),
+    [fullscreen, html, modalWidgetId],
+  );
+
+  const pushThemeToWindow = useCallback((win: Window | null | undefined, targetId: string) => {
+    if (!win) return;
+    const isDark = readDocumentIsDark();
+    win.postMessage(
+      {
+        type: 'captain-theme-update',
+        widgetId: targetId,
+        isDark,
+        vars: readHostGenerativeUiThemeVars(isDark),
+      },
+      '*',
+    );
+  }, []);
+
   // Sync host data-theme mutations to sandboxed iframe in real time
   useEffect(() => {
-    const pushTheme = () => {
-      const win = iframeRef.current?.contentWindow;
-      if (!win) return;
-      const isDark = readDocumentIsDark();
-      win.postMessage(
-        {
-          type: 'captain-theme-update',
-          widgetId,
-          isDark,
-          vars: buildGenerativeUiThemeVars(isDark),
-        },
-        '*',
-      );
+    const syncBoth = () => {
+      window.requestAnimationFrame(() => {
+        pushThemeToWindow(iframeRef.current?.contentWindow, widgetId);
+        pushThemeToWindow(modalIframeRef.current?.contentWindow, modalWidgetId);
+      });
     };
 
     const observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
         if (m.attributeName === 'data-theme' || m.attributeName === 'class') {
-          pushTheme();
+          syncBoth();
           break;
         }
       }
@@ -1212,27 +2004,180 @@ const SandboxedWidgetFrame: React.FC<{
       attributeFilter: ['data-theme', 'class'],
     });
     return () => observer.disconnect();
-  }, [widgetId]);
+  }, [widgetId, modalWidgetId, pushThemeToWindow]);
 
-  // Listen for iframe ResizeObserver height reports
+  // Listen for iframe ResizeObserver height reports and controlled window.captainUI SDK messages
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
-      const win = iframeRef.current?.contentWindow;
-      if (!win || ev.source !== win) return;
-      const data = ev.data as { type?: string; widgetId?: string; height?: number } | null;
-      if (!data || data.type !== 'captain-widget-resize' || data.widgetId !== widgetId) return;
-      if (typeof data.height === 'number' && Number.isFinite(data.height) && data.height > 0) {
-        setContentHeight(Math.max(80, Math.ceil(data.height)));
+      const inlineWin = iframeRef.current?.contentWindow;
+      const modalWin = modalIframeRef.current?.contentWindow;
+      const fromInline = Boolean(inlineWin && ev.source === inlineWin);
+      const fromModal = Boolean(modalWin && ev.source === modalWin);
+      if (!fromInline && !fromModal) return;
+
+      const data = ev.data as Record<string, unknown> | null;
+      if (!data) return;
+      const expectedId = fromModal ? modalWidgetId : widgetId;
+      if (data.widgetId !== expectedId) return;
+
+      if (data.type === 'captain-widget-resize' && fromInline) {
+        if (typeof data.height === 'number' && Number.isFinite(data.height) && data.height > 0) {
+          setContentHeight(Math.max(80, Math.ceil(data.height)));
+        }
+        return;
+      }
+
+      if (data.type === 'captain-widget-sdk') {
+        const actionName = asString(data.action);
+        if (actionName === 'fill_prompt') {
+          const text = asString(data.text);
+          if (!text.trim()) return;
+          const act: GenUiHostAction = {
+            type: 'fill_prompt',
+            text,
+            source: 'widget',
+            ...(data.context !== undefined ? { context: data.context } : {}),
+          };
+          if (onAction) onAction(act);
+          else emitHostActionFallback(act);
+          flashSdkNotice('已填入输入框');
+        } else if (actionName === 'copy') {
+          const text = asString(data.text);
+          if (!text) return;
+          void copyPlainText(text).then((ok) => {
+            if (ok) flashSdkNotice('已复制内容到剪贴板');
+          });
+        } else if (actionName === 'download') {
+          const filename = asString(data.filename || 'widget-export.txt');
+          const content = asString(data.content);
+          const mimeType = asString(data.mimeType || 'text/plain;charset=utf-8');
+          if (content.length <= 5 * 1024 * 1024) {
+            triggerBrowserDownload(filename, content, mimeType);
+            flashSdkNotice(`已导出 ${sanitizeDownloadFilename(filename, 'widget-export.txt')}`);
+          }
+        } else if (actionName === 'propose_action') {
+          const proposal = parseWidgetProposal(data.payload);
+          if (proposal) {
+            setPendingProposal(proposal);
+          }
+        }
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId]);
+  }, [widgetId, modalWidgetId, onAction, flashSdkNotice]);
 
-  const appliedHeight = expanded
-    ? Math.max(contentHeight, 120)
-    : Math.min(Math.max(contentHeight, 80), DEFAULT_WIDGET_CAP_PX);
-  const canExpand = contentHeight > DEFAULT_WIDGET_CAP_PX;
+  useEffect(() => {
+    if (!fullscreen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKey, true);
+    return () => window.removeEventListener('keydown', handleKey, true);
+  }, [fullscreen]);
+
+  const appliedHeight =
+    manualHeightPx !== null
+      ? manualHeightPx
+      : expanded
+        ? Math.max(contentHeight, 120)
+        : Math.min(Math.max(contentHeight, 80), DEFAULT_WIDGET_CAP_PX);
+  const canExpand = contentHeight > DEFAULT_WIDGET_CAP_PX || manualHeightPx !== null;
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (showSource) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = appliedHeight;
+    setIsResizing(true);
+
+    const onMove = (moveEv: PointerEvent) => {
+      const next = Math.min(
+        MAX_WIDGET_HEIGHT_PX,
+        Math.max(MIN_WIDGET_HEIGHT_PX, Math.round(startH + (moveEv.clientY - startY))),
+      );
+      setManualHeightPx(next);
+    };
+
+    const onUp = () => {
+      setIsResizing(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleExportHtml = () => {
+    const cleanTitle = (title || 'widget').replace(/\.html?$/i, '');
+    triggerBrowserDownload(`${cleanTitle}.html`, html, 'text/html;charset=utf-8');
+  };
+
+  const renderConfirmStrip = () => {
+    if (!pendingProposal && !sdkNotice) return null;
+    return (
+      <div className="genui-widget-confirm-bar" role="status">
+        {pendingProposal ? (
+          <>
+            <div className="genui-widget-confirm-info">
+              <span className="genui-pill tone-info">{pendingProposal.label}</span>
+              <span className="genui-widget-confirm-text" title={pendingProposal.summary}>
+                {pendingProposal.summary}
+              </span>
+            </div>
+            <div className="genui-widget-confirm-actions">
+              <button
+                type="button"
+                className="genui-card-cta-btn is-primary"
+                onClick={() => {
+                  const act = pendingProposal.action;
+                  setPendingProposal(null);
+                  if (onAction) onAction(act);
+                  else emitHostActionFallback(act);
+                }}
+              >
+                确认执行
+              </button>
+              {pendingProposal.action.type === 'send_prompt' && (
+                <button
+                  type="button"
+                  className="genui-card-cta-btn is-secondary"
+                  onClick={() => {
+                    const fillAct: GenUiHostAction = {
+                      type: 'fill_prompt',
+                      text: pendingProposal.action.type === 'send_prompt' ? pendingProposal.action.text : '',
+                      source: 'widget',
+                    };
+                    setPendingProposal(null);
+                    if (onAction) onAction(fillAct);
+                    else emitHostActionFallback(fillAct);
+                  }}
+                >
+                  填入输入框
+                </button>
+              )}
+              <button
+                type="button"
+                className="genui-action-btn"
+                onClick={() => setPendingProposal(null)}
+              >
+                取消
+              </button>
+            </div>
+          </>
+        ) : (
+          <span className="genui-widget-sdk-notice">{sdkNotice}</span>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="genui-root">
@@ -1246,17 +2191,46 @@ const SandboxedWidgetFrame: React.FC<{
             {title && <span className="genui-card-title">{title}</span>}
           </div>
           <div className="genui-card-actions">
+            {!showSource && (
+              <button
+                type="button"
+                className="genui-action-btn"
+                onClick={() => setReloadSeq((n) => n + 1)}
+                title="刷新重新渲染挂件"
+              >
+                <IconRefresh size={12} />
+              </button>
+            )}
             {!showSource && (canExpand || expanded) && (
               <button
                 type="button"
-                className={`genui-action-btn ${expanded ? 'active' : ''}`}
-                onClick={() => setExpanded((v) => !v)}
-                title={expanded ? '收起至默认高度上限' : '展开全部高度'}
+                className={`genui-action-btn ${expanded || manualHeightPx !== null ? 'active' : ''}`}
+                onClick={() => {
+                  if (manualHeightPx !== null) {
+                    setManualHeightPx(null);
+                  } else {
+                    setExpanded((v) => !v);
+                  }
+                }}
+                title={
+                  manualHeightPx !== null
+                    ? '恢复自动测量高度'
+                    : expanded
+                      ? '收起至默认高度上限'
+                      : '展开全部高度'
+                }
               >
-                <IconExpand size={12} />
-                <span>{expanded ? '收起' : '展开全高'}</span>
+                <span>{manualHeightPx !== null ? '自动高' : expanded ? '收起' : '全高'}</span>
               </button>
             )}
+            <button
+              type="button"
+              className="genui-action-btn"
+              onClick={handleExportHtml}
+              title="导出独立 HTML 文件"
+            >
+              <span>导出 .html</span>
+            </button>
             {showSource && <CopyButton text={html} />}
             <button
               type="button"
@@ -1267,6 +2241,15 @@ const SandboxedWidgetFrame: React.FC<{
               <IconCode size={12} />
               <span>{showSource ? '视图' : '源码'}</span>
             </button>
+            <button
+              type="button"
+              className="genui-action-btn"
+              onClick={() => setFullscreen(true)}
+              title="全屏弹窗预览"
+              aria-label="全屏弹窗预览"
+            >
+              <IconExpand size={12} />
+            </button>
           </div>
         </div>
 
@@ -1275,30 +2258,100 @@ const SandboxedWidgetFrame: React.FC<{
             <code>{html}</code>
           </pre>
         ) : (
-          <iframe
-            ref={iframeRef}
-            className="genui-widget-iframe"
-            title={title || badgeText}
-            sandbox="allow-scripts"
-            srcDoc={srcDoc}
-            style={{ height: appliedHeight }}
-            onLoad={() => {
-              const win = iframeRef.current?.contentWindow;
-              if (!win) return;
-              const isDark = readDocumentIsDark();
-              win.postMessage(
-                {
-                  type: 'captain-theme-update',
-                  widgetId,
-                  isDark,
-                  vars: buildGenerativeUiThemeVars(isDark),
-                },
-                '*',
-              );
-            }}
-          />
+          <>
+            <iframe
+              key={reloadSeq}
+              ref={iframeRef}
+              className="genui-widget-iframe"
+              title={title || badgeText}
+              sandbox="allow-scripts"
+              srcDoc={srcDoc}
+              style={{
+                height: appliedHeight,
+                pointerEvents: isResizing ? 'none' : undefined,
+              }}
+              onLoad={() => pushThemeToWindow(iframeRef.current?.contentWindow, widgetId)}
+            />
+            <div
+              className={`genui-widget-resize-handle ${isResizing ? 'is-dragging' : ''}`}
+              onPointerDown={handleResizePointerDown}
+              onDoubleClick={() => setManualHeightPx(null)}
+              title="上下拖拽调整挂件高度（双击恢复自适应高度）"
+              role="separator"
+              aria-orientation="horizontal"
+            >
+              <span className="genui-widget-resize-grip" />
+            </div>
+          </>
         )}
+
+        {renderConfirmStrip()}
       </div>
+
+      {fullscreen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="capy-genui-modal-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label={title || 'HTML 组件全屏预览'}
+            onClick={() => setFullscreen(false)}
+          >
+            <div className="capy-genui-modal-card is-widget" onClick={(e) => e.stopPropagation()}>
+              <div className="capy-genui-modal-head">
+                <div className="genui-card-title-group">
+                  <span className="genui-card-badge">
+                    <IconSparkles size={11} />
+                    <span>{badgeText}</span>
+                  </span>
+                  <span className="genui-card-title">{title || '交互组件预览'}</span>
+                </div>
+                <div className="genui-card-actions">
+                  <button
+                    type="button"
+                    className="genui-action-btn"
+                    onClick={() => setReloadSeq((n) => n + 1)}
+                    title="刷新组件"
+                  >
+                    <IconRefresh size={12} />
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="genui-action-btn"
+                    onClick={handleExportHtml}
+                  >
+                    <span>导出 .html</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="genui-action-btn"
+                    onClick={() => setFullscreen(false)}
+                  >
+                    <IconClose size={13} />
+                    <span>关闭</span>
+                  </button>
+                </div>
+              </div>
+              <div className="capy-genui-modal-body is-iframe">
+                <iframe
+                  key={`modal-${reloadSeq}`}
+                  ref={modalIframeRef}
+                  className="genui-widget-iframe is-fullscreen"
+                  title={title || badgeText}
+                  sandbox="allow-scripts"
+                  srcDoc={modalSrcDoc}
+                  onLoad={() =>
+                    pushThemeToWindow(modalIframeRef.current?.contentWindow, modalWidgetId)
+                  }
+                />
+              </div>
+              {renderConfirmStrip()}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 };
@@ -1308,12 +2361,18 @@ export interface GenerativeHtmlWidgetProps {
   isClosed: boolean;
   lang?: string;
   title?: string;
+  onAction?: (action: GenUiHostAction) => void;
+  stateScopeKey?: string;
+  defaultExpanded?: boolean;
 }
 
 export const GenerativeHtmlWidget: React.FC<GenerativeHtmlWidgetProps> = ({
   html,
   isClosed,
   title,
+  onAction,
+  stateScopeKey,
+  defaultExpanded = false,
 }) => {
   if (!isClosed) {
     return (
@@ -1332,14 +2391,35 @@ export const GenerativeHtmlWidget: React.FC<GenerativeHtmlWidgetProps> = ({
     );
   }
 
-  return <SandboxedWidgetFrame html={html} title={title} badgeText="HTML 组件" />;
+  return (
+    <SandboxedWidgetFrame
+      html={html}
+      title={title}
+      badgeText="HTML 组件"
+      onAction={onAction}
+      stateScopeKey={stateScopeKey}
+      defaultExpanded={defaultExpanded}
+    />
+  );
 };
 
 export interface AgentEmbedWidgetProps {
   src: string;
+  workspacePath?: string;
+  driveDir?: string;
+  onAction?: (action: GenUiHostAction) => void;
+  stateScopeKey?: string;
+  defaultExpanded?: boolean;
 }
 
-export const AgentEmbedWidget: React.FC<AgentEmbedWidgetProps> = ({ src }) => {
+export const AgentEmbedWidget: React.FC<AgentEmbedWidgetProps> = ({
+  src,
+  workspacePath,
+  driveDir,
+  onAction,
+  stateScopeKey,
+  defaultExpanded = false,
+}) => {
   const [state, setState] = useState<
     | { status: 'loading' }
     | { status: 'ready'; html: string; resolvedPath: string }
@@ -1350,32 +2430,39 @@ export const AgentEmbedWidget: React.FC<AgentEmbedWidgetProps> = ({ src }) => {
   useEffect(() => {
     let cancelled = false;
     setState({ status: 'loading' });
-    const rawPath = src.replace(/^file:\/\//i, '').split('#')[0];
-    let decodedPath = rawPath;
-    try {
-      decodedPath = decodeURIComponent(rawPath);
-    } catch {
-      // keep raw
-    }
-    const localPath = /^\/[A-Za-z]:/.test(decodedPath)
-      ? decodedPath.slice(1).replace(/\//g, '\\')
-      : /^[A-Za-z]:/.test(decodedPath)
-        ? decodedPath.replace(/\//g, '\\')
-        : decodedPath;
 
-    void bridge
-      .readFilePreview(localPath, 512 * 1024)
-      .then((res) => {
-        if (cancelled) return;
-        const htmlText = res.text ?? '';
-        if (!htmlText.trim()) {
-          setState({ status: 'error', message: '文件内容为空或不是可读 HTML 文本' });
-          return;
+    const candidates: string[] = [];
+    const primary = resolvePathAgainstBase(src, workspacePath);
+    if (primary) candidates.push(primary);
+    const secondary = resolvePathAgainstBase(src, driveDir);
+    if (secondary && secondary !== primary) candidates.push(secondary);
+    if (candidates.length === 0) candidates.push(src);
+
+    const tryRead = async () => {
+      let lastErr: unknown = null;
+      for (const candidate of candidates) {
+        try {
+          const res = await bridge.readFilePreview(candidate, 512 * 1024);
+          const htmlText = res.text ?? '';
+          if (!htmlText.trim()) {
+            lastErr = new Error('文件内容为空或不是可读 HTML 文本');
+            continue;
+          }
+          return { htmlText, resolvedPath: res.path || candidate };
+        } catch (err) {
+          lastErr = err;
         }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? '读取文件失败'));
+    };
+
+    void tryRead()
+      .then(({ htmlText, resolvedPath }) => {
+        if (cancelled) return;
         setState({
           status: 'ready',
           html: htmlText,
-          resolvedPath: res.path || localPath,
+          resolvedPath,
         });
       })
       .catch((err) => {
@@ -1389,7 +2476,7 @@ export const AgentEmbedWidget: React.FC<AgentEmbedWidgetProps> = ({ src }) => {
     return () => {
       cancelled = true;
     };
-  }, [src, reloadSeq]);
+  }, [src, workspacePath, driveDir, reloadSeq]);
 
   const fileLabel = useMemo(() => {
     const clean = src.replace(/^file:\/\//i, '').split('#')[0];
@@ -1441,6 +2528,9 @@ export const AgentEmbedWidget: React.FC<AgentEmbedWidgetProps> = ({ src }) => {
       html={state.html}
       title={fileLabel}
       badgeText="内嵌组件"
+      onAction={onAction}
+      stateScopeKey={stateScopeKey}
+      defaultExpanded={defaultExpanded}
     />
   );
 };
