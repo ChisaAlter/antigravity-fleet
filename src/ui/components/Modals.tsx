@@ -32,6 +32,7 @@ import {
   type WorktreeReviewKind,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
+import { formatAltShortcut, formatShortcut } from '../platform';
 import {
   CaptainAvatar,
   IconAlertTriangle,
@@ -586,7 +587,7 @@ const NewCaptainModal: React.FC<{
 
       <div className="modal-footer">
         <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · Ctrl+Enter 创建
+          Esc 关闭 · {formatShortcut('Enter')} 创建
         </span>
         <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
           取消
@@ -735,7 +736,7 @@ const PromoteSessionModal: React.FC<{
 
       <div className="modal-footer">
         <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · Ctrl+Enter 升级
+          Esc 关闭 · {formatShortcut('Enter')} 升级
         </span>
         <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
           取消
@@ -1296,7 +1297,7 @@ const DispatchCrewModal: React.FC<{
 
       <div className="modal-footer">
         <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · Ctrl+Enter 派发
+          Esc 关闭 · {formatShortcut('Enter')} 派发
         </span>
         <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
           取消
@@ -1697,7 +1698,7 @@ const MergeWorktreeModal: React.FC<{
 
       <div className="modal-footer">
         <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · Ctrl+Enter 合并
+          Esc 关闭 · {formatShortcut('Enter')} 合并
         </span>
         <button type="button" className="btn ghost" disabled={anyBusy} onClick={onClose}>
           取消
@@ -1812,14 +1813,14 @@ const ConfirmDirtyArchiveModal: React.FC<{
 
 const ShortcutsHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const rows: Array<[string, string]> = [
-    ['Ctrl + K', '打开 / 关闭全局命令面板'],
-    ['Ctrl + N', '新建船长'],
-    ['Ctrl + B', '收起 / 展开左侧栏'],
-    ['Ctrl + ,', '打开设置'],
-    ['Ctrl + /', '打开 / 关闭快捷键指南'],
-    ['Alt + 1 / Esc', '快捷批准 / 拒绝当前聚焦审批卡'],
-    ['Enter / Shift + Enter', 'Enter 排队待发 / Shift+Enter 打断重发'],
-    ['Ctrl + S', '在 Drive 编辑器中保存文档'],
+    [formatShortcut('K'), '打开 / 关闭全局命令面板'],
+    [formatShortcut('N'), '新建船长'],
+    [formatShortcut('B'), '收起 / 展开左侧栏'],
+    [formatShortcut(','), '打开设置'],
+    [formatShortcut('/'), '打开 / 关闭快捷键指南'],
+    [`${formatAltShortcut('1')} / Esc`, '快捷批准 / 拒绝当前聚焦审批卡'],
+    ['Enter / Shift + Enter', 'Enter 排队待发 / Shift+Enter 换行'],
+    [formatShortcut('S'), '在 Drive 编辑器中保存文档'],
   ];
 
   return (

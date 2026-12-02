@@ -4,7 +4,7 @@
 
 > **Independent Third-Party Notice**: Antigravity Fleet is an independent, open-source third-party ACP desktop client and multi-agent workbench. It is not affiliated with, endorsed by, or sponsored by Google LLC. *Google Antigravity* is a trademark or product name of Google LLC.
 
-A multi-agent Captain/Crew split-pane desktop workbench powered by the official **Antigravity ACP** (`agy acp --stdio` / `antigravity.exe acp --stdio`) and an embedded **Pi** RPC engine (`@mariozechner/pi-coding-agent --mode rpc`), built with a Go + MyGo native Windows desktop shell and a single-file React / TypeScript UI.
+A multi-agent Captain/Crew split-pane desktop workbench powered by the official **Antigravity ACP** (`agy acp --stdio` / `antigravity.exe acp --stdio`) and an embedded **Pi** RPC engine (`@mariozechner/pi-coding-agent --mode rpc`), built with a Go + MyGo native Windows & macOS desktop shell and a single-file React / TypeScript UI.
 
 ## Key Features
 
@@ -48,13 +48,13 @@ Antigravity Fleet is designed to stay strictly within the [Google Antigravity Ad
 │   ├── shared/protocol.ts       # Shared TypeScript protocol & RPC/settings types
 │   └── ui/                      # React + TypeScript single-file web UI
 ├── skills/                      # Built-in Captain/Crew delegation & verification skill templates
-└── scripts/                     # Build (build-desktop.ps1) & Windows local installer (install-local.ps1)
+└── scripts/                     # Build (build-desktop.ps1), installer (install-local.ps1), and release packager (package-release.mjs)
 ```
 
 ## Prerequisites
 
 - **Node.js** >= 22 + **npm**
-- **Go** >= 1.27 (`CGO_ENABLED=0` for Windows builds)
+- **Go** >= 1.27 (`CGO_ENABLED=0` for both Windows and macOS cross-compiled builds via `purego`)
 - **Antigravity CLI** (for official ACP models; if not yet signed in, run `agy acp --login` or `antigravity.exe acp --login` in your terminal first)
 
 ## Development, Testing & Build
@@ -90,6 +90,18 @@ powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1 -SkipBuild
 ```
 
 > **Note on Custom Pi Models**: When launching the installed executable outside the source repository, either install `@mariozechner/pi-coding-agent` globally (`npm i -g @mariozechner/pi-coding-agent`), or set `PI_BIN_PATH` / `CAPTAIN_PI_ROOT` to your local installation directory.
+
+## Packaging Windows & macOS Release Archives
+
+Cross-compile and package Windows x64 (`.zip`) and macOS Apple Silicon / Intel `.app` bundles (`.tar.gz` with POSIX `+x` permissions and `AppIcon.icns`) plus `SHA256SUMS.txt` into `dist/release/`:
+
+```powershell
+npm run package:release
+# Optional target filter / UI rebuild skip:
+node scripts/package-release.mjs --targets=windows-amd64,darwin-arm64 --skip-ui
+```
+
+> **macOS Signing / Gatekeeper Note**: Cross-compiled `darwin/arm64` binaries carry Go's linker-generated ad-hoc signature (`LC_CODE_SIGNATURE`) and are not notarized with an Apple Developer ID. When opening a downloaded archive on macOS for the first time, authorize the app or re-sign it with an Apple Developer ID certificate locally.
 
 ## License
 

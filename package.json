@@ -10,7 +10,8 @@
     "build:ui": "vite build",
     "build": "npm run build:ui",
     "build:desktop": "powershell -ExecutionPolicy Bypass -File scripts/build-desktop.ps1",
-    "install:local": "powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1"
+    "install:local": "powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1",
+    "package:release": "node scripts/package-release.mjs"
   },
   "dependencies": {
     "@mariozechner/pi-coding-agent": "^0.73.1",

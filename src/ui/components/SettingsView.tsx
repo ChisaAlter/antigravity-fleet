@@ -39,6 +39,7 @@ import {
   type WorkspaceOption,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
+import { isMacOS } from '../platform';
 import {
   IconAlertTriangle,
   IconBranch,
@@ -92,7 +93,7 @@ const ACP_MODE_OPTIONS: Array<{ value: AcpMode; label: string; desc: string }> =
 ];
 
 const THEME_OPTIONS: Array<{ value: ThemePreference; label: string; desc: string }> = [
-  { value: 'system', label: '跟随系统', desc: '自动同步 Windows 亮暗外观' },
+  { value: 'system', label: '跟随系统', desc: '自动同步系统亮暗外观' },
   { value: 'light', label: '浅色外观', desc: '柔灰画布与纯白浮起面板' },
   { value: 'dark', label: '深色外观', desc: '低眩光沉浸暗色主题' },
 ];
@@ -1973,7 +1974,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {envStatus?.cloudAcpSupported === false ? '（cloudAcpSupported: false）' : ''}
                 </div>
                 <div style={{ color: 'var(--fg-secondary)' }}>
-                  官方 <code>antigravity.exe {envStatus?.acpVersion || 'v1.5.17'}</code> 的{' '}
+                  官方 <code>{isMacOS() ? 'agy' : 'antigravity.exe'} {envStatus?.acpVersion || 'v1.5.17'}</code> 的{' '}
                   <code>--remote-agent</code> 尚未开放至 <code>acp --stdio</code> 协议层。若需彻底节省本地性能，可配置一台远程云主机通过原生{' '}
                   <code>ssh &lt;host&gt; antigravity acp --stdio</code> 运行云端船员（零本机 CPU / 内存占用），或使用上方「本机轻量模式（60s 自动休眠释放内存）」。
                 </div>
@@ -2056,7 +2057,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   style={{ fontFamily: 'var(--font-code)' }}
                   value={remoteSsh.identityFile ?? ''}
                   onChange={(e) => updateRemoteSshField('identityFile', e.target.value)}
-                  placeholder="例如：C:\Users\you\.ssh\id_ed25519"
+                  placeholder={isMacOS() ? '例如：~/.ssh/id_ed25519' : '例如：C:\\Users\\you\\.ssh\\id_ed25519'}
                 />
               </label>
 
@@ -2302,8 +2303,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div>
                   <div style={{ fontWeight: 600 }}>当前 Antigravity CLI 未登录或会话已失效</div>
                   <div style={{ fontSize: 12, marginTop: 2 }}>
-                    请在终端运行 <code>agy acp --login</code>（或{' '}
-                    <code>antigravity.exe acp --login</code>）完成官方账号登录后，点击右上角「重新探测」。
+                    请在终端运行 <code>agy acp --login</code>
+                    {isMacOS() ? (
+                      <>
+                        （或 <code>antigravity acp --login</code>）
+                      </>
+                    ) : (
+                      <>
+                        （或 <code>antigravity.exe acp --login</code>）
+                      </>
+                    )}
+                    完成官方账号登录后，点击右上角「重新探测」。
                   </div>
                 </div>
               </div>
@@ -2358,7 +2368,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     updateField('antigravityBinPath', e.target.value);
                     setBinPathFeedback(null);
                   }}
-                  placeholder="例如：agy.exe 或 antigravity.exe 的绝对路径"
+                  placeholder={
+                    isMacOS()
+                      ? '例如：/opt/homebrew/bin/agy 或 /usr/local/bin/antigravity'
+                      : '例如：agy.exe 或 antigravity.exe 的绝对路径'
+                  }
                 />
                 <button
                   type="button"
@@ -2475,7 +2489,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="field-input"
                     value={newProjectPath}
                     onChange={(e) => setNewProjectPath(e.target.value)}
-                    placeholder="输入常用代码仓库路径，如 C:\Ai\my-repo"
+                    placeholder={
+                      isMacOS()
+                        ? '输入常用代码仓库路径，如 ~/projects/my-repo'
+                        : '输入常用代码仓库路径，如 C:\\Ai\\my-repo'
+                    }
                   />
                   <button
                     type="button"

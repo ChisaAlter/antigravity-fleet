@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"agy-captain-desktop/internal/acp"
@@ -76,15 +75,6 @@ type WorkspaceFileEntry struct {
 	Name  string `json:"name"`
 	IsDir bool   `json:"isDir"`
 	Size  int64  `json:"size"`
-}
-
-func applyHideWindow(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true,
-	}
 }
 
 // openExternalURL opens an http:// or https:// URL using the OS default browser (fallback when no MyGo callback).

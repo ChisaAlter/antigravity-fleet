@@ -9,7 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
+
+	"agy-captain-desktop/internal/store"
 
 	"github.com/egoist/mygo"
 )
@@ -153,25 +154,7 @@ func resolveSafeDefaultFolder(raw string) string {
 }
 
 func isSystemDirectory(dir string) bool {
-	if runtime.GOOS != "windows" {
-		return false
-	}
-	cleaned := strings.ToLower(filepath.Clean(strings.TrimSpace(dir)))
-	if cleaned == "" {
-		return true
-	}
-	winDir := strings.ToLower(filepath.Clean(strings.TrimSpace(os.Getenv("SystemRoot"))))
-	if winDir == "" {
-		winDir = strings.ToLower(filepath.Clean(strings.TrimSpace(os.Getenv("WINDIR"))))
-	}
-	if winDir == "" {
-		winDir = `c:\windows`
-	}
-	sys32 := filepath.Join(winDir, "system32")
-	sysWOW := filepath.Join(winDir, "syswow64")
-	return cleaned == winDir ||
-		cleaned == sys32 || strings.HasPrefix(cleaned, sys32+`\`) ||
-		cleaned == sysWOW || strings.HasPrefix(cleaned, sysWOW+`\`)
+	return store.IsRestrictedSystemDir(dir)
 }
 
 func validateExternalURL(rawURL string) (string, error) {
@@ -247,15 +230,6 @@ func decodeFileURIToPath(rawURI string) (string, error) {
 
 func isASCIIAlphaByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-func hideCmdWindow(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	if runtime.GOOS == "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	}
 }
 
 func openExternalFallback(normalizedURL string) error {

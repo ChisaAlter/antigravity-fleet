@@ -23,6 +23,7 @@ import {
   IconSidebar,
   IconThread,
 } from './Icons';
+import { formatShortcut } from '../platform';
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -113,7 +114,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       group: '快捷操作',
       title: '新建船长',
       subtitle: '创建常驻船长与专属 Drive 工作区',
-      shortcut: 'Ctrl+N',
+      shortcut: formatShortcut('N'),
       searchText: '新建船长 new captain create',
       icon: <IconPlus size={14} />,
       action: () => {
@@ -164,7 +165,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       id: 'act:toggle-sidebar',
       group: '快捷操作',
       title: sidebarOpen ? '收起左侧边栏' : '展开左侧边栏',
-      shortcut: 'Ctrl+B',
+      shortcut: formatShortcut('B'),
       searchText: '侧栏 sidebar toggle',
       icon: <IconSidebar size={14} />,
       action: () => {
@@ -177,7 +178,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       group: '快捷操作',
       title: '打开设置',
       subtitle: '外观、编排策略、默认模型、自定义模型与 ACP 诊断',
-      shortcut: 'Ctrl+,',
+      shortcut: formatShortcut(','),
       searchText: '设置 settings preferences model custom pi acp',
       icon: <IconSettings size={14} />,
       action: () => {
@@ -525,7 +526,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <span>↑↓ 移动</span>
           <span>Enter 执行</span>
           <span>Esc 关闭</span>
-          <span style={{ marginLeft: 'auto' }}>Ctrl+K 随时唤出</span>
+          <span style={{ marginLeft: 'auto' }}>{formatShortcut('K')} 随时唤出</span>
         </div>
       </div>
     </div>

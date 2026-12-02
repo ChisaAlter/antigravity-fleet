@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -28,6 +29,9 @@ var electronGUIArtifacts = []string{
 	"v8_context_snapshot.bin",
 	"snapshot_blob.bin",
 	filepath.Join("resources", "app.asar"),
+	filepath.Join("..", "Resources", "app.asar"),
+	filepath.Join("..", "Resources", "electron.asar"),
+	filepath.Join("..", "Frameworks", "Electron Framework.framework"),
 }
 
 // isElectronDesktopGUI returns true if the executable resides in a directory
@@ -117,7 +121,10 @@ func FindAntigravityBinary(override string) (binPath string, version string, err
 	if len(rejectionReasons) > 0 {
 		return "", "", fmt.Errorf("no valid Antigravity CLI binary found (%s)", strings.Join(rejectionReasons, "; "))
 	}
-	return "", "", errors.New("official Antigravity CLI (agy / antigravity.exe) not found in AGY_CLI_PATH, PATH, %LOCALAPPDATA%\\Programs\\antigravity-cli, ~/.local/bin, or C:\\AI\\antigravity-cli")
+	if runtime.GOOS == "windows" {
+		return "", "", errors.New("official Antigravity CLI (agy / antigravity.exe) not found in AGY_CLI_PATH, PATH, %LOCALAPPDATA%\\Programs\\antigravity-cli, ~/.local/bin, or C:\\AI\\antigravity-cli")
+	}
+	return "", "", errors.New("official Antigravity CLI (agy / antigravity) not found in AGY_CLI_PATH, PATH, /opt/homebrew/bin, /usr/local/bin, ~/.local/bin, or ~/.antigravity/bin")
 }
 
 func collectAntigravityCandidates() []string {
@@ -128,7 +135,10 @@ func collectAntigravityCandidates() []string {
 		if p == "" {
 			return
 		}
-		key := strings.ToLower(filepath.Clean(p))
+		key := filepath.Clean(p)
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
 		if _, ok := seen[key]; ok {
 			return
 		}
@@ -139,11 +149,6 @@ func collectAntigravityCandidates() []string {
 	if envPath := os.Getenv("AGY_CLI_PATH"); envPath != "" {
 		add(envPath)
 	}
-	for _, cmdName := range []string{"agy.exe", "agy", "antigravity.exe", "antigravity"} {
-		if inPath, err := lookPathFn(cmdName); err == nil {
-			add(inPath)
-		}
-	}
 
 	home, homeErr := os.UserHomeDir()
 	if homeErr != nil {
@@ -152,21 +157,50 @@ func collectAntigravityCandidates() []string {
 		home = strings.TrimSpace(home)
 	}
 
-	localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
-	if localAppData == "" && home != "" {
-		localAppData = filepath.Join(home, "AppData", "Local")
-	}
-	if localAppData != "" {
-		add(filepath.Join(localAppData, "Programs", "antigravity-cli", "agy.exe"))
-		add(filepath.Join(localAppData, "Programs", "antigravity-cli", "antigravity.exe"))
+	if runtime.GOOS == "windows" {
+		for _, cmdName := range []string{"agy.exe", "agy", "antigravity.exe", "antigravity"} {
+			if inPath, err := lookPathFn(cmdName); err == nil {
+				add(inPath)
+			}
+		}
+
+		localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+		if localAppData == "" && home != "" {
+			localAppData = filepath.Join(home, "AppData", "Local")
+		}
+		if localAppData != "" {
+			add(filepath.Join(localAppData, "Programs", "antigravity-cli", "agy.exe"))
+			add(filepath.Join(localAppData, "Programs", "antigravity-cli", "antigravity.exe"))
+		}
+
+		if home != "" {
+			add(filepath.Join(home, ".local", "bin", "agy.exe"))
+			add(filepath.Join(home, ".local", "bin", "antigravity.exe"))
+		}
+
+		add(legacyAntigravityCLIPath)
+		return candidates
 	}
 
+	for _, cmdName := range []string{"agy", "antigravity"} {
+		if inPath, err := lookPathFn(cmdName); err == nil {
+			add(inPath)
+		}
+	}
+	for _, sysDir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
+		add(filepath.Join(sysDir, "agy"))
+		add(filepath.Join(sysDir, "antigravity"))
+	}
 	if home != "" {
-		add(filepath.Join(home, ".local", "bin", "agy.exe"))
-		add(filepath.Join(home, ".local", "bin", "antigravity.exe"))
+		add(filepath.Join(home, ".local", "bin", "agy"))
+		add(filepath.Join(home, ".local", "bin", "antigravity"))
+		add(filepath.Join(home, ".antigravity", "bin", "agy"))
+		add(filepath.Join(home, ".antigravity", "bin", "antigravity"))
+		if runtime.GOOS == "darwin" {
+			add(filepath.Join(home, "Library", "Application Support", "antigravity-cli", "agy"))
+			add(filepath.Join(home, "Library", "Application Support", "antigravity-cli", "antigravity"))
+		}
 	}
-
-	add(legacyAntigravityCLIPath)
 
 	return candidates
 }

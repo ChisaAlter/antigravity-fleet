@@ -11,6 +11,7 @@ import {
   type PendingAsk,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
+import { formatShortcut } from '../platform';
 import {
   CaptainAvatar,
   formatRelativeTime,
@@ -134,7 +135,7 @@ export const NeedsYouInbox: React.FC<NeedsYouInboxProps> = ({
           <button
             type="button"
             className="capy-header-icon-btn"
-            title="展开左侧栏 (Ctrl+B)"
+            title={`展开左侧栏 (${formatShortcut('B')})`}
             aria-label="展开左侧栏"
             onClick={onToggleSidebar}
           >

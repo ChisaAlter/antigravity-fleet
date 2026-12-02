@@ -11,6 +11,7 @@ import {
   type ThreadCard,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
+import { formatShortcut } from '../platform';
 import {
   CaptainAvatar,
   DotMatrix3x3,
@@ -532,7 +533,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             className="capy-sidebar-icon-btn"
-            title="新建船长 (Ctrl+N)"
+            title={`新建船长 (${formatShortcut('N')})`}
             aria-label="新建船长"
             onClick={onNewCaptain}
           >
@@ -1008,7 +1009,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className={`capy-dock-btn ${viewMode === 'settings' ? 'active' : ''}`}
-          title="设置 (Ctrl+,)"
+          title={`设置 (${formatShortcut(',')})`}
           aria-label="打开设置"
           onClick={onOpenSettings}
         >
@@ -1049,7 +1050,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className="capy-dock-btn"
-          title="快捷命令面板 (Ctrl+K)"
+          title={`快捷命令面板 (${formatShortcut('K')})`}
           aria-label="打开快捷命令面板"
           onClick={onOpenCommandPalette}
         >

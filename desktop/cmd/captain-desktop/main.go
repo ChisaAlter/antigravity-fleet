@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -46,6 +47,8 @@ func main() {
 		os.Exit(runMCPBridgeCLI(*mcpEndpoint, *tokenFlag))
 	}
 
+	ensureRuntimePath()
+
 	dataDir := store.ResolveDataDir(*dataDirFlag)
 	st, err := store.New(dataDir)
 	if err != nil {
@@ -62,8 +65,13 @@ func main() {
 		return
 	}
 
-	// Keep underlying AppID ("Antigravity Captain") for single-instance lock and WebView2 state compatibility.
-	mygo.App.SetName("Antigravity Captain")
+	// Keep underlying Windows AppID ("Antigravity Captain") for single-instance lock and WebView2 state compatibility;
+	// on macOS/Linux use "Antigravity Fleet" so the system menu bar reflects the product name.
+	if runtime.GOOS == "windows" {
+		mygo.App.SetName("Antigravity Captain")
+	} else {
+		mygo.App.SetName("Antigravity Fleet")
+	}
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
@@ -115,6 +123,9 @@ func main() {
 	})
 
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
+		shell.RevealExisting()
+	})
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		shell.RevealExisting()
 	})
 

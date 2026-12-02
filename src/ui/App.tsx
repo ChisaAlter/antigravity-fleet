@@ -39,6 +39,7 @@ import { NeedsYouInbox } from './components/NeedsYouInbox';
 import { SessionWorkspace } from './components/SessionWorkspace';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
+import { formatAltShortcut, formatShortcut } from './platform';
 
 function looksLikeFolderPath(rawPath: string): boolean {
   const trimmed = rawPath.trim();
@@ -793,7 +794,7 @@ export const App: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const editable = isEditableEventTarget(e.target);
 
-      // Browser/Capy-style Alt+Left / Alt+Right history navigation
+      // Browser/Capy-style Alt+Left / Alt+Right (and macOS Cmd+[ / Cmd+]) history navigation
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !editable) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
@@ -801,6 +802,19 @@ export const App: React.FC = () => {
           return;
         }
         if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          handleNavForward();
+          return;
+        }
+      }
+
+      if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !editable) {
+        if (e.key === '[') {
+          e.preventDefault();
+          handleNavBack();
+          return;
+        }
+        if (e.key === ']') {
           e.preventDefault();
           handleNavForward();
           return;
@@ -1285,7 +1299,11 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`capy-strip-icon-btn ${sidebarOpen ? 'active' : ''}`}
-            title={sidebarOpen ? '收起左侧栏 (Ctrl+B)' : '展开左侧栏 (Ctrl+B)'}
+            title={
+              sidebarOpen
+                ? `收起左侧栏 (${formatShortcut('B')})`
+                : `展开左侧栏 (${formatShortcut('B')})`
+            }
             aria-label={sidebarOpen ? '收起左侧栏' : '展开左侧栏'}
             onClick={() => setSidebarOpen((v) => !v)}
           >
@@ -1295,7 +1313,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="capy-strip-icon-btn"
-              title="后退 (Alt+←)"
+              title={`后退 (${formatAltShortcut('←')})`}
               aria-label="后退"
               disabled={!canNavBack}
               onClick={handleNavBack}
@@ -1305,7 +1323,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="capy-strip-icon-btn"
-              title="前进 (Alt+→)"
+              title={`前进 (${formatAltShortcut('→')})`}
               aria-label="前进"
               disabled={!canNavForward}
               onClick={handleNavForward}
@@ -1316,7 +1334,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="capy-strip-icon-btn"
-            title="命令面板 (Ctrl+K)"
+            title={`命令面板 (${formatShortcut('K')})`}
             aria-label="打开命令面板"
             onClick={() => setCmdPaletteOpen(true)}
           >

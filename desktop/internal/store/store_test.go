@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 )
 
@@ -749,6 +748,11 @@ func TestIsRestrictedSystemDir(t *testing.T) {
 		`/`,
 		`/etc`,
 		`/usr/local/bin`,
+		`/System/Library`,
+		`/Library/Preferences`,
+		`/Applications`,
+		`/private/etc`,
+		`/Volumes`,
 	}
 	for _, p := range restricted {
 		if !IsRestrictedSystemDir(p) {
@@ -760,6 +764,9 @@ func TestIsRestrictedSystemDir(t *testing.T) {
 		t.TempDir(),
 		`C:\Ai\agy-captain`,
 		`C:\Users\alice\projects\demo`,
+		`/Users/alice/projects/repo`,
+		`/private/var/folders/ab/temp-ws`,
+		`/tmp/my-repo`,
 	}
 	for _, p := range allowed {
 		if IsRestrictedSystemDir(p) {
@@ -874,7 +881,7 @@ func runGitCmd(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	hideTestCmdWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))

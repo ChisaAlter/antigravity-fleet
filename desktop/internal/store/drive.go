@@ -1209,6 +1209,12 @@ func IsRestrictedSystemDir(dir string) bool {
 		"/sys",
 		"/dev",
 		"/system",
+		"/library",
+		"/applications",
+		"/cores",
+		"/private/etc",
+		"/private/var/root",
+		"/private/var/db",
 	}
 	for _, pref := range restrictedPrefixes {
 		if pathNoVol == pref || strings.HasPrefix(pathNoVol, pref+"/") {
@@ -1216,8 +1222,8 @@ func IsRestrictedSystemDir(dir string) bool {
 		}
 	}
 
-	// Exact root of /Users or C:\Users (user subdirs like C:\Users\alice\repo are allowed).
-	if pathNoVol == "/users" {
+	// Exact root of /Users, /Volumes, or C:\Users (subdirs like C:\Users\alice\repo or /Volumes/WorkSSD/repo are allowed).
+	if pathNoVol == "/users" || pathNoVol == "/volumes" {
 		return true
 	}
 

@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -182,7 +183,14 @@ func ResolveDataDir(override string) string {
 		return filepath.Join(cfgDir, "AgyCaptainDesktop")
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, "AppData", "Roaming", "AgyCaptainDesktop")
+		switch runtime.GOOS {
+		case "darwin":
+			return filepath.Join(home, "Library", "Application Support", "AgyCaptainDesktop")
+		case "linux":
+			return filepath.Join(home, ".config", "AgyCaptainDesktop")
+		default:
+			return filepath.Join(home, "AppData", "Roaming", "AgyCaptainDesktop")
+		}
 	}
 	return filepath.Join(".", "AgyCaptainDesktop")
 }

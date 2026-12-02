@@ -44,6 +44,7 @@ import {
   type WorktreeRecord,
 } from '../../shared/protocol';
 import { bridge, type BridgeStatus, type StreamDelta, type StreamItem } from '../bridge';
+import { formatAltShortcut, formatShortcut } from '../platform';
 import {
   CaptainAvatar,
   DotMatrix3x3,
@@ -4929,12 +4930,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   isCaptainPaused
                     ? '船长已暂停，恢复后可继续对话…'
                     : isWorking
-                      ? '运行中… 按 Enter 加入待发队列，Alt+Enter / Ctrl+Enter 打断并发送'
+                      ? `运行中… 按 Enter 加入待发队列，${formatAltShortcut('Enter')} / ${formatShortcut('Enter')} 打断并发送`
                       : isSessionView
-                        ? '输入消息开始对话（支持 /boost /swarm 与 Poteto 技能，@ 引用文件，Ctrl+V 贴图）…'
+                        ? `输入消息开始对话（支持 /boost /swarm 与 Poteto 技能，@ 引用文件，${formatShortcut('V')} 贴图）…`
                         : isCrewView
                           ? `向 ${jam.code} 补充指令（支持 /boost /swarm 与 Poteto 技能，@ 引用文件）…`
-                          : `向 ${captain?.alias || '船长'} 下达目标（/ 命令，@ 引用文件，Ctrl+V 贴图）…`
+                          : `向 ${captain?.alias || '船长'} 下达目标（/ 命令，@ 引用文件，${formatShortcut('V')} 贴图）…`
                 }
                 value={draft}
                 onChange={handleDraftChange}
@@ -4977,7 +4978,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             onClick={() => fileInputRef.current?.click()}
                           >
                             <IconImage size={14} />
-                            <span>添加图片（本地选择 / Ctrl+V 粘贴）</span>
+                            <span>添加图片（本地选择 / {formatShortcut('V')} 粘贴）</span>
                           </button>
                           <button
                             type="button"
@@ -5245,7 +5246,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             className="btn sm"
                             disabled={isSubmitting}
                             onClick={() => void handleSend(undefined, 'interrupt')}
-                            title="中止当前回合并立即发送 (Alt+Enter / Ctrl+Enter)"
+                            title={`中止当前回合并立即发送 (${formatAltShortcut('Enter')} / ${formatShortcut('Enter')})`}
                           >
                             <span>打断并发送</span>
                           </button>

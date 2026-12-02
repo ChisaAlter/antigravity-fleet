@@ -48,13 +48,13 @@
 │   ├── shared/protocol.ts       # 前后端共享协议与类型定义
 │   └── ui/                      # React + TypeScript 单文件前端界面
 ├── skills/                      # 船长/船员内建基础技能模板
-└── scripts/                     # 桌面端构建（build-desktop.ps1）与本机安装脚本（install-local.ps1）
+└── scripts/                     # 桌面端构建（build-desktop.ps1）、本机安装（install-local.ps1）与跨平台发版打包（package-release.mjs）
 ```
 
 ## 环境要求
 
 - **Node.js** >= 22 + **npm**
-- **Go** >= 1.27（Windows 桌面构建采用 `CGO_ENABLED=0`）
+- **Go** >= 1.27（Windows 与 macOS 均通过纯 Go / `purego` 方案启用 `CGO_ENABLED=0` 编译）
 - **Antigravity CLI**（用于官方 ACP 模型；如尚未登录，请先在本机终端运行 `agy acp --login` 或 `antigravity.exe acp --login` 完成认证）
 
 ## 本地开发、测试与构建
@@ -90,6 +90,18 @@ powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1 -SkipBuild
 ```
 
 > **关于自定义 Pi 模型的路径提示**：脱离源码仓库直接从安装目录启动时，若需启用自定义 Pi 模型通道，请全局安装 `@mariozechner/pi-coding-agent`（`npm i -g @mariozechner/pi-coding-agent`），或配置 `PI_BIN_PATH` / `CAPTAIN_PI_ROOT` 指向对应的本地包目录。
+
+## 打包 Windows 与 macOS 发行版
+
+运行以下命令可将 Windows x64（`.zip`）、macOS Apple Silicon（`darwin-arm64` `.tar.gz`）与 macOS Intel（`darwin-amd64` `.tar.gz`）的完整桌面包（含标准 `Antigravity Fleet.app` 结构、`AppIcon.icns`、`Info.plist` 与 POSIX 可执行权限位）及 `SHA256SUMS.txt` 输出至 `dist/release/`：
+
+```powershell
+npm run package:release
+# 按需筛选目标或跳过前端重编：
+node scripts/package-release.mjs --targets=windows-amd64,darwin-arm64 --skip-ui
+```
+
+> **macOS 签名与 Gatekeeper 说明**：交叉编译的 `darwin/arm64` 产物包含 Go 链接器自动生成的 ad-hoc 签名（`LC_CODE_SIGNATURE`），未经 Apple Developer ID 公证。若从网络下载压缩包并在 macOS 真机首次打开，请通过系统隐私设置允许运行或在 macOS 本机使用 Apple Developer ID 证书重签。
 
 ## 开源许可
 

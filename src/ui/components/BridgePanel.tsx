@@ -17,6 +17,7 @@ import {
   type WorktreeRecord,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
+import { formatShortcut } from '../platform';
 import {
   DotMatrix3x3,
   formatRelativeTime,
@@ -2585,7 +2586,7 @@ const BridgeDriveTab: React.FC<{
                 placeholder={
                   loadError
                     ? '读取失败，已禁用编辑'
-                    : '在此编辑文档…（Ctrl+S 保存）'
+                    : `在此编辑文档…（${formatShortcut('S')} 保存）`
                 }
               />
             )}

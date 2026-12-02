@@ -54,6 +54,12 @@ func DefaultWindowsCaptionButtons() *mygo.WindowsCaptionButtonOptions {
 	}
 }
 
+// DefaultMacTrafficLightPosition centers the 12px macOS traffic light buttons vertically inside
+// the 38px hidden title bar (13px top + 12px glyph + 13px bottom = 38px) with 14px left margin.
+func DefaultMacTrafficLightPosition() *mygo.Point {
+	return &mygo.Point{X: 14, Y: 13}
+}
+
 // ShouldEnableDevTools enables DevTools only when explicitly launched with -console
 // or CAPTAIN_DEVTOOLS=1 (or true/yes). Production builds default to DevToolsDisabled.
 func ShouldEnableDevTools(consoleMode bool) bool {
@@ -157,6 +163,7 @@ func (s *NativeShell) BuildMainWindowOptions(origin, loadURL string) mygo.Window
 		MinHeight:             640,
 		Hidden:                true,
 		TitleBarStyle:         mygo.TitleBarHidden,
+		TrafficLightPosition:  DefaultMacTrafficLightPosition(),
 		TitleBarHeight:        captainTitleBarHeight,
 		WindowsCaptionButtons: DefaultWindowsCaptionButtons(),
 		BackgroundColor:       captainWindowBackground,
@@ -224,14 +231,20 @@ func (s *NativeShell) HideForQuit() {
 	}
 }
 
-// RevealExisting brings an already-open primary window to the foreground (e.g. second instance).
+// RevealExisting brings an already-open primary window to the foreground (e.g. second instance or Dock click).
 func (s *NativeShell) RevealExisting() {
+	if mygo.App.IsReady() {
+		mygo.App.Show()
+	}
 	if w := s.Window(); w != nil {
 		if w.IsMinimized() {
 			w.Restore()
 		}
 		w.Show()
 		w.Focus()
+	}
+	if mygo.App.IsReady() {
+		mygo.App.Focus()
 	}
 }
 

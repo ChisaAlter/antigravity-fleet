@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1396,7 +1397,10 @@ func TestProbeRemoteSSHMocked(t *testing.T) {
 		capturedBin = name
 		capturedArgs = append([]string(nil), args...)
 		// Run a benign local Go test helper or platform echo command.
-		return exec.CommandContext(ctx, "cmd", "/C", "echo antigravity 1.5.17")
+		if runtime.GOOS == "windows" {
+			return exec.CommandContext(ctx, "cmd", "/C", "echo antigravity 1.5.17")
+		}
+		return exec.CommandContext(ctx, "sh", "-c", "echo antigravity 1.5.17")
 	}
 
 	ver, err := ProbeRemoteSSH(context.Background(), RemoteSSHConfig{
@@ -1471,29 +1475,98 @@ func TestFindAntigravityBinaryDiscoveryOrder(t *testing.T) {
 	})
 
 	tmpDir := t.TempDir()
-	localAppData := filepath.Join(tmpDir, "localappdata")
-	envBin := filepath.Join(tmpDir, "env", "agy.exe")
-	pathAgy := filepath.Join(tmpDir, "path", "agy.exe")
-	pathLegacy := filepath.Join(tmpDir, "path", "antigravity.exe")
-	localAgy := filepath.Join(localAppData, "Programs", "antigravity-cli", "agy.exe")
+	if runtime.GOOS == "windows" {
+		localAppData := filepath.Join(tmpDir, "localappdata")
+		envBin := filepath.Join(tmpDir, "env", "agy.exe")
+		pathAgy := filepath.Join(tmpDir, "path", "agy.exe")
+		pathLegacy := filepath.Join(tmpDir, "path", "antigravity.exe")
+		localAgy := filepath.Join(localAppData, "Programs", "antigravity-cli", "agy.exe")
 
-	for _, p := range []string{envBin, pathAgy, pathLegacy, localAgy} {
+		for _, p := range []string{envBin, pathAgy, pathLegacy, localAgy} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", p, err)
+			}
+			if err := os.WriteFile(p, []byte("MZ"), 0o755); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+
+		t.Setenv("LOCALAPPDATA", localAppData)
+		t.Setenv("AGY_CLI_PATH", envBin)
+
+		lookPathFn = func(name string) (string, error) {
+			switch name {
+			case "agy.exe":
+				return pathAgy, nil
+			case "antigravity.exe":
+				return pathLegacy, nil
+			default:
+				return "", errors.New("not found")
+			}
+		}
+		probeVersionFn = func(binPath string) (string, error) {
+			return "1.5.17-test", nil
+		}
+
+		candidates := collectAntigravityCandidates()
+		idxOf := func(target string) int {
+			for i, c := range candidates {
+				if strings.EqualFold(filepath.Clean(c), filepath.Clean(target)) {
+					return i
+				}
+			}
+			return -1
+		}
+
+		iEnv := idxOf(envBin)
+		iPathAgy := idxOf(pathAgy)
+		iPathLegacy := idxOf(pathLegacy)
+		iLocalAgy := idxOf(localAgy)
+		iFallback := idxOf(legacyAntigravityCLIPath)
+		if iEnv < 0 || iPathAgy < 0 || iPathLegacy < 0 || iLocalAgy < 0 || iFallback < 0 {
+			t.Fatalf("missing expected candidates in %v", candidates)
+		}
+		if !(iEnv < iPathAgy && iPathAgy < iPathLegacy && iPathLegacy < iLocalAgy && iLocalAgy < iFallback) {
+			t.Fatalf("unexpected candidate priority order: env=%d pathAgy=%d pathAntigravity=%d localAgy=%d legacy=%d (%v)",
+				iEnv, iPathAgy, iPathLegacy, iLocalAgy, iFallback, candidates)
+		}
+
+		// Verify FindAntigravityBinary picks agy.exe in PATH before antigravity.exe when AGY_CLI_PATH is unset.
+		t.Setenv("AGY_CLI_PATH", "")
+		foundPath, foundVer, err := FindAntigravityBinary("")
+		if err != nil {
+			t.Fatalf("FindAntigravityBinary failed: %v", err)
+		}
+		if !strings.EqualFold(filepath.Clean(foundPath), filepath.Clean(pathAgy)) {
+			t.Fatalf("FindAntigravityBinary chose %q, want %q", foundPath, pathAgy)
+		}
+		if foundVer != "1.5.17-test" {
+			t.Fatalf("FindAntigravityBinary version = %q, want 1.5.17-test", foundVer)
+		}
+		return
+	}
+
+	homeDir := filepath.Join(tmpDir, "home")
+	envBin := filepath.Join(tmpDir, "env", "agy")
+	pathAgy := filepath.Join(tmpDir, "path", "agy")
+	pathLegacy := filepath.Join(tmpDir, "path", "antigravity")
+	for _, p := range []string{envBin, pathAgy, pathLegacy} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", p, err)
 		}
-		if err := os.WriteFile(p, []byte("MZ"), 0o755); err != nil {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatalf("write %s: %v", p, err)
 		}
 	}
 
-	t.Setenv("LOCALAPPDATA", localAppData)
+	t.Setenv("HOME", homeDir)
 	t.Setenv("AGY_CLI_PATH", envBin)
 
 	lookPathFn = func(name string) (string, error) {
 		switch name {
-		case "agy.exe":
+		case "agy":
 			return pathAgy, nil
-		case "antigravity.exe":
+		case "antigravity":
 			return pathLegacy, nil
 		default:
 			return "", errors.New("not found")
@@ -1506,7 +1579,7 @@ func TestFindAntigravityBinaryDiscoveryOrder(t *testing.T) {
 	candidates := collectAntigravityCandidates()
 	idxOf := func(target string) int {
 		for i, c := range candidates {
-			if strings.EqualFold(filepath.Clean(c), filepath.Clean(target)) {
+			if filepath.Clean(c) == filepath.Clean(target) {
 				return i
 			}
 		}
@@ -1516,26 +1589,47 @@ func TestFindAntigravityBinaryDiscoveryOrder(t *testing.T) {
 	iEnv := idxOf(envBin)
 	iPathAgy := idxOf(pathAgy)
 	iPathLegacy := idxOf(pathLegacy)
-	iLocalAgy := idxOf(localAgy)
-	iFallback := idxOf(legacyAntigravityCLIPath)
-	if iEnv < 0 || iPathAgy < 0 || iPathLegacy < 0 || iLocalAgy < 0 || iFallback < 0 {
-		t.Fatalf("missing expected candidates in %v", candidates)
+	iHomebrewAgy := idxOf("/opt/homebrew/bin/agy")
+	iLocalBinAgy := idxOf(filepath.Join(homeDir, ".local", "bin", "agy"))
+	if iEnv < 0 || iPathAgy < 0 || iPathLegacy < 0 || iHomebrewAgy < 0 || iLocalBinAgy < 0 {
+		t.Fatalf("missing expected POSIX candidates in %v", candidates)
 	}
-	if !(iEnv < iPathAgy && iPathAgy < iPathLegacy && iPathLegacy < iLocalAgy && iLocalAgy < iFallback) {
-		t.Fatalf("unexpected candidate priority order: env=%d pathAgy=%d pathAntigravity=%d localAgy=%d legacy=%d (%v)",
-			iEnv, iPathAgy, iPathLegacy, iLocalAgy, iFallback, candidates)
+	if !(iEnv < iPathAgy && iPathAgy < iPathLegacy && iPathLegacy < iHomebrewAgy && iHomebrewAgy < iLocalBinAgy) {
+		t.Fatalf("unexpected POSIX candidate priority order: env=%d pathAgy=%d pathAntigravity=%d homebrew=%d localBin=%d (%v)",
+			iEnv, iPathAgy, iPathLegacy, iHomebrewAgy, iLocalBinAgy, candidates)
 	}
 
-	// Verify FindAntigravityBinary picks agy.exe in PATH before antigravity.exe when AGY_CLI_PATH is unset.
 	t.Setenv("AGY_CLI_PATH", "")
 	foundPath, foundVer, err := FindAntigravityBinary("")
 	if err != nil {
 		t.Fatalf("FindAntigravityBinary failed: %v", err)
 	}
-	if !strings.EqualFold(filepath.Clean(foundPath), filepath.Clean(pathAgy)) {
+	if filepath.Clean(foundPath) != filepath.Clean(pathAgy) {
 		t.Fatalf("FindAntigravityBinary chose %q, want %q", foundPath, pathAgy)
 	}
 	if foundVer != "1.5.17-test" {
 		t.Fatalf("FindAntigravityBinary version = %q, want 1.5.17-test", foundVer)
+	}
+}
+
+func TestValidateAntigravityBinaryRejectsMacOSElectronApp(t *testing.T) {
+	tmpDir := t.TempDir()
+	macOSBin := filepath.Join(tmpDir, "Antigravity.app", "Contents", "MacOS", "Antigravity")
+	appAsar := filepath.Join(tmpDir, "Antigravity.app", "Contents", "Resources", "app.asar")
+	if err := os.MkdirAll(filepath.Dir(macOSBin), 0o755); err != nil {
+		t.Fatalf("mkdir Contents/MacOS: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(appAsar), 0o755); err != nil {
+		t.Fatalf("mkdir Contents/Resources: %v", err)
+	}
+	if err := os.WriteFile(macOSBin, []byte("macho"), 0o755); err != nil {
+		t.Fatalf("write fake macOS binary: %v", err)
+	}
+	if err := os.WriteFile(appAsar, []byte("asar"), 0o644); err != nil {
+		t.Fatalf("write fake app.asar: %v", err)
+	}
+
+	if _, err := ValidateAntigravityBinary(macOSBin); err == nil {
+		t.Fatalf("expected ValidateAntigravityBinary to reject Electron .app binary %s", macOSBin)
 	}
 }

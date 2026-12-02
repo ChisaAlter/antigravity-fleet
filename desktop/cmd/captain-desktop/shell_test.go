@@ -148,6 +148,9 @@ func TestNativeHooksPureConfig(t *testing.T) {
 	if opts.TitleBarStyle != mygo.TitleBarHidden || opts.TitleBarHeight != 38 {
 		t.Fatalf("unexpected title bar config: style=%q height=%d", opts.TitleBarStyle, opts.TitleBarHeight)
 	}
+	if opts.TrafficLightPosition == nil || opts.TrafficLightPosition.X != 14 || opts.TrafficLightPosition.Y != 13 {
+		t.Fatalf("unexpected TrafficLightPosition: %+v, want {X:14 Y:13}", opts.TrafficLightPosition)
+	}
 	if opts.WindowsCaptionButtons == nil || opts.WindowsCaptionButtons.Top*2+opts.WindowsCaptionButtons.Height != opts.TitleBarHeight {
 		t.Fatalf("caption buttons must be vertically centered in %dpx title bar, got %+v", opts.TitleBarHeight, opts.WindowsCaptionButtons)
 	}
@@ -195,6 +198,32 @@ func TestNativeHooksPureConfig(t *testing.T) {
 	}
 	if !strings.Contains(script, `CustomEvent("captain-file-drop"`) || !strings.Contains(script, `\"quoted\"`) || strings.Contains(script, "\u2028") || !strings.Contains(script, `\u2028`) {
 		t.Fatalf("unexpected script output: %s", script)
+	}
+}
+
+func TestMacOSPathHelpers(t *testing.T) {
+	noisy := "Welcome to zsh!\nLast login: Mon Dec 1\n" +
+		darwinPathStartMarker + "/opt/homebrew/bin:/Users/dev/.local/bin:/usr/bin" + darwinPathEndMarker + "\nmotd done\n"
+	got := extractMarkedPath(noisy, darwinPathStartMarker, darwinPathEndMarker)
+	if got != "/opt/homebrew/bin:/Users/dev/.local/bin:/usr/bin" {
+		t.Fatalf("extractMarkedPath = %q, want clean PATH", got)
+	}
+	if empty := extractMarkedPath("no markers here", darwinPathStartMarker, darwinPathEndMarker); empty != "" {
+		t.Fatalf("expected empty string when markers missing, got %q", empty)
+	}
+
+	merged := mergePathEntries(
+		"/usr/bin:/bin",
+		"/opt/homebrew/bin:/usr/bin:/Users/dev/.local/bin/",
+		[]string{"/opt/homebrew/bin", "/usr/local/bin", "/does/not/exist"},
+		':',
+		func(dir string) bool {
+			return dir == "/opt/homebrew/bin" || dir == "/usr/local/bin"
+		},
+	)
+	want := "/usr/bin:/bin:/opt/homebrew/bin:/Users/dev/.local/bin/:/usr/local/bin"
+	if merged != want {
+		t.Fatalf("mergePathEntries = %q, want %q", merged, want)
 	}
 }
 
