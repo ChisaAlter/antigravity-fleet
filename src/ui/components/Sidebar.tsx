@@ -28,7 +28,6 @@ import {
   IconChevDown,
   IconChevRight,
   IconClose,
-  IconCommand,
   IconEdit,
   IconFolder,
   IconHelm,
@@ -212,7 +211,7 @@ const IconViewRail: React.FC<IconProps> = ({ size = 13, className }) => (
   </svg>
 );
 
-const IconSortLines: React.FC<IconProps> = ({ size = 12.5, className }) => (
+const IconSliders: React.FC<IconProps> = ({ size = 13.5, className }) => (
   <svg
     className={className}
     width={size}
@@ -224,56 +223,12 @@ const IconSortLines: React.FC<IconProps> = ({ size = 12.5, className }) => (
     strokeLinecap="round"
     strokeLinejoin="round"
   >
-    <path d="M4 7H14M4 12H11M4 17H8" />
-    <path d="M17 6V18M17 18L14 15M17 18L20 15" />
-  </svg>
-);
-
-const IconGroupLayers: React.FC<IconProps> = ({ size = 12.5, className }) => (
-  <svg
-    className={className}
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.8"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <path d="M12 4L4 8.2L12 12.4L20 8.2L12 4Z" />
-    <path d="M4 12.2L12 16.4L20 12.2" />
-    <path d="M4 16.2L12 20.4L20 16.2" />
-  </svg>
-);
-
-const IconDensityToggle: React.FC<{ compact: boolean; size?: number }> = ({
-  compact,
-  size = 13,
-}) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.9"
-    strokeLinecap="round"
-  >
-    {compact ? (
-      <>
-        <path d="M4 6H20" />
-        <path d="M4 10H20" />
-        <path d="M4 14H20" />
-        <path d="M4 18H20" />
-      </>
-    ) : (
-      <>
-        <path d="M4 6.5H20" />
-        <path d="M4 12H20" />
-        <path d="M4 17.5H20" />
-      </>
-    )}
+    <line x1="4" y1="7" x2="20" y2="7" />
+    <line x1="4" y1="12" x2="20" y2="12" />
+    <line x1="4" y1="17" x2="20" y2="17" />
+    <circle cx="9" cy="7" r="2" fill="var(--panel-bg)" />
+    <circle cx="15" cy="12" r="2" fill="var(--panel-bg)" />
+    <circle cx="10" cy="17" r="2" fill="var(--panel-bg)" />
   </svg>
 );
 
@@ -1108,7 +1063,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
   onNewCaptain,
   onCreateSession,
   onPromoteSession,
-  onOpenCommandPalette,
+  onOpenCommandPalette: _onOpenCommandPalette,
   onOpenDispatchCrew,
   onRequestArchiveCrew,
   onOpenSettings,
@@ -1125,7 +1080,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const [pendingWidthPx, setPendingWidthPx] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [openToolbarMenu, setOpenToolbarMenu] = useState<'sort' | 'group' | null>(null);
+  const [displayMenuPos, setDisplayMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [gridCrewPanelOpen, setGridCrewPanelOpen] = useState(true);
   const [expandedCrewCaps, setExpandedCrewCaps] = useState<Record<CaptainId, boolean>>({});
@@ -1166,6 +1121,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const feedbackTimerRef = useRef<number | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const toolbarMenuRef = useRef<HTMLDivElement>(null);
+  const displayButtonRef = useRef<HTMLButtonElement>(null);
   const lastExpandedModeRef = useRef<'list' | 'grid'>('list');
 
   const resolvedPrefs = useMemo<ResolvedSidebarPrefs>(() => {
@@ -1283,15 +1239,20 @@ const SidebarInner: React.FC<SidebarProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!menuState && !confirmDeleteSettledId && !openToolbarMenu) return;
+    if (!menuState && !confirmDeleteSettledId && !displayMenuPos) return;
     const handleMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (menuState && menuRef.current && !menuRef.current.contains(target)) {
         setMenuState(null);
         setConfirmDeleteId(null);
       }
-      if (openToolbarMenu && toolbarMenuRef.current && !toolbarMenuRef.current.contains(target)) {
-        setOpenToolbarMenu(null);
+      if (
+        displayMenuPos &&
+        toolbarMenuRef.current &&
+        !toolbarMenuRef.current.contains(target) &&
+        (!displayButtonRef.current || !displayButtonRef.current.contains(target))
+      ) {
+        setDisplayMenuPos(null);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1302,7 +1263,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
         setMenuState(null);
         setConfirmDeleteId(null);
         setConfirmDeleteSettledId(null);
-        setOpenToolbarMenu(null);
+        setDisplayMenuPos(null);
         setRailHover(null);
       }
     };
@@ -1312,7 +1273,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
       document.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [menuState, confirmDeleteSettledId, openToolbarMenu]);
+  }, [menuState, confirmDeleteSettledId, displayMenuPos]);
 
   useEffect(() => {
     if (!isRail) {
@@ -1738,6 +1699,11 @@ const SidebarInner: React.FC<SidebarProps> = ({
     return sortedModels[0] ?? captainModels[0] ?? null;
   }, [activeCaptainId, captainModels, sortedModels]);
 
+  const hasUnfilteredSessions = useMemo(
+    () => jams.some((j) => j.role === 'session' && j.status !== 'archived' && !j.settledAt),
+    [jams],
+  );
+
   const activeSessions = useMemo(
     () =>
       jams
@@ -1793,7 +1759,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
       captainId?: CaptainId,
     ) => {
       e.stopPropagation();
-      setOpenToolbarMenu(null);
+      setDisplayMenuPos(null);
       setRailHover(null);
       const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
       const menuWidth = 184;
@@ -2248,12 +2214,28 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const menuSession =
     menuState?.kind === 'session' ? jamsById.get(menuState.jamId) ?? null : null;
 
-  const sortOptionMeta =
-    SORT_OPTIONS.find((s) => s.value === resolvedPrefs.sortBy) ?? SORT_OPTIONS[0];
-  const groupOptionMeta =
-    GROUP_OPTIONS.find((g) => g.value === resolvedPrefs.groupBy) ?? GROUP_OPTIONS[0];
-
   const isFiltering = statusFilter !== 'all' || normalizedQuery.length > 0;
+  const hasCustomDisplay =
+    isFiltering || resolvedPrefs.sortBy !== 'manual' || resolvedPrefs.groupBy !== 'none';
+
+  const handleToggleDisplayMenu = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      setMenuState(null);
+      setConfirmDeleteId(null);
+      if (displayMenuPos) {
+        setDisplayMenuPos(null);
+        return;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      const popWidth = 228;
+      const popMaxHeight = 320;
+      const left = Math.max(8, Math.min(rect.right - popWidth, window.innerWidth - popWidth - 8));
+      const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - popMaxHeight));
+      setDisplayMenuPos({ top, left });
+    },
+    [displayMenuPos],
+  );
 
   // Shared context menu renderer (used across list, grid, and rail views)
   const renderContextMenu = () => {
@@ -2903,9 +2885,9 @@ const SidebarInner: React.FC<SidebarProps> = ({
       </div>
 
       {activeSessions.length === 0 ? (
-        <div className="sidebar-empty-hint">
-          {isFiltering ? '无匹配会话' : '点击右上角 + 秒开独立会话'}
-        </div>
+        isFiltering && hasUnfilteredSessions ? (
+          <div className="sidebar-empty-hint">无匹配会话</div>
+        ) : null
       ) : (
         <div className="capy-session-list">
           {activeSessions.map((session) => {
@@ -3233,210 +3215,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
       }}
       aria-label="舰队导航侧栏"
     >
-      {/* Top Compact View Control Bar */}
-      <div
-        className={`sidebar-view-controls ${effectiveWidth < 236 ? 'is-narrow-controls' : ''}`}
-        ref={toolbarMenuRef}
-      >
-        <div className="sidebar-controls-row">
-          <div className="sidebar-mode-segment" role="tablist" aria-label="侧栏视图模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={resolvedPrefs.mode === 'list'}
-              className={`sidebar-mode-btn ${resolvedPrefs.mode === 'list' ? 'active' : ''}`}
-              title="列表视图"
-              aria-label="列表视图"
-              onClick={() => updatePrefs({ mode: 'list' })}
-            >
-              <IconViewList size={13} />
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={resolvedPrefs.mode === 'grid'}
-              className={`sidebar-mode-btn ${resolvedPrefs.mode === 'grid' ? 'active' : ''}`}
-              title="图标网格视图"
-              aria-label="图标网格视图"
-              onClick={() => updatePrefs({ mode: 'grid' })}
-            >
-              <IconViewGrid size={13} />
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={false}
-              className="sidebar-mode-btn"
-              title="极简图标轨 (60px)"
-              aria-label="切换极简图标轨"
-              onClick={() => updatePrefs({ mode: 'rail' })}
-            >
-              <IconViewRail size={13} />
-            </button>
-          </div>
-
-          <div className="sidebar-ctrl-actions">
-            <div style={{ position: 'relative' }}>
-              <button
-                type="button"
-                className={`sidebar-ctrl-btn ${resolvedPrefs.sortBy !== 'manual' || openToolbarMenu === 'sort' ? 'active' : ''}`}
-                aria-haspopup="menu"
-                aria-expanded={openToolbarMenu === 'sort'}
-                title={`排序：${sortOptionMeta.label}`}
-                onClick={() =>
-                  setOpenToolbarMenu((prev) => (prev === 'sort' ? null : 'sort'))
-                }
-              >
-                <IconSortLines size={12.5} />
-                <span className="sidebar-ctrl-label">{sortOptionMeta.short}</span>
-              </button>
-              {openToolbarMenu === 'sort' && (
-                <div
-                  className="popover-menu"
-                  role="menu"
-                  style={{ left: 0, right: 'auto', minWidth: 136, zIndex: 90 }}
-                >
-                  <div className="popover-section-label">排序方式</div>
-                  {SORT_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={resolvedPrefs.sortBy === opt.value}
-                      className={`popover-menu-item ${resolvedPrefs.sortBy === opt.value ? 'active' : ''}`}
-                      onClick={() => {
-                        setOpenToolbarMenu(null);
-                        updatePrefs({ sortBy: opt.value });
-                      }}
-                    >
-                      <span style={{ flex: 1 }}>{opt.label}</span>
-                      {resolvedPrefs.sortBy === opt.value && <IconCheck size={12} />}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div style={{ position: 'relative' }}>
-              <button
-                type="button"
-                className={`sidebar-ctrl-btn ${resolvedPrefs.groupBy !== 'none' || openToolbarMenu === 'group' ? 'active' : ''}`}
-                aria-haspopup="menu"
-                aria-expanded={openToolbarMenu === 'group'}
-                title={`分组：${groupOptionMeta.label}`}
-                onClick={() =>
-                  setOpenToolbarMenu((prev) => (prev === 'group' ? null : 'group'))
-                }
-              >
-                <IconGroupLayers size={12.5} />
-                <span className="sidebar-ctrl-label">
-                  {resolvedPrefs.groupBy === 'none' ? '分组' : groupOptionMeta.short}
-                </span>
-              </button>
-              {openToolbarMenu === 'group' && (
-                <div
-                  className="popover-menu"
-                  role="menu"
-                  style={{ right: 0, left: 'auto', minWidth: 136, zIndex: 90 }}
-                >
-                  <div className="popover-section-label">分组方式</div>
-                  {GROUP_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={resolvedPrefs.groupBy === opt.value}
-                      className={`popover-menu-item ${resolvedPrefs.groupBy === opt.value ? 'active' : ''}`}
-                      onClick={() => {
-                        setOpenToolbarMenu(null);
-                        updatePrefs({ groupBy: opt.value });
-                      }}
-                    >
-                      <span style={{ flex: 1 }}>{opt.label}</span>
-                      {resolvedPrefs.groupBy === opt.value && <IconCheck size={12} />}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {!isGridMode && (
-              <button
-                type="button"
-                className={`sidebar-ctrl-btn icon-only ${isCompactList ? 'active' : ''}`}
-                title={isCompactList ? '列表密度：紧凑（点击切换舒适）' : '列表密度：舒适（点击切换紧凑）'}
-                aria-label="切换列表密度"
-                onClick={() =>
-                  updatePrefs({
-                    density: isCompactList ? 'comfortable' : 'compact',
-                  })
-                }
-              >
-                <IconDensityToggle compact={isCompactList} />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Lightweight Search Input */}
-        <div className="sidebar-search-wrap">
-          <span className="sidebar-search-icon" aria-hidden="true">
-            <IconSearch size={12} />
-          </span>
-          <input
-            type="text"
-            className="sidebar-search-input"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="筛选船长、工作区或船员…"
-            aria-label="搜索船长、工作区或船员"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              className="sidebar-search-clear"
-              title="清空筛选"
-              aria-label="清空筛选"
-              onClick={() => setSearchQuery('')}
-            >
-              <IconClose size={10} />
-            </button>
-          )}
-        </div>
-
-        {/* Status Filter Capsules */}
-        <div className="sidebar-filter-pills" role="group" aria-label="状态筛选">
-          <button
-            type="button"
-            className={`sidebar-filter-pill ${statusFilter === 'all' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('all')}
-          >
-            <span>全部</span>
-            <span className="sidebar-filter-count">{statusCounts.all}</span>
-          </button>
-          <button
-            type="button"
-            className={`sidebar-filter-pill ${statusFilter === 'working' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('working')}
-          >
-            <span>运行中</span>
-            {statusCounts.working > 0 && (
-              <span className="sidebar-filter-count">{statusCounts.working}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`sidebar-filter-pill ${statusCounts.needsYou > 0 ? 'has-alert' : ''} ${statusFilter === 'needs_you' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('needs_you')}
-          >
-            <span>待处理</span>
-            {statusCounts.needsYou > 0 && (
-              <span className="sidebar-filter-count">{statusCounts.needsYou}</span>
-            )}
-          </button>
-        </div>
-      </div>
-
       {/* Scrollable Body (List or Upper Grid) */}
       <div className="capy-sidebar-scroll">
         {actionFeedback && (
@@ -3471,16 +3249,55 @@ const SidebarInner: React.FC<SidebarProps> = ({
 
         <div className="capy-sidebar-section-head">
           <span>船长</span>
-          <button
-            type="button"
-            className="capy-sidebar-icon-btn"
-            title={`新建船长 (${formatShortcut('N')})`}
-            aria-label="新建船长"
-            onClick={onNewCaptain}
-          >
-            <IconPlus size={14} />
-          </button>
+          <div className="capy-sidebar-section-actions">
+            <button
+              ref={displayButtonRef}
+              type="button"
+              className={`capy-sidebar-icon-btn ${hasCustomDisplay || displayMenuPos ? 'active' : ''} ${hasCustomDisplay ? 'has-active-dot' : ''}`}
+              aria-haspopup="dialog"
+              aria-expanded={Boolean(displayMenuPos)}
+              title="显示与筛选"
+              aria-label="显示与筛选"
+              onClick={handleToggleDisplayMenu}
+            >
+              <IconSliders size={13.5} />
+            </button>
+            <button
+              type="button"
+              className="capy-sidebar-icon-btn"
+              title={`新建船长 (${formatShortcut('N')})`}
+              aria-label="新建船长"
+              onClick={onNewCaptain}
+            >
+              <IconPlus size={14} />
+            </button>
+          </div>
         </div>
+
+        {isFiltering && (
+          <div className="sidebar-active-filter-bar">
+            <span className="sidebar-active-filter-text mask-fade-r">
+              {statusFilter === 'working'
+                ? '运行中'
+                : statusFilter === 'needs_you'
+                  ? '待处理'
+                  : '筛选'}
+              {searchQuery.trim() ? ` · “${searchQuery.trim()}”` : ''}
+            </span>
+            <button
+              type="button"
+              className="sidebar-search-clear"
+              title="清除筛选"
+              aria-label="清除筛选"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+              }}
+            >
+              <IconClose size={10} />
+            </button>
+          </div>
+        )}
 
         {activeCaptains.length === 0 ? (
           <div className="sidebar-empty-hint">点击右上角 + 创建第一位船长</div>
@@ -3750,16 +3567,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
               <IconMonitor size={14.5} />
             )}
           </button>
-
-          <button
-            type="button"
-            className="capy-dock-btn"
-            title={`快捷命令面板 (${formatShortcut('K')})`}
-            aria-label="打开快捷命令面板"
-            onClick={onOpenCommandPalette}
-          >
-            <IconCommand size={14} />
-          </button>
         </div>
       </footer>
 
@@ -3773,6 +3580,190 @@ const SidebarInner: React.FC<SidebarProps> = ({
         onMouseDown={handleResizePointerDown}
         onDoubleClick={handleResizeDoubleClick}
       />
+
+      {displayMenuPos && (
+        <div
+          ref={toolbarMenuRef}
+          className="popover-menu sidebar-display-popover"
+          role="dialog"
+          aria-label="侧栏显示与筛选"
+          style={{ top: displayMenuPos.top, left: displayMenuPos.left, right: 'auto' }}
+        >
+          <div className="sidebar-search-wrap">
+            <span className="sidebar-search-icon" aria-hidden="true">
+              <IconSearch size={12} />
+            </span>
+            <input
+              type="text"
+              className="sidebar-search-input"
+              value={searchQuery}
+              autoFocus
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  setDisplayMenuPos(null);
+                }
+              }}
+              placeholder="筛选船长、工作区或船员…"
+              aria-label="搜索船长、工作区或船员"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="sidebar-search-clear"
+                title="清空筛选"
+                aria-label="清空筛选"
+                onClick={() => setSearchQuery('')}
+              >
+                <IconClose size={10} />
+              </button>
+            )}
+          </div>
+
+          <div className="sidebar-popover-group">
+            <span className="sidebar-popover-label">状态</span>
+            <div className="sidebar-filter-pills" role="group" aria-label="状态筛选">
+              <button
+                type="button"
+                className={`sidebar-filter-pill ${statusFilter === 'all' ? 'active' : ''}`}
+                onClick={() => setStatusFilter('all')}
+              >
+                <span>全部</span>
+                <span className="sidebar-filter-count">{statusCounts.all}</span>
+              </button>
+              <button
+                type="button"
+                className={`sidebar-filter-pill ${statusFilter === 'working' ? 'active' : ''}`}
+                onClick={() => setStatusFilter('working')}
+              >
+                <span>运行中</span>
+                {statusCounts.working > 0 && (
+                  <span className="sidebar-filter-count">{statusCounts.working}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                className={`sidebar-filter-pill ${statusCounts.needsYou > 0 ? 'has-alert' : ''} ${statusFilter === 'needs_you' ? 'active' : ''}`}
+                onClick={() => setStatusFilter('needs_you')}
+              >
+                <span>待处理</span>
+                {statusCounts.needsYou > 0 && (
+                  <span className="sidebar-filter-count">{statusCounts.needsYou}</span>
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="sidebar-popover-group">
+            <span className="sidebar-popover-label">视图</span>
+            <div className="sidebar-popover-seg" role="tablist" aria-label="侧栏视图模式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={resolvedPrefs.mode === 'list'}
+                className={`sidebar-popover-seg-btn ${resolvedPrefs.mode === 'list' ? 'active' : ''}`}
+                onClick={() => updatePrefs({ mode: 'list' })}
+              >
+                <IconViewList size={12} />
+                <span>列表</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={resolvedPrefs.mode === 'grid'}
+                className={`sidebar-popover-seg-btn ${resolvedPrefs.mode === 'grid' ? 'active' : ''}`}
+                onClick={() => updatePrefs({ mode: 'grid' })}
+              >
+                <IconViewGrid size={12} />
+                <span>网格</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={false}
+                className="sidebar-popover-seg-btn"
+                onClick={() => {
+                  setDisplayMenuPos(null);
+                  updatePrefs({ mode: 'rail' });
+                }}
+              >
+                <IconViewRail size={12} />
+                <span>图标轨</span>
+              </button>
+            </div>
+          </div>
+
+          {!isGridMode && (
+            <div className="sidebar-popover-group">
+              <span className="sidebar-popover-label">密度</span>
+              <div className="sidebar-popover-seg" role="group" aria-label="列表密度">
+                <button
+                  type="button"
+                  className={`sidebar-popover-seg-btn ${!isCompactList ? 'active' : ''}`}
+                  onClick={() => updatePrefs({ density: 'comfortable' })}
+                >
+                  <span>舒适</span>
+                </button>
+                <button
+                  type="button"
+                  className={`sidebar-popover-seg-btn ${isCompactList ? 'active' : ''}`}
+                  onClick={() => updatePrefs({ density: 'compact' })}
+                >
+                  <span>紧凑</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="sidebar-popover-group">
+            <span className="sidebar-popover-label">排序</span>
+            <div className="sidebar-popover-seg" role="group" aria-label="排序方式">
+              {SORT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`sidebar-popover-seg-btn ${resolvedPrefs.sortBy === opt.value ? 'active' : ''}`}
+                  title={opt.label}
+                  onClick={() => updatePrefs({ sortBy: opt.value })}
+                >
+                  <span>{opt.short}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="sidebar-popover-group">
+            <span className="sidebar-popover-label">分组</span>
+            <div className="sidebar-popover-seg" role="group" aria-label="分组方式">
+              {GROUP_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`sidebar-popover-seg-btn ${resolvedPrefs.groupBy === opt.value ? 'active' : ''}`}
+                  title={opt.label}
+                  onClick={() => updatePrefs({ groupBy: opt.value })}
+                >
+                  <span>{opt.value === 'none' ? '不分组' : opt.short}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {isFiltering && (
+            <button
+              type="button"
+              className="sidebar-popover-reset"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+              }}
+            >
+              清除筛选条件
+            </button>
+          )}
+        </div>
+      )}
 
       {renderContextMenu()}
     </aside>

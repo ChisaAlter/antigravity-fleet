@@ -1989,14 +1989,12 @@ const AppInner: React.FC = () => {
           </div>
           <button
             type="button"
-            className="capy-strip-search-pill"
+            className="capy-strip-icon-btn"
             title={`命令面板 (${formatShortcut('K')})`}
             aria-label="打开命令面板"
             onClick={handleOpenCommandPalette}
           >
-            <IconSearch size={13} />
-            <span>搜索或跳转…</span>
-            <kbd>{formatShortcut('K')}</kbd>
+            <IconSearch size={14} />
           </button>
         </div>
         <div className="capy-strip-spacer">
