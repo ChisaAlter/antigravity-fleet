@@ -47,6 +47,11 @@ func run() int {
 	var linkPluginFlags stringListFlag
 	flag.Var(&linkPluginFlags, "link-plugin", "built plugin source directory (repeatable); junctioned into the probe profile node_modules before boot")
 	captainProbeFlag := flag.Bool("captain-probe", false, "probe the dsh-captain plugin RPC surface (captain/create, captain/list, captain/reports)")
+	modelProbeFlag := flag.Bool("model-probe", false, "run one tiny real model prompt and wait for the assistant answer")
+	crewProbeFlag := flag.Bool("crew-probe", false, "drive one real captain crew_dispatch loop with parent completion delivery")
+	credentialHomeFlag := flag.String("credential-home", "", "explicit source DSH_HOME for -inherit-credential; default searches Desktop Harness home then ~/.dsh")
+	var inheritCredentialFlags stringListFlag
+	flag.Var(&inheritCredentialFlags, "inherit-credential", "credential reference name to copy redacted from a user DSH credential store into the throwaway probe home (repeatable)")
 	flag.Parse()
 
 	harnessRuntime, err := paths.ResolveHarnessRoot(*dshRootFlag)
@@ -84,6 +89,11 @@ func run() int {
 	fmt.Printf("hostprobe: node_bin=%s source=%s\n", nodeRuntime.Path, nodeRuntime.Source)
 	fmt.Printf("hostprobe: host_version=%s\n", version)
 	fmt.Printf("hostprobe: dsh_home=%s\n", home)
+
+	if err := inheritCredentials(home, inheritCredentialFlags, *credentialHomeFlag); err != nil {
+		fmt.Fprintf(os.Stderr, "hostprobe: inherit credentials: %v\n", err)
+		return 1
+	}
 
 	// Plugin links must exist before the boot-time resolution scan, so they are
 	// created after the probe home exists but before the supervisor starts. The
@@ -184,8 +194,32 @@ func run() int {
 			len(sessions.Items), formatSessionIDs(sessions.Items, 5), createdItem.Blank, createdItem.Running)
 	}
 
-	if *captainProbeFlag {
-		if err := probeCaptain(client, createdSessionID); err != nil {
+	if (*modelProbeFlag || *crewProbeFlag) && createdSessionID == "" {
+		fmt.Fprintln(os.Stderr, "hostprobe: -model-probe/-crew-probe require -create-session")
+		return 1
+	}
+
+	if *modelProbeFlag {
+		if err := probeModelLoop(client, createdSessionID); err != nil {
+			fmt.Fprintf(os.Stderr, "hostprobe: %v\n", err)
+			printRecentLogs(supervisor.Logs())
+			return 1
+		}
+	}
+
+	var captain captainView
+	if *captainProbeFlag || *crewProbeFlag {
+		createdCaptain, err := probeCaptain(client, createdSessionID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hostprobe: %v\n", err)
+			printRecentLogs(supervisor.Logs())
+			return 1
+		}
+		captain = createdCaptain
+	}
+
+	if *crewProbeFlag {
+		if err := probeCrewLoop(client, captain.ID, createdSessionID); err != nil {
 			fmt.Fprintf(os.Stderr, "hostprobe: %v\n", err)
 			printRecentLogs(supervisor.Logs())
 			return 1

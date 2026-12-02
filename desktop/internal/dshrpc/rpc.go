@@ -98,7 +98,7 @@ func (c *Client) Call(ctx context.Context, method string, args any, out any) err
 	defer res.Body.Close()
 
 	limit := int64(32 << 20)
-	if method == "session/list" || method == "session/projections" || method == "session/page" {
+	if method == "session/list" || method == "session/projections" || method == "session/page" || method == "session/events" || method == "session/wait" {
 		limit = 128 << 20
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))

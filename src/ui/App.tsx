@@ -3,24 +3,32 @@ import {
   ANTIGRAVITY_MODELS,
   DEFAULT_THEME,
   mergeModelsWithCustom,
+  type AcpThoughtLevel,
+  type AppSettings,
   type CaptainId,
   type CaptainMeta,
   type InterruptedNotice,
   type Jam,
   type JamId,
   type ShortcutAction,
+  type SidebarViewMode as SidebarLayoutMode,
+  type SidebarViewPrefs,
   type TaskId,
   type ThemePreference,
   type ThreadCard,
   type WorktreeRecord,
 } from '../shared/protocol';
-import { bridge, type BridgeStoreState } from './bridge';
+import { bridge, useJamEvents, type BridgeStoreState } from './bridge';
+import { APP_SHORTCUTS, findMatchingAppShortcut, matchesShortcutCombo } from './shortcuts';
 import { type BridgeTab } from './components/BridgePanel';
 import { CaptainWorkspace } from './components/CaptainWorkspace';
 import { CommandPalette } from './components/CommandPalette';
+import { EditCaptainModal } from './components/EditCaptainModal';
+import type { GenUiHostAction } from './components/GenerativeUI';
 import {
   IconAlertTriangle,
   IconAntigravityHelm,
+  IconBrandBadge,
   IconCheck,
   IconChevLeft,
   IconChevRight,
@@ -34,11 +42,13 @@ import {
   IconSidebar,
   IconThread,
 } from './components/Icons';
+import { ImageLightbox } from './components/ImageLightbox';
 import { Modals, type ModalState } from './components/Modals';
 import { NeedsYouInbox } from './components/NeedsYouInbox';
 import { SessionWorkspace } from './components/SessionWorkspace';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
+import { ToastProvider, useToast } from './components/Toast';
 
 function looksLikeFolderPath(rawPath: string): boolean {
   const trimmed = rawPath.trim();
@@ -81,7 +91,79 @@ function copyCommandText(text: string): Promise<boolean> {
 
 const PINNED_CREW_TABS_STORAGE_KEY = 'agy-captain-pinned-crew-tabs-v1';
 const PINNED_SESSION_TABS_STORAGE_KEY = 'agy-captain-pinned-session-tabs-v1';
+const SIDEBAR_PREFS_STORAGE_KEY = 'agy-captain-sidebar-prefs-v1';
 const MAX_NAV_HISTORY = 50;
+
+function sanitizeSidebarPrefs(raw: unknown): SidebarViewPrefs {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const rec = raw as Record<string, unknown>;
+  const out: SidebarViewPrefs = {};
+  if (rec.mode === 'list' || rec.mode === 'grid' || rec.mode === 'rail') {
+    out.mode = rec.mode;
+  }
+  if (rec.density === 'comfortable' || rec.density === 'compact') {
+    out.density = rec.density;
+  }
+  if (
+    rec.sortBy === 'manual' ||
+    rec.sortBy === 'recent' ||
+    rec.sortBy === 'status' ||
+    rec.sortBy === 'name'
+  ) {
+    out.sortBy = rec.sortBy;
+  }
+  if (rec.groupBy === 'none' || rec.groupBy === 'workspace' || rec.groupBy === 'status') {
+    out.groupBy = rec.groupBy;
+  }
+  if (typeof rec.widthPx === 'number' && Number.isFinite(rec.widthPx) && rec.widthPx > 0) {
+    out.widthPx = Math.min(380, Math.max(196, Math.round(rec.widthPx)));
+  }
+  if (Array.isArray(rec.collapsedCaptainIds)) {
+    out.collapsedCaptainIds = rec.collapsedCaptainIds.filter(
+      (id): id is string => typeof id === 'string' && id.trim().length > 0,
+    );
+  }
+  if (typeof rec.archivedOpen === 'boolean') {
+    out.archivedOpen = rec.archivedOpen;
+  }
+  return out;
+}
+
+function canonicalSidebarPrefsKey(prefs?: SidebarViewPrefs | null): string {
+  if (!prefs) return '';
+  return JSON.stringify({
+    mode: prefs.mode ?? null,
+    density: prefs.density ?? null,
+    sortBy: prefs.sortBy ?? null,
+    groupBy: prefs.groupBy ?? null,
+    widthPx:
+      typeof prefs.widthPx === 'number' && Number.isFinite(prefs.widthPx) ? prefs.widthPx : null,
+    collapsedCaptainIds: Array.isArray(prefs.collapsedCaptainIds)
+      ? prefs.collapsedCaptainIds
+      : null,
+    archivedOpen: typeof prefs.archivedOpen === 'boolean' ? prefs.archivedOpen : null,
+  });
+}
+
+function loadLocalSidebarPrefs(): SidebarViewPrefs {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    return sanitizeSidebarPrefs(JSON.parse(raw) as unknown);
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalSidebarPrefs(prefs: SidebarViewPrefs): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SIDEBAR_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 interface NavHistoryEntry {
   viewMode: SidebarViewMode;
@@ -144,14 +226,20 @@ function loadPinnedSessionTabs(): JamId[] {
   }
 }
 
-export const App: React.FC = () => {
+const AppInner: React.FC = () => {
+  const toast = useToast();
   const [store, setStore] = useState<BridgeStoreState>(() => bridge.getState());
+  const [reconnectRemainingSec, setReconnectRemainingSec] = useState<number | null>(null);
   const [pinnedCrewTabsByCaptain, setPinnedCrewTabsByCaptain] = useState<
     Record<CaptainId, JamId[]>
   >(() => loadPinnedCrewTabs());
   const [pinnedSessionTabIds, setPinnedSessionTabIds] = useState<JamId[]>(() =>
     loadPinnedSessionTabs(),
   );
+  const [localSidebarPrefs, setLocalSidebarPrefs] = useState<SidebarViewPrefs>(() =>
+    loadLocalSidebarPrefs(),
+  );
+  const [sidebarFullyHidden, setSidebarFullyHidden] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1360,
   );
@@ -179,23 +267,53 @@ export const App: React.FC = () => {
   const [navState, setNavState] = useState<NavHistoryState>({ entries: [], cursor: -1 });
   const [subView, setSubView] = useState<'chat' | 'diff'>('chat');
   const [modal, setModal] = useState<ModalState>(null);
+  const [editingCaptainId, setEditingCaptainId] = useState<CaptainId | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{
+    src: string;
+    alt?: string;
+    localPath?: string;
+  } | null>(null);
+  const [onboardingWorkspacePath, setOnboardingWorkspacePath] = useState<string>('');
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
-  const [workspaceNotice, setWorkspaceNotice] = useState<string | null>(null);
   const [pendingDroppedFolder, setPendingDroppedFolder] = useState<string | null>(null);
   const [bindingFolder, setBindingFolder] = useState(false);
   const [dismissedRuntimeKey, setDismissedRuntimeKey] = useState<string | null>(null);
   const [copiedLoginCmd, setCopiedLoginCmd] = useState(false);
   const [probingRuntime, setProbingRuntime] = useState(false);
   const [clearingInterrupted, setClearingInterrupted] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [pendingSettingsLeave, setPendingSettingsLeave] = useState<(() => void) | null>(null);
   const initializedRef = useRef(false);
+  const latestSidebarPrefsRef = useRef<SidebarViewPrefs>(localSidebarPrefs);
+  const sidebarPrefsSeqRef = useRef(0);
+  const inFlightSidebarPrefsRef = useRef(0);
+  const sidebarPrefsWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const lastServerSidebarPrefsKeyRef = useRef<string | null>(null);
+  const lastExpandedSidebarModeRef = useRef<'list' | 'grid'>('list');
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const settingsDirtyRef = useRef(settingsDirty);
+  settingsDirtyRef.current = settingsDirty;
   const pendingCreatedCaptainIdRef = useRef<CaptainId | null>(null);
   const seenCrewIdsByCaptainRef = useRef<Record<CaptainId, Set<JamId>>>({});
   const lastShortcutTsRef = useRef<number>(0);
   const prevViewportWidthRef = useRef<number>(viewportWidth);
 
+  useEffect(() => {
+    if (!settingsDirty || viewMode !== 'settings') {
+      setPendingSettingsLeave(null);
+    }
+  }, [settingsDirty, viewMode]);
+
+  const guardLeaveSettings = useCallback((action: () => void) => {
+    if (viewModeRef.current === 'settings' && settingsDirtyRef.current) {
+      setPendingSettingsLeave(() => action);
+      return;
+    }
+    action();
+  }, []);
+
   const isNarrowViewport = viewportWidth <= 900;
-  const canSplitSideBySide = viewportWidth >= 1040;
-  const isCompactBridgeViewport = viewportWidth < 1040;
 
   useEffect(() => {
     const handleResize = () => {
@@ -228,6 +346,20 @@ export const App: React.FC = () => {
     return unsub;
   }, []);
 
+  useEffect(() => {
+    if (store.status !== 'reconnecting' || !store.nextReconnectAt || !store.isOnline) {
+      setReconnectRemainingSec(null);
+      return;
+    }
+    const updateRemaining = () => {
+      const diffMs = (store.nextReconnectAt ?? 0) - Date.now();
+      setReconnectRemainingSec(Math.max(0, Math.ceil(diffMs / 1000)));
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 250);
+    return () => window.clearInterval(timer);
+  }, [store.status, store.nextReconnectAt, store.isOnline]);
+
   const snapshot = store.snapshot;
   const captains = snapshot?.captains ?? [];
   const jams = snapshot?.jams ?? [];
@@ -235,7 +367,6 @@ export const App: React.FC = () => {
   const tasks = snapshot?.tasks ?? [];
   const asks = snapshot?.asks ?? [];
   const worktrees = snapshot?.worktrees ?? [];
-  const eventsByJam = snapshot?.eventsByJam ?? {};
   const settings = snapshot?.settings ?? null;
   const runtimeStatus = snapshot?.runtimeStatus ?? null;
   const officialModels = snapshot?.models?.length ? snapshot.models : ANTIGRAVITY_MODELS;
@@ -246,6 +377,156 @@ export const App: React.FC = () => {
   const recentWorkspaces = snapshot?.recentWorkspaces ?? [];
   const interruptedNotices: InterruptedNotice[] = snapshot?.interruptedNotices ?? [];
   const themePreference: ThemePreference = settings?.themePreference ?? DEFAULT_THEME;
+
+  // Dual-write sidebarPrefs (controlled localSidebarPrefs + serialized RPC & stale StatePatch guard)
+  useEffect(() => {
+    const incomingRaw = settings?.sidebarPrefs;
+    if (!incomingRaw) return;
+    const incoming = sanitizeSidebarPrefs(incomingRaw);
+    const incomingKey = canonicalSidebarPrefsKey(incoming);
+    if (incomingKey === lastServerSidebarPrefsKeyRef.current) {
+      return;
+    }
+    lastServerSidebarPrefsKeyRef.current = incomingKey;
+    if (inFlightSidebarPrefsRef.current > 0) {
+      return;
+    }
+    if (Object.keys(incoming).length === 0) {
+      return;
+    }
+    const merged: SidebarViewPrefs = { ...latestSidebarPrefsRef.current, ...incoming };
+    if (
+      canonicalSidebarPrefsKey(merged) ===
+      canonicalSidebarPrefsKey(latestSidebarPrefsRef.current)
+    ) {
+      return;
+    }
+    latestSidebarPrefsRef.current = merged;
+    saveLocalSidebarPrefs(merged);
+    setLocalSidebarPrefs(merged);
+  }, [settings?.sidebarPrefs]);
+
+  const sidebarPrefs = localSidebarPrefs;
+
+  useEffect(() => {
+    if (sidebarPrefs.mode === 'list' || sidebarPrefs.mode === 'grid') {
+      lastExpandedSidebarModeRef.current = sidebarPrefs.mode;
+    }
+  }, [sidebarPrefs.mode]);
+
+  const sidebarCollapsed = !sidebarOpen || sidebarPrefs.mode === 'rail';
+  const effectiveSidebarWidth =
+    isNarrowViewport || sidebarFullyHidden
+      ? 0
+      : sidebarCollapsed
+        ? 60
+        : Math.min(380, Math.max(196, sidebarPrefs.widthPx ?? 244));
+  const canSplitSideBySide =
+    viewportWidth >= 1040 && viewportWidth - effectiveSidebarWidth >= 700;
+  const isCompactBridgeViewport = !canSplitSideBySide;
+
+  const handleSidebarPrefsChange = useCallback((patch: Partial<SidebarViewPrefs>) => {
+    if (patch.mode && patch.mode !== 'rail') {
+      setSidebarFullyHidden(false);
+      setSidebarOpen(true);
+    }
+    const next: SidebarViewPrefs = { ...latestSidebarPrefsRef.current, ...patch };
+    latestSidebarPrefsRef.current = next;
+    const seq = ++sidebarPrefsSeqRef.current;
+    inFlightSidebarPrefsRef.current += 1;
+    setLocalSidebarPrefs(next);
+    saveLocalSidebarPrefs(next);
+
+    sidebarPrefsWriteQueueRef.current = sidebarPrefsWriteQueueRef.current
+      .then(async () => {
+        if (seq !== sidebarPrefsSeqRef.current) {
+          return;
+        }
+        const payload = latestSidebarPrefsRef.current;
+        try {
+          const updated = await bridge.updateSettings({ sidebarPrefs: payload });
+          if (seq === sidebarPrefsSeqRef.current && updated?.sidebarPrefs) {
+            lastServerSidebarPrefsKeyRef.current = canonicalSidebarPrefsKey(
+              sanitizeSidebarPrefs(updated.sidebarPrefs),
+            );
+          }
+        } catch {
+          // Keep optimistic local preference persisted in localStorage
+        }
+      })
+      .finally(() => {
+        inFlightSidebarPrefsRef.current = Math.max(0, inFlightSidebarPrefsRef.current - 1);
+      });
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    if (isNarrowViewport) {
+      setSidebarFullyHidden(false);
+      setSidebarOpen((v) => !v);
+      return;
+    }
+    if (sidebarFullyHidden) {
+      setSidebarFullyHidden(false);
+      setSidebarOpen(true);
+      if (sidebarPrefs.mode === 'rail') {
+        handleSidebarPrefsChange({ mode: lastExpandedSidebarModeRef.current });
+      }
+      return;
+    }
+    if (sidebarOpen && sidebarPrefs.mode !== 'rail') {
+      setSidebarOpen(false);
+      return;
+    }
+    setSidebarOpen(true);
+    if (sidebarPrefs.mode === 'rail') {
+      handleSidebarPrefsChange({ mode: lastExpandedSidebarModeRef.current });
+    }
+  }, [
+    handleSidebarPrefsChange,
+    isNarrowViewport,
+    sidebarFullyHidden,
+    sidebarOpen,
+    sidebarPrefs.mode,
+  ]);
+
+  const handleToggleSidebarHidden = useCallback(() => {
+    setSidebarFullyHidden((prev) => {
+      const next = !prev;
+      if (!next) {
+        setSidebarOpen(true);
+        toast.info('已恢复左侧栏显示');
+      } else {
+        toast.info('已彻底隐藏左侧栏，按 Ctrl+B 或通过 Ctrl+K 可随时恢复');
+      }
+      return next;
+    });
+  }, [toast]);
+
+  const handleSetSidebarViewMode = useCallback(
+    (mode: SidebarLayoutMode) => {
+      handleSidebarPrefsChange({ mode });
+      const label = mode === 'grid' ? '图标网格' : mode === 'rail' ? '图标轨' : '列表';
+      toast.success(`侧栏已切换为「${label}」视图`);
+    },
+    [handleSidebarPrefsChange, toast],
+  );
+
+  const handleSetDefaultModel = useCallback(
+    async (modelId: string, thoughtLevel?: AcpThoughtLevel) => {
+      try {
+        const patch: Partial<AppSettings> = thoughtLevel
+          ? { defaultModel: modelId, defaultThoughtLevel: thoughtLevel }
+          : { defaultModel: modelId };
+        await bridge.updateSettings(patch);
+        toast.success(
+          `已切换默认模型为 ${modelId}${thoughtLevel ? ` (${thoughtLevel})` : ''}`,
+        );
+      } catch (err) {
+        toast.error(`切换默认模型失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [toast],
+  );
 
   const jamsById = useMemo(() => new Map<JamId, Jam>(jams.map((j) => [j.id, j])), [jams]);
   const captainsById = useMemo(
@@ -364,22 +645,21 @@ export const App: React.FC = () => {
         setActiveJamId(entry.sessionId);
         setSubView('chat');
       }
-      setWorkspaceNotice(null);
     },
     [navState.entries, isNavEntryValid, closeSidebarIfNarrow, jamsById],
   );
 
   const handleNavBack = useCallback(() => {
     if (prevValidNavIndex >= 0) {
-      applyNavHistoryAt(prevValidNavIndex);
+      guardLeaveSettings(() => applyNavHistoryAt(prevValidNavIndex));
     }
-  }, [prevValidNavIndex, applyNavHistoryAt]);
+  }, [prevValidNavIndex, applyNavHistoryAt, guardLeaveSettings]);
 
   const handleNavForward = useCallback(() => {
     if (nextValidNavIndex >= 0) {
-      applyNavHistoryAt(nextValidNavIndex);
+      guardLeaveSettings(() => applyNavHistoryAt(nextValidNavIndex));
     }
-  }, [nextValidNavIndex, applyNavHistoryAt]);
+  }, [nextValidNavIndex, applyNavHistoryAt, guardLeaveSettings]);
 
   // Initial selection & graceful recovery if active captain/crew/session disappears
   useEffect(() => {
@@ -499,9 +779,10 @@ export const App: React.FC = () => {
     pushNavHistory,
   ]);
 
-  // Lazy-load JSONL history events whenever activeJamId changes
+  // Lazy-load JSONL history events whenever activeJamId changes (skip already hydrated streams)
   useEffect(() => {
     if (!snapshot || !activeJamId || !jamsById.has(activeJamId)) return;
+    if (bridge.isEventsHydrated(activeJamId)) return;
     void bridge.loadEvents(activeJamId).catch(() => undefined);
   }, [snapshot !== null, activeJamId]);
 
@@ -524,59 +805,75 @@ export const App: React.FC = () => {
   const handleSelectCaptain = useCallback(
     (captainId: CaptainId, force = false) => {
       if (!force && (!captainsById.has(captainId) || !jamsById.has(captainId))) return;
-      if (force) {
-        pendingCreatedCaptainIdRef.current = captainId;
-      }
-      closeSidebarIfNarrow();
-      setViewMode('captain');
-      setActiveCaptainId(captainId);
-      setActiveJamId(captainId);
-      setSubView('chat');
-      setWorkspaceNotice(null);
-      pushNavHistory({
-        viewMode: 'captain',
-        captainId,
-        sessionId: activeSessionId,
-        jamId: captainId,
-      });
-    },
-    [captainsById, jamsById, closeSidebarIfNarrow, activeSessionId, pushNavHistory],
-  );
-
-  const handleSelectCrew = useCallback(
-    (captainId: CaptainId, crewJamId: JamId, openDiff = false) => {
-      if (!captainsById.has(captainId) || !jamsById.has(crewJamId)) return;
-      closeSidebarIfNarrow();
-      setViewMode('captain');
-      setActiveCaptainId(captainId);
-      setWorkspaceNotice(null);
-
-      if (canSplitSideBySide) {
+      const run = () => {
+        if (force) {
+          pendingCreatedCaptainIdRef.current = captainId;
+        }
+        closeSidebarIfNarrow();
+        setViewMode('captain');
+        setActiveCaptainId(captainId);
         setActiveJamId(captainId);
         setSubView('chat');
-        setSplitCrewIdByCaptain((prev) => ({ ...prev, [captainId]: crewJamId }));
-        setSplitCrewSubViewByCaptain((prev) => ({
-          ...prev,
-          [captainId]: openDiff ? 'diff' : 'chat',
-        }));
-        setRightPaneModeByCaptain((prev) => ({ ...prev, [captainId]: 'crew' }));
-        setBridgeOpen(true);
         pushNavHistory({
           viewMode: 'captain',
           captainId,
           sessionId: activeSessionId,
           jamId: captainId,
         });
+      };
+      if (force) {
+        setSettingsDirty(false);
+        setPendingSettingsLeave(null);
+        run();
         return;
       }
+      guardLeaveSettings(run);
+    },
+    [
+      captainsById,
+      jamsById,
+      closeSidebarIfNarrow,
+      activeSessionId,
+      pushNavHistory,
+      guardLeaveSettings,
+    ],
+  );
 
-      setActiveJamId(crewJamId);
-      setSubView(openDiff ? 'diff' : 'chat');
-      pushNavHistory({
-        viewMode: 'captain',
-        captainId,
-        sessionId: activeSessionId,
-        jamId: crewJamId,
+  const handleSelectCrew = useCallback(
+    (captainId: CaptainId, crewJamId: JamId, openDiff = false) => {
+      if (!captainsById.has(captainId) || !jamsById.has(crewJamId)) return;
+      guardLeaveSettings(() => {
+        closeSidebarIfNarrow();
+        setViewMode('captain');
+        setActiveCaptainId(captainId);
+
+        if (canSplitSideBySide) {
+          setActiveJamId(captainId);
+          setSubView('chat');
+          setSplitCrewIdByCaptain((prev) => ({ ...prev, [captainId]: crewJamId }));
+          setSplitCrewSubViewByCaptain((prev) => ({
+            ...prev,
+            [captainId]: openDiff ? 'diff' : 'chat',
+          }));
+          setRightPaneModeByCaptain((prev) => ({ ...prev, [captainId]: 'crew' }));
+          setBridgeOpen(true);
+          pushNavHistory({
+            viewMode: 'captain',
+            captainId,
+            sessionId: activeSessionId,
+            jamId: captainId,
+          });
+          return;
+        }
+
+        setActiveJamId(crewJamId);
+        setSubView(openDiff ? 'diff' : 'chat');
+        pushNavHistory({
+          viewMode: 'captain',
+          captainId,
+          sessionId: activeSessionId,
+          jamId: crewJamId,
+        });
       });
     },
     [
@@ -586,6 +883,7 @@ export const App: React.FC = () => {
       canSplitSideBySide,
       activeSessionId,
       pushNavHistory,
+      guardLeaveSettings,
     ],
   );
 
@@ -597,7 +895,6 @@ export const App: React.FC = () => {
       setActiveCaptainId(captainId);
       setActiveJamId(crewJamId);
       setSubView(openDiff ? 'diff' : 'chat');
-      setWorkspaceNotice(null);
       pushNavHistory({
         viewMode: 'captain',
         captainId,
@@ -613,20 +910,28 @@ export const App: React.FC = () => {
       const target = jamsById.get(sessionJamId);
       const isPending = pendingSessionJam?.id === sessionJamId;
       if (!isPending && (!target || target.role !== 'session')) return;
-      closeSidebarIfNarrow();
-      setViewMode('session');
-      setActiveSessionId(sessionJamId);
-      setActiveJamId(sessionJamId);
-      setSubView('chat');
-      setWorkspaceNotice(null);
-      pushNavHistory({
-        viewMode: 'session',
-        captainId: activeCaptainId,
-        sessionId: sessionJamId,
-        jamId: sessionJamId,
+      guardLeaveSettings(() => {
+        closeSidebarIfNarrow();
+        setViewMode('session');
+        setActiveSessionId(sessionJamId);
+        setActiveJamId(sessionJamId);
+        setSubView('chat');
+        pushNavHistory({
+          viewMode: 'session',
+          captainId: activeCaptainId,
+          sessionId: sessionJamId,
+          jamId: sessionJamId,
+        });
       });
     },
-    [jamsById, pendingSessionJam, closeSidebarIfNarrow, activeCaptainId, pushNavHistory],
+    [
+      jamsById,
+      pendingSessionJam,
+      closeSidebarIfNarrow,
+      activeCaptainId,
+      pushNavHistory,
+      guardLeaveSettings,
+    ],
   );
 
   const handleCreateSession = useCallback(async () => {
@@ -646,7 +951,6 @@ export const App: React.FC = () => {
       setActiveSessionId(createdJam.id);
       setActiveJamId(createdJam.id);
       setSubView('chat');
-      setWorkspaceNotice(null);
       pushNavHistory({
         viewMode: 'session',
         captainId: activeCaptainId,
@@ -654,11 +958,11 @@ export const App: React.FC = () => {
         jamId: createdJam.id,
       });
     } catch (err) {
-      setWorkspaceNotice(
+      toast.error(
         `新建独立会话失败：${err instanceof Error ? err.message : String(err)}`,
       );
     }
-  }, [activeCaptainId, closeSidebarIfNarrow, persistPinnedSessionTabs, pushNavHistory]);
+  }, [activeCaptainId, closeSidebarIfNarrow, persistPinnedSessionTabs, pushNavHistory, toast]);
 
   const handlePinSessionTab = useCallback(
     (sessionJamId: JamId, activate = true) => {
@@ -677,7 +981,6 @@ export const App: React.FC = () => {
         setActiveSessionId(sessionJamId);
         setActiveJamId(sessionJamId);
         setSubView('chat');
-        setWorkspaceNotice(null);
         pushNavHistory({
           viewMode: 'session',
           captainId: activeCaptainId,
@@ -730,15 +1033,24 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSelectNeedsYou = useCallback(() => {
-    closeSidebarIfNarrow();
-    setViewMode('needs_you');
-    pushNavHistory({
-      viewMode: 'needs_you',
-      captainId: activeCaptainId,
-      sessionId: activeSessionId,
-      jamId: activeJamId,
+    guardLeaveSettings(() => {
+      closeSidebarIfNarrow();
+      setViewMode('needs_you');
+      pushNavHistory({
+        viewMode: 'needs_you',
+        captainId: activeCaptainId,
+        sessionId: activeSessionId,
+        jamId: activeJamId,
+      });
     });
-  }, [closeSidebarIfNarrow, activeCaptainId, activeSessionId, activeJamId, pushNavHistory]);
+  }, [
+    guardLeaveSettings,
+    closeSidebarIfNarrow,
+    activeCaptainId,
+    activeSessionId,
+    activeJamId,
+    pushNavHistory,
+  ]);
 
   const handleOpenSettings = useCallback(() => {
     closeSidebarIfNarrow();
@@ -756,7 +1068,60 @@ export const App: React.FC = () => {
     void bridge.setTheme(theme);
   }, []);
 
-  // Unified Shortcut Dispatcher (MyGo native `captain-shortcut` + DOM fallback)
+  const orderedActiveCaptains = useMemo(() => {
+    return captains
+      .filter((c) => !c.archived)
+      .map((c, idx) => ({ c, idx }))
+      .sort((a, b) => {
+        const pinDiff = (b.c.pinned ? 1 : 0) - (a.c.pinned ? 1 : 0);
+        if (pinDiff !== 0) return pinDiff;
+        const orderA = typeof a.c.sortOrder === 'number' ? a.c.sortOrder : a.idx;
+        const orderB = typeof b.c.sortOrder === 'number' ? b.c.sortOrder : b.idx;
+        return orderA - orderB;
+      })
+      .map((item) => item.c);
+  }, [captains]);
+
+  const handleOpenInboxJam = useCallback(
+    (captainId: CaptainId, jamId: JamId) => {
+      const targetJam = jamsById.get(jamId);
+      if (targetJam && targetJam.role === 'session') {
+        handleSelectSession(jamId);
+      } else if (captainId === jamId) {
+        handleSelectCaptain(captainId);
+      } else {
+        handleSelectCrew(captainId, jamId, false);
+      }
+    },
+    [jamsById, handleSelectSession, handleSelectCaptain, handleSelectCrew],
+  );
+
+  const stepPendingAsks = useCallback(
+    (delta: -1 | 1) => {
+      if (viewModeRef.current === 'needs_you') {
+        window.dispatchEvent(new CustomEvent('captain-inbox-step', { detail: { delta } }));
+        return;
+      }
+      const liveAsks = asks
+        .filter((a) => a.status === 'live')
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+      if (liveAsks.length === 0) {
+        toast.info('当前没有待处理审批');
+        return;
+      }
+      const curIdx = liveAsks.findIndex((a) => a.jamId === activeJamId);
+      const baseIdx = curIdx >= 0 ? curIdx : delta > 0 ? -1 : 0;
+      const nextIdx = (baseIdx + delta + liveAsks.length) % liveAsks.length;
+      const nextAsk = liveAsks[nextIdx];
+      const capId =
+        nextAsk.captainId || jamsById.get(nextAsk.jamId)?.captainId || nextAsk.jamId;
+      handleOpenInboxJam(capId, nextAsk.jamId);
+      toast.info(`待处理审批 (${nextIdx + 1}/${liveAsks.length})`);
+    },
+    [activeJamId, asks, handleOpenInboxJam, jamsById, toast],
+  );
+
+  // Unified Shortcut Dispatcher (MyGo native `captain-shortcut` + DOM fallback + Wave 3 reserved combos)
   const triggerShortcutAction = useCallback(
     (action: ShortcutAction) => {
       const now = Date.now();
@@ -772,7 +1137,7 @@ export const App: React.FC = () => {
           setModal({ type: 'new_captain' });
           break;
         case 'toggle-sidebar':
-          setSidebarOpen((v) => !v);
+          handleToggleSidebar();
           break;
         case 'open-settings':
           setCmdPaletteOpen(false);
@@ -783,55 +1148,93 @@ export const App: React.FC = () => {
           break;
       }
     },
-    [handleOpenSettings],
+    [handleOpenSettings, handleToggleSidebar],
   );
 
   useEffect(() => {
+    const newSessionCombo = APP_SHORTCUTS.find((s) => s.id === 'new-session')?.combo;
+    const prevTabCombo = APP_SHORTCUTS.find((s) => s.id === 'prev-tab')?.combo;
+    const nextTabCombo = APP_SHORTCUTS.find((s) => s.id === 'next-tab')?.combo;
+    const focusComposerCombo = APP_SHORTCUTS.find((s) => s.id === 'focus-composer')?.combo;
+
     const unsubNative = bridge.onShortcut((ev) => {
       triggerShortcutAction(ev.action);
     });
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
       const editable = isEditableEventTarget(e.target);
 
-      // Browser/Capy-style Alt+Left / Alt+Right history navigation
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !editable) {
-        if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          handleNavBack();
-          return;
-        }
-        if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          handleNavForward();
-          return;
-        }
-      }
-
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-      const key = e.key.toLowerCase();
-
-      // Ctrl+K is globally available to open/close the command palette
-      if (key === 'k') {
+      // Focus composer shortcut (Ctrl+L)
+      if (focusComposerCombo && matchesShortcutCombo(e, focusComposerCombo)) {
+        if (document.querySelector('[aria-modal="true"]')) return;
         e.preventDefault();
-        triggerShortcutAction('command-palette');
+        if (viewModeRef.current === 'needs_you' || viewModeRef.current === 'settings') {
+          if (activeCaptainId) {
+            handleSelectCaptain(activeCaptainId);
+          } else if (activeSessionId) {
+            handleSelectSession(activeSessionId);
+          }
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('captain-focus-composer'));
+          }, 30);
+        } else {
+          window.dispatchEvent(new CustomEvent('captain-focus-composer'));
+        }
         return;
       }
 
-      // Never steal focus or override editing shortcuts inside inputs/textareas/contentEditable
-      if (editable) return;
+      // New standalone session (Ctrl+Shift+N)
+      if (!editable && newSessionCombo && matchesShortcutCombo(e, newSessionCombo)) {
+        e.preventDefault();
+        setCmdPaletteOpen(false);
+        void handleCreateSession();
+        return;
+      }
 
-      if (key === 'n') {
+      // Cycle pending asks / inbox (Alt+[ / Alt+])
+      if (!editable && prevTabCombo && matchesShortcutCombo(e, prevTabCombo)) {
+        if (document.querySelector('[aria-modal="true"]')) return;
         e.preventDefault();
-        triggerShortcutAction('new-thread');
-      } else if (key === 'b') {
+        stepPendingAsks(-1);
+        return;
+      }
+      if (!editable && nextTabCombo && matchesShortcutCombo(e, nextTabCombo)) {
+        if (document.querySelector('[aria-modal="true"]')) return;
         e.preventDefault();
-        triggerShortcutAction('toggle-sidebar');
-      } else if (key === ',') {
+        stepPendingAsks(1);
+        return;
+      }
+
+      // Quick switch active captain slot (Ctrl+1..9)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key >= '1' &&
+        e.key <= '9' &&
+        !document.querySelector('[aria-modal="true"]')
+      ) {
+        const slotIdx = Number(e.key) - 1;
+        const target = orderedActiveCaptains[slotIdx];
+        if (target) {
+          e.preventDefault();
+          handleSelectCaptain(target.jamId);
+          return;
+        }
+      }
+
+      const matched = findMatchingAppShortcut(e, editable);
+      if (!matched) return;
+
+      if (matched.id === 'nav-back') {
         e.preventDefault();
-        triggerShortcutAction('open-settings');
-      } else if (key === '/' || e.code === 'Slash') {
+        handleNavBack();
+      } else if (matched.id === 'nav-forward') {
         e.preventDefault();
-        triggerShortcutAction('toggle-shortcuts');
+        handleNavForward();
+      } else if (matched.action) {
+        e.preventDefault();
+        triggerShortcutAction(matched.action);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -839,7 +1242,18 @@ export const App: React.FC = () => {
       unsubNative();
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [triggerShortcutAction, handleNavBack, handleNavForward]);
+  }, [
+    activeCaptainId,
+    activeSessionId,
+    handleCreateSession,
+    handleNavBack,
+    handleNavForward,
+    handleSelectCaptain,
+    handleSelectSession,
+    orderedActiveCaptains,
+    stepPendingAsks,
+    triggerShortcutAction,
+  ]);
 
   // Shell-level folder drop interception: never leak dropped folders into ChatPane's file attachment pipeline
   useEffect(() => {
@@ -878,50 +1292,55 @@ export const App: React.FC = () => {
       await bridge.setWorkspace(targetJamId, pendingDroppedFolder);
       const folderName =
         pendingDroppedFolder.split(/[\\/]/).filter(Boolean).pop() || pendingDroppedFolder;
-      setWorkspaceNotice(
+      toast.success(
         viewMode === 'session'
           ? `已绑定当前会话工作区为「${folderName}」`
           : `已绑定当前船长工作区为「${folderName}」`,
       );
       setPendingDroppedFolder(null);
     } catch (err) {
-      setWorkspaceNotice(
+      toast.error(
         `绑定工作区失败：${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       setBindingFolder(false);
     }
-  }, [pendingDroppedFolder, viewMode, activeCaptainId, activeSessionId]);
+  }, [pendingDroppedFolder, viewMode, activeCaptainId, activeSessionId, toast]);
 
   const handleCopyLoginCmd = useCallback(() => {
     void copyCommandText('antigravity login').then((ok) => {
-      if (!ok) return;
+      if (!ok) {
+        toast.warning('未能写入剪贴板，请手动输入 antigravity login');
+        return;
+      }
       setCopiedLoginCmd(true);
+      toast.success('已复制 antigravity login 命令');
       window.setTimeout(() => setCopiedLoginCmd(false), 1800);
     });
-  }, []);
+  }, [toast]);
 
   const handleProbeRuntimeBanner = useCallback(async () => {
     setProbingRuntime(true);
     try {
       await bridge.probeRuntime({ fullAcp: true });
+      toast.success('已完成 ACP 运行时探测');
     } catch (err) {
-      setWorkspaceNotice(`探测 ACP 失败：${err instanceof Error ? err.message : String(err)}`);
+      toast.error(`探测 ACP 失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setProbingRuntime(false);
     }
-  }, []);
+  }, [toast]);
 
   const handleClearInterruptedNotices = useCallback(async () => {
     setClearingInterrupted(true);
     try {
       await bridge.clearInterruptedNotices();
     } catch (err) {
-      setWorkspaceNotice(`清除中断提示失败：${err instanceof Error ? err.message : String(err)}`);
+      toast.error(`清除中断提示失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setClearingInterrupted(false);
     }
-  }, []);
+  }, [toast]);
 
   const handleJumpInterruptedNotice = useCallback(
     (notice: InterruptedNotice) => {
@@ -1067,12 +1486,12 @@ export const App: React.FC = () => {
           setActiveJamId(activeCaptainId);
           setSubView('chat');
         }
-        setWorkspaceNotice(`已归档船员 ${crewJam.code}`);
+        toast.success(`已归档船员 ${crewJam.code}`);
       } catch (err) {
-        setWorkspaceNotice(err instanceof Error ? err.message : String(err));
+        toast.error(err instanceof Error ? err.message : String(err));
       }
     },
-    [worktrees, activeJamId, activeCaptainId],
+    [worktrees, activeJamId, activeCaptainId, toast],
   );
 
   // Resolved active captain + active session + jams + scoped data
@@ -1090,6 +1509,10 @@ export const App: React.FC = () => {
     if (pendingSessionJam && pendingSessionJam.id === activeSessionId) return pendingSessionJam;
     return null;
   }, [activeSessionId, jamsById, pendingSessionJam]);
+
+  const activeSessionEvents = useJamEvents(
+    viewMode === 'session' ? activeSessionJam?.id : null,
+  );
 
   const activeSessionAsks = useMemo(() => {
     if (!activeSessionJam) return [];
@@ -1207,6 +1630,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!snapshot || !splitCrewLoadJamId || !jamsById.has(splitCrewLoadJamId)) return;
+    if (bridge.isEventsHydrated(splitCrewLoadJamId)) return;
     void bridge.loadEvents(splitCrewLoadJamId).catch(() => undefined);
   }, [snapshot !== null, splitCrewLoadJamId]);
 
@@ -1218,13 +1642,241 @@ export const App: React.FC = () => {
     void bridge.markRead(splitCrewLoadJamId).catch(() => undefined);
   }, [snapshot !== null, splitCrewLoadJamId, splitCrewJamUnread]);
 
+  const stripContextTitle = useMemo(() => {
+    if (!snapshot) return '反重力舰队';
+    if (viewMode === 'settings') return '全局设置';
+    if (viewMode === 'needs_you') {
+      return liveAskCount > 0 ? `待你审批 (${liveAskCount})` : '待你审批';
+    }
+    if (viewMode === 'session' && activeSessionJam) {
+      return `独立会话 · ${activeSessionJam.title || activeSessionJam.code}`;
+    }
+    if (activeCaptain) {
+      if (activeJam && activeJam.id !== activeCaptain.jamId) {
+        return `${activeCaptain.alias} · ${activeJam.title || activeJam.code}`;
+      }
+      return activeCaptain.alias;
+    }
+    return '反重力舰队';
+  }, [snapshot, viewMode, liveAskCount, activeSessionJam, activeCaptain, activeJam]);
+
+  const handleReconnect = useCallback(() => bridge.forceReconnect(), []);
+  const handleOpenNewCaptainModal = useCallback(
+    () =>
+      setModal({
+        type: 'new_captain',
+        initialWorkspacePath: onboardingWorkspacePath || undefined,
+      }),
+    [onboardingWorkspacePath],
+  );
+  const handlePickOnboardingWorkspace = useCallback(async () => {
+    try {
+      const picked = await bridge.pickFolder(
+        onboardingWorkspacePath || undefined,
+        '选择舰队默认工作区目录',
+      );
+      if (picked) {
+        setOnboardingWorkspacePath(picked);
+        const name = picked.split(/[\\/]/).filter(Boolean).pop() || picked;
+        toast.success(`已选定工作区「${name}」`);
+      }
+    } catch (err) {
+      toast.error(`选择目录失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [onboardingWorkspacePath, toast]);
+  const handleOpenCommandPalette = useCallback(() => setCmdPaletteOpen(true), []);
+  const handleCreateSessionCb = useCallback(() => {
+    void handleCreateSession();
+  }, [handleCreateSession]);
+  const handleSidebarOpenDispatchCrew = useCallback(
+    (captainId: CaptainId) => setModal({ type: 'dispatch_crew', captainId }),
+    [],
+  );
+  const handleWorkspaceOpenDispatchCrew = useCallback(
+    (defaultTaskId?: TaskId) => {
+      if (!activeCaptainId) return;
+      setModal({ type: 'dispatch_crew', captainId: activeCaptainId, defaultTaskId });
+    },
+    [activeCaptainId],
+  );
+  const handleOpenMergeModal = useCallback(
+    (worktree: WorktreeRecord, crewJam: Jam) =>
+      setModal({ type: 'merge_worktree', worktree, crewJam }),
+    [],
+  );
+  const handleRequestArchiveCrewCb = useCallback(
+    (crewJam: Jam) => {
+      void handleRequestArchiveCrew(crewJam);
+    },
+    [handleRequestArchiveCrew],
+  );
+  const handleToggleBridge = useCallback(() => setBridgeOpen((v) => !v), []);
+  const handleOpenBridge = useCallback(
+    (tab?: BridgeTab) => {
+      if (!activeCaptainId) return;
+      if (tab) setBridgeTab(tab);
+      setRightPaneModeByCaptain((prev) => ({
+        ...prev,
+        [activeCaptainId]: 'bridge',
+      }));
+      setBridgeOpen(true);
+    },
+    [activeCaptainId],
+  );
+  const handleRightPaneModeChange = useCallback(
+    (mode: 'crew' | 'bridge') => {
+      if (!activeCaptainId) return;
+      setRightPaneModeByCaptain((prev) => ({
+        ...prev,
+        [activeCaptainId]: mode,
+      }));
+      setBridgeOpen(true);
+    },
+    [activeCaptainId],
+  );
+  const handleCaptainSelectCrew = useCallback(
+    (crewJamId: JamId, openDiff?: boolean) => {
+      if (!activeCaptainId) return;
+      handleSelectCrew(activeCaptainId, crewJamId, openDiff);
+    },
+    [activeCaptainId, handleSelectCrew],
+  );
+  const handleSelectSplitCrew = useCallback(
+    (crewJamId: JamId, openDiff?: boolean) => {
+      if (!activeCaptainId) return;
+      setSplitCrewIdByCaptain((prev) => ({
+        ...prev,
+        [activeCaptainId]: crewJamId,
+      }));
+      if (openDiff !== undefined) {
+        setSplitCrewSubViewByCaptain((prev) => ({
+          ...prev,
+          [activeCaptainId]: openDiff ? 'diff' : 'chat',
+        }));
+      }
+      setRightPaneModeByCaptain((prev) => ({
+        ...prev,
+        [activeCaptainId]: 'crew',
+      }));
+      setBridgeOpen(true);
+    },
+    [activeCaptainId],
+  );
+  const handleSplitSubViewChange = useCallback(
+    (view: 'chat' | 'diff') => {
+      if (!activeCaptainId) return;
+      setSplitCrewSubViewByCaptain((prev) => ({
+        ...prev,
+        [activeCaptainId]: view,
+      }));
+    },
+    [activeCaptainId],
+  );
+  const handleSelectMainTabCrew = useCallback(
+    (crewJamId: JamId, openDiff?: boolean) => {
+      if (!activeCaptainId) return;
+      handleSelectMainPinnedCrew(activeCaptainId, crewJamId, openDiff);
+    },
+    [activeCaptainId, handleSelectMainPinnedCrew],
+  );
+  const handlePinCrewTabCb = useCallback(
+    (capId: CaptainId, crewJamId: JamId) => handlePinCrewTab(capId, crewJamId, true),
+    [handlePinCrewTab],
+  );
+  const handleUnpinCrewTabCb = useCallback(
+    (crewJamId: JamId) => {
+      if (!activeCaptainId) return;
+      handleUnpinCrewTab(activeCaptainId, crewJamId);
+    },
+    [activeCaptainId, handleUnpinCrewTab],
+  );
+  const handleReorderPinnedCrewTabs = useCallback(
+    (capId: CaptainId, nextOrder: JamId[]) => {
+      setPinnedCrewTabsByCaptain((prev) => {
+        const next = { ...prev, [capId]: nextOrder };
+        persistPinnedCrewTabs(next);
+        return next;
+      });
+    },
+    [persistPinnedCrewTabs],
+  );
+  const handleBackToCaptain = useCallback(() => {
+    if (!activeCaptainId) return;
+    handleSelectCaptain(activeCaptainId);
+  }, [activeCaptainId, handleSelectCaptain]);
+  const handlePinSessionTabCb = useCallback(
+    (sessionJamId: JamId) => handlePinSessionTab(sessionJamId, true),
+    [handlePinSessionTab],
+  );
+  const handleReorderPinnedSessionTabs = useCallback(
+    (nextOrder: JamId[]) => {
+      setPinnedSessionTabIds(nextOrder);
+      persistPinnedSessionTabs(nextOrder);
+    },
+    [persistPinnedSessionTabs],
+  );
+  const handleSelectTask = useCallback(
+    (capId: CaptainId, taskId?: TaskId) => {
+      handleSelectCaptain(capId);
+      setBridgeTab('tasks');
+      setRightPaneModeByCaptain((prev) => ({ ...prev, [capId]: 'bridge' }));
+      setBridgeOpen(true);
+      if (taskId) {
+        toast.info(`已打开任务板 · ${taskId}`);
+      }
+    },
+    [handleSelectCaptain, toast],
+  );
+  const handleEditCaptain = useCallback((cap: CaptainMeta) => {
+    setEditingCaptainId(cap.jamId);
+  }, []);
+  const handlePreviewImage = useCallback((src: string, alt?: string) => {
+    const trimmed = src.trim();
+    const localPath = /^file:\/\//i.test(trimmed)
+      ? trimmed.replace(/^file:\/\//i, '')
+      : /^[A-Za-z]:[\\/]|^\\\\/.test(trimmed) ||
+          (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.startsWith('/api/'))
+        ? trimmed
+        : undefined;
+    setLightboxImage({ src: trimmed, alt, localPath });
+  }, []);
+  const handleAppGenUiAction = useCallback(
+    (action: GenUiHostAction) => {
+      if (action.type === 'fill_prompt') {
+        toast.info('已将提示词填入输入框');
+      } else if (action.type === 'send_prompt') {
+        toast.success('已执行交互组件动作并发送消息');
+      }
+    },
+    [toast],
+  );
+
+  const editingCaptain = useMemo(
+    () => (editingCaptainId ? captainsById.get(editingCaptainId) ?? null : null),
+    [editingCaptainId, captainsById],
+  );
+  const existingGroupTags = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          captains
+            .map((c) => (c.groupTag ?? '').trim())
+            .filter(Boolean),
+        ),
+      ),
+    [captains],
+  );
+
   // Loading / Waiting State before first snapshot arrives
   if (!snapshot) {
     return (
       <div className="app-shell">
         <header className="capy-window-strip app-drag-header">
           <div className="capy-strip-left no-drag">
-            <span className="capy-header-brand">反重力舰队</span>
+            <span className="capy-header-brand">
+              <IconBrandBadge size={17} />
+              <span>反重力舰队</span>
+            </span>
           </div>
           <div className="capy-strip-spacer" />
         </header>
@@ -1249,7 +1901,7 @@ export const App: React.FC = () => {
                     type="button"
                     className="btn primary"
                     style={{ marginTop: 8 }}
-                    onClick={() => bridge.forceReconnect()}
+                    onClick={handleReconnect}
                   >
                     {store.endpoint ? '重新连接' : '重试连接'}
                   </button>
@@ -1284,10 +1936,18 @@ export const App: React.FC = () => {
         <div className="capy-strip-left no-drag">
           <button
             type="button"
-            className={`capy-strip-icon-btn ${sidebarOpen ? 'active' : ''}`}
-            title={sidebarOpen ? '收起左侧栏 (Ctrl+B)' : '展开左侧栏 (Ctrl+B)'}
-            aria-label={sidebarOpen ? '收起左侧栏' : '展开左侧栏'}
-            onClick={() => setSidebarOpen((v) => !v)}
+            className={`capy-strip-icon-btn ${!sidebarFullyHidden && !sidebarCollapsed ? 'active' : ''}`}
+            title={
+              sidebarFullyHidden
+                ? '恢复显示左侧栏 (Ctrl+B)'
+                : sidebarCollapsed
+                  ? '展开左侧栏 (Ctrl+B)'
+                  : '收起为 60px 图标轨 (Ctrl+B)'
+            }
+            aria-label={
+              sidebarFullyHidden || sidebarCollapsed ? '展开左侧栏' : '收起为图标轨'
+            }
+            onClick={handleToggleSidebar}
           >
             <IconSidebar size={15} />
           </button>
@@ -1315,23 +1975,71 @@ export const App: React.FC = () => {
           </div>
           <button
             type="button"
-            className="capy-strip-icon-btn"
+            className="capy-strip-search-pill"
             title="命令面板 (Ctrl+K)"
             aria-label="打开命令面板"
-            onClick={() => setCmdPaletteOpen(true)}
+            onClick={handleOpenCommandPalette}
           >
-            <IconSearch size={14} />
+            <IconSearch size={13} />
+            <span>搜索或跳转…</span>
+            <kbd>Ctrl+K</kbd>
           </button>
         </div>
-        <div className="capy-strip-spacer" />
+        <div className="capy-strip-spacer">
+          <span className="capy-strip-brand">
+            <IconBrandBadge size={16} />
+            <span className="capy-strip-brand-title">{stripContextTitle}</span>
+          </span>
+        </div>
       </header>
 
       {/* Global Top Status Strip (visible across 0-captain welcome, captain workspace, inbox, settings) */}
       {(showDisconnectedBanner ||
         showRuntimeBanner ||
         interruptedNotices.length > 0 ||
+        pendingSettingsLeave ||
         pendingDroppedFolder) && (
         <div style={{ display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
+          {pendingSettingsLeave && (
+            <div className="capy-notice-banner" role="alert">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  flex: 1,
+                  minWidth: 0,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <IconAlertTriangle size={13.5} />
+                <span style={{ fontSize: 12 }}>
+                  设置页有未保存的更改，离开将放弃本次未保存的修改。
+                </span>
+              </div>
+              <div className="header-error-banner-actions">
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setPendingSettingsLeave(null)}
+                >
+                  留在设置
+                </button>
+                <button
+                  type="button"
+                  className="btn sm danger"
+                  onClick={() => {
+                    const action = pendingSettingsLeave;
+                    setSettingsDirty(false);
+                    setPendingSettingsLeave(null);
+                    action();
+                  }}
+                >
+                  放弃并离开
+                </button>
+              </div>
+            </div>
+          )}
           {showDisconnectedBanner && (
             <div
               className={store.status === 'error' ? 'header-error-banner' : 'offline-banner'}
@@ -1346,7 +2054,9 @@ export const App: React.FC = () => {
                       ? store.errorMessage || '与 Captain 后端连接异常'
                       : store.status === 'connecting'
                         ? '正在连接 Captain 本地服务…'
-                        : '与 Captain 后端 WebSocket 连接已断开，正在自动重连…'}
+                        : reconnectRemainingSec !== null && reconnectRemainingSec > 0
+                          ? `与 Captain 后端 WebSocket 连接已断开，${reconnectRemainingSec} 秒后自动重连…`
+                          : '与 Captain 后端 WebSocket 连接已断开，正在自动重连…'}
                 </span>
               </div>
               <div className="header-error-banner-actions">
@@ -1528,9 +2238,11 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Canvas Body: Left Sidebar + Floating Rounded White Panels */}
-      <div className={`capy-body-row ${!sidebarOpen || isNarrowViewport ? 'sidebar-closed' : ''}`}>
-        {sidebarOpen && isNarrowViewport && (
+      {/* Canvas Body: Left Sidebar (or 60px collapsed rail) + Floating Rounded White Panels */}
+      <div
+        className={`capy-body-row ${sidebarFullyHidden || isNarrowViewport ? 'sidebar-closed' : ''} ${!sidebarFullyHidden && !isNarrowViewport && sidebarCollapsed ? 'sidebar-is-rail' : ''}`}
+      >
+        {sidebarOpen && !sidebarFullyHidden && isNarrowViewport && (
           <div
             className="sidebar-backdrop"
             onClick={() => setSidebarOpen(false)}
@@ -1538,7 +2250,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {sidebarOpen && (
+        {!sidebarFullyHidden && (!isNarrowViewport || sidebarOpen) && (
           <Sidebar
             captains={captains}
             jams={jams}
@@ -1550,16 +2262,22 @@ export const App: React.FC = () => {
             activeJamId={activeJamId}
             splitCrewJamId={visibleSplitCrewJamId}
             themePreference={themePreference}
+            prefs={sidebarPrefs}
+            onPrefsChange={handleSidebarPrefsChange}
+            onEditCaptain={handleEditCaptain}
+            collapsed={!isNarrowViewport && sidebarCollapsed}
+            onToggleCollapse={handleToggleSidebar}
+            onSelectTask={handleSelectTask}
             onSelectNeedsYou={handleSelectNeedsYou}
             onSelectCaptain={handleSelectCaptain}
             onSelectCrew={handleSelectCrew}
             onSelectSession={handleSelectSession}
-            onNewCaptain={() => setModal({ type: 'new_captain' })}
-            onCreateSession={() => void handleCreateSession()}
+            onNewCaptain={handleOpenNewCaptainModal}
+            onCreateSession={handleCreateSessionCb}
             onPromoteSession={handlePromoteSession}
-            onOpenCommandPalette={() => setCmdPaletteOpen(true)}
-            onOpenDispatchCrew={(captainId) => setModal({ type: 'dispatch_crew', captainId })}
-            onRequestArchiveCrew={(crewJam) => void handleRequestArchiveCrew(crewJam)}
+            onOpenCommandPalette={handleOpenCommandPalette}
+            onOpenDispatchCrew={handleSidebarOpenDispatchCrew}
+            onRequestArchiveCrew={handleRequestArchiveCrewCb}
             onOpenSettings={handleOpenSettings}
             onSetTheme={handleSetTheme}
           />
@@ -1572,18 +2290,10 @@ export const App: React.FC = () => {
                 captains={captains}
                 jams={jams}
                 asks={asks}
-                sidebarOpen={sidebarOpen}
-                onToggleSidebar={() => setSidebarOpen((v) => !v)}
-                onOpenJam={(captainId, jamId) => {
-                  const targetJam = jamsById.get(jamId);
-                  if (targetJam && targetJam.role === 'session') {
-                    handleSelectSession(jamId);
-                  } else if (captainId === jamId) {
-                    handleSelectCaptain(captainId);
-                  } else {
-                    handleSelectCrew(captainId, jamId, false);
-                  }
-                }}
+                sidebarOpen={!sidebarFullyHidden && !sidebarCollapsed}
+                onToggleSidebar={handleToggleSidebar}
+                onOpenJam={handleOpenInboxJam}
+                onPreviewImage={handlePreviewImage}
               />
             </section>
           ) : viewMode === 'settings' ? (
@@ -1593,31 +2303,32 @@ export const App: React.FC = () => {
               models={allModels}
               recentWorkspaces={recentWorkspaces}
               onSetTheme={handleSetTheme}
+              onDirtyChange={setSettingsDirty}
             />
           ) : viewMode === 'session' && activeSessionJam ? (
             <SessionWorkspace
               sessionJam={activeSessionJam}
               allSessions={allSessions}
               pinnedSessionTabIds={pinnedSessionTabIds}
-              events={eventsByJam[activeSessionJam.id] ?? []}
-              delta={store.deltas[activeSessionJam.id]}
+              events={activeSessionEvents}
               asks={activeSessionAsks}
               worktrees={worktrees}
               settings={settings}
               models={allModels}
               bridgeStatus={store.status}
               subView={subView}
-              noticeMsg={workspaceNotice}
-              onDismissNotice={() => setWorkspaceNotice(null)}
               onSubViewChange={setSubView}
               onSelectSession={handleSelectSession}
-              onCreateSession={() => void handleCreateSession()}
-              onPinSessionTab={(sessionJamId) => handlePinSessionTab(sessionJamId, true)}
+              onCreateSession={handleCreateSessionCb}
+              onPinSessionTab={handlePinSessionTabCb}
               onUnpinSessionTab={handleUnpinSessionTab}
+              onReorderPinnedSessionTabs={handleReorderPinnedSessionTabs}
               onPromoteToCaptain={handlePromoteSession}
               onOpenNeedsYou={handleSelectNeedsYou}
               onOpenSettings={handleOpenSettings}
-              onReconnect={() => bridge.forceReconnect()}
+              onReconnect={handleReconnect}
+              onGenUiAction={handleAppGenUiAction}
+              onPreviewImage={handlePreviewImage}
             />
           ) : activeCaptain && activeCaptainJam && activeJam ? (
             <CaptainWorkspace
@@ -1627,10 +2338,6 @@ export const App: React.FC = () => {
               crewList={activeCaptainCrewList}
               pinnedCrewTabIds={pinnedCrewTabsByCaptain[activeCaptain.jamId] ?? []}
               tasks={activeCaptainTasks}
-              events={eventsByJam[activeJam.id] ?? []}
-              delta={store.deltas[activeJam.id]}
-              eventsByJam={eventsByJam}
-              deltas={store.deltas}
               asks={activeCaptainAsks}
               worktrees={worktrees}
               settings={settings}
@@ -1644,77 +2351,36 @@ export const App: React.FC = () => {
               rightPaneMode={activeRightPaneMode}
               splitCrewJam={activeSplitCrewJam}
               splitCrewSubView={activeSplitCrewSubView}
-              noticeMsg={workspaceNotice}
-              onDismissNotice={() => setWorkspaceNotice(null)}
               onSubViewChange={setSubView}
-              onToggleBridge={() => setBridgeOpen((v) => !v)}
-              onOpenBridge={(tab) => {
-                if (tab) setBridgeTab(tab);
-                setRightPaneModeByCaptain((prev) => ({
-                  ...prev,
-                  [activeCaptain.jamId]: 'bridge',
-                }));
-                setBridgeOpen(true);
-              }}
+              onToggleBridge={handleToggleBridge}
+              onOpenBridge={handleOpenBridge}
               onBridgeTabChange={setBridgeTab}
-              onRightPaneModeChange={(mode) => {
-                setRightPaneModeByCaptain((prev) => ({
-                  ...prev,
-                  [activeCaptain.jamId]: mode,
-                }));
-                setBridgeOpen(true);
-              }}
-              onSelectCrew={(crewJamId, openDiff) =>
-                handleSelectCrew(activeCaptain.jamId, crewJamId, openDiff)
-              }
-              onSelectSplitCrew={(crewJamId, openDiff) => {
-                setSplitCrewIdByCaptain((prev) => ({
-                  ...prev,
-                  [activeCaptain.jamId]: crewJamId,
-                }));
-                if (openDiff !== undefined) {
-                  setSplitCrewSubViewByCaptain((prev) => ({
-                    ...prev,
-                    [activeCaptain.jamId]: openDiff ? 'diff' : 'chat',
-                  }));
-                }
-                setRightPaneModeByCaptain((prev) => ({
-                  ...prev,
-                  [activeCaptain.jamId]: 'crew',
-                }));
-                setBridgeOpen(true);
-              }}
-              onSplitSubViewChange={(view) =>
-                setSplitCrewSubViewByCaptain((prev) => ({
-                  ...prev,
-                  [activeCaptain.jamId]: view,
-                }))
-              }
-              onSelectMainTabCrew={(crewJamId, openDiff) =>
-                handleSelectMainPinnedCrew(activeCaptain.jamId, crewJamId, openDiff)
-              }
-              onPinCrewTab={(capId, crewJamId) => handlePinCrewTab(capId, crewJamId, true)}
-              onUnpinCrewTab={(crewJamId) => handleUnpinCrewTab(activeCaptain.jamId, crewJamId)}
-              onBackToCaptain={() => handleSelectCaptain(activeCaptain.jamId)}
-              onOpenDispatchCrew={(defaultTaskId?: TaskId) =>
-                setModal({
-                  type: 'dispatch_crew',
-                  captainId: activeCaptain.jamId,
-                  defaultTaskId,
-                })
-              }
-              onOpenMergeModal={(worktree: WorktreeRecord, crewJam: Jam) =>
-                setModal({ type: 'merge_worktree', worktree, crewJam })
-              }
-              onRequestArchiveCrew={(crewJam) => void handleRequestArchiveCrew(crewJam)}
+              onRightPaneModeChange={handleRightPaneModeChange}
+              onSelectCrew={handleCaptainSelectCrew}
+              onSelectSplitCrew={handleSelectSplitCrew}
+              onSplitSubViewChange={handleSplitSubViewChange}
+              onSelectMainTabCrew={handleSelectMainTabCrew}
+              onPinCrewTab={handlePinCrewTabCb}
+              onUnpinCrewTab={handleUnpinCrewTabCb}
+              onReorderPinnedCrewTabs={handleReorderPinnedCrewTabs}
+              onBackToCaptain={handleBackToCaptain}
+              onOpenDispatchCrew={handleWorkspaceOpenDispatchCrew}
+              onOpenMergeModal={handleOpenMergeModal}
+              onRequestArchiveCrew={handleRequestArchiveCrewCb}
               onOpenNeedsYou={handleSelectNeedsYou}
               onOpenSettings={handleOpenSettings}
-              onReconnect={() => bridge.forceReconnect()}
+              onReconnect={handleReconnect}
+              onEditCaptain={handleEditCaptain}
+              onGenUiAction={handleAppGenUiAction}
+              onPreviewImage={handlePreviewImage}
             />
           ) : (
             <section className="capy-main-card">
               <header className="capy-card-header">
-                <span className="capy-header-brand">反重力舰队</span>
+                <span className="capy-header-brand">
+                  <IconBrandBadge size={17} />
+                  <span>反重力舰队</span>
+                </span>
               </header>
 
               <div className="empty-welcome">
@@ -1725,14 +2391,141 @@ export const App: React.FC = () => {
                 <div className="empty-welcome-sub">
                   创建你的第一位常驻船长，由它通过官方 ACP 调度多船员并行开发、管理任务板与 Captain Drive，并在独立 Worktree 中安全验收合并代码；也可以随时秒开轻量独立会话。
                 </div>
-                <div style={{ display: 'flex', gap: 10, marginTop: 12, flexWrap: 'wrap', justifyContent: 'center' }}>
+
+                {/* 舰队起步引导清单：Runtime 状态检查 → 选定工作区 → 创建首位船长 */}
+                <div className="onboarding-checklist" aria-label="舰队起步引导清单">
+                  <div className="onboarding-checklist-head">
+                    <span>舰队起步引导清单</span>
+                    <span className="onboarding-checklist-progress">
+                      {(runtimeStatus?.acpReady && !runtimeStatus?.authRequired ? 1 : 0) +
+                        (onboardingWorkspacePath ? 1 : 0)}{' '}
+                      / 3 已就绪
+                    </span>
+                  </div>
+
+                  {/* Step 1: Runtime 状态检查 */}
+                  <div
+                    className={`onboarding-step ${
+                      runtimeStatus?.acpReady && !runtimeStatus?.authRequired
+                        ? 'is-done'
+                        : runtimeStatus?.authRequired || runtimeStatus?.error
+                          ? 'is-warn'
+                          : ''
+                    }`}
+                  >
+                    <div className="onboarding-step-num">
+                      {runtimeStatus?.acpReady && !runtimeStatus?.authRequired ? (
+                        <IconCheck size={13} />
+                      ) : (
+                        <span>1</span>
+                      )}
+                    </div>
+                    <div className="onboarding-step-body">
+                      <div className="onboarding-step-title">Runtime 状态检查</div>
+                      <div className="onboarding-step-desc">
+                        {runtimeStatus?.acpReady && !runtimeStatus?.authRequired
+                          ? `官方 Antigravity ACP 已就绪${runtimeStatus.acpVersion ? `（v${runtimeStatus.acpVersion}）` : ''}`
+                          : runtimeStatus?.authRequired
+                            ? 'Antigravity CLI 尚未登录，请执行 antigravity login 后重测'
+                            : runtimeStatus?.error || '正在检测或尚未配置 Antigravity ACP CLI'}
+                      </div>
+                    </div>
+                    <div className="onboarding-step-actions">
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={probingRuntime}
+                        onClick={() => void handleProbeRuntimeBanner()}
+                      >
+                        <IconRefresh size={11.5} />
+                        <span>{probingRuntime ? '探测中…' : '重新探测'}</span>
+                      </button>
+                      {(!runtimeStatus?.acpReady || runtimeStatus?.authRequired) && (
+                        <button type="button" className="btn sm" onClick={handleOpenSettings}>
+                          <IconSettings size={11.5} />
+                          <span>检查设置</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Step 2: 选定工作区 */}
+                  <div className={`onboarding-step ${onboardingWorkspacePath ? 'is-done' : ''}`}>
+                    <div className="onboarding-step-num">
+                      {onboardingWorkspacePath ? <IconCheck size={13} /> : <span>2</span>}
+                    </div>
+                    <div className="onboarding-step-body">
+                      <div className="onboarding-step-title">选定工作区（可选）</div>
+                      <div className="onboarding-step-desc">
+                        {onboardingWorkspacePath ? (
+                          <code className="onboarding-ws-code" title={onboardingWorkspacePath}>
+                            {onboardingWorkspacePath}
+                          </code>
+                        ) : (
+                          '绑定本地代码仓库以启用多船员 Worktree、Git Diff 与合并验收；也可稍后绑定。'
+                        )}
+                      </div>
+                      {!onboardingWorkspacePath && recentWorkspaces.length > 0 && (
+                        <div className="onboarding-recent-chips">
+                          {recentWorkspaces.slice(0, 3).map((ws) => (
+                            <button
+                              key={ws.path}
+                              type="button"
+                              className="onboarding-recent-chip"
+                              title={ws.path}
+                              onClick={() => setOnboardingWorkspacePath(ws.path)}
+                            >
+                              <IconFolder size={11} />
+                              <span>{ws.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="onboarding-step-actions">
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => void handlePickOnboardingWorkspace()}
+                      >
+                        <IconFolder size={11.5} />
+                        <span>{onboardingWorkspacePath ? '更换目录' : '选择目录…'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Step 3: 创建首位船长 */}
+                  <div className="onboarding-step">
+                    <div className="onboarding-step-num">
+                      <span>3</span>
+                    </div>
+                    <div className="onboarding-step-body">
+                      <div className="onboarding-step-title">创建首位船长</div>
+                      <div className="onboarding-step-desc">
+                        设置船长称号、头像与默认模型，开启舰队多智能体协作。
+                      </div>
+                    </div>
+                    <div className="onboarding-step-actions">
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        onClick={handleOpenNewCaptainModal}
+                      >
+                        <IconPlus size={12} />
+                        <span>创建首位船长</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
                   <button
                     type="button"
                     className="btn primary"
-                    onClick={() => setModal({ type: 'new_captain' })}
+                    onClick={handleOpenNewCaptainModal}
                   >
                     <IconPlus size={14} />
-                    <span>新建船长</span>
+                    <span>创建首位船长</span>
                   </button>
                   <button
                     type="button"
@@ -1741,13 +2534,6 @@ export const App: React.FC = () => {
                   >
                     <IconThread size={14} />
                     <span>新建独立会话</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={handleOpenSettings}
-                  >
-                    检查 ACP 运行时
                   </button>
                 </div>
               </div>
@@ -1785,15 +2571,35 @@ export const App: React.FC = () => {
         }}
         onSelectCrew={(captainId, crewJamId) => handleSelectCrew(captainId, crewJamId, false)}
         onOpenNeedsYou={handleSelectNeedsYou}
-        onMerged={(msg) => setWorkspaceNotice(msg)}
+        onMerged={(msg) => toast.success(msg)}
         onArchived={(crewJamId) => {
           if (activeJamId === crewJamId && activeCaptainId) {
             setActiveJamId(activeCaptainId);
             setSubView('chat');
           }
-          setWorkspaceNotice('船员已归档');
+          toast.info('船员已归档');
         }}
       />
+
+      <EditCaptainModal
+        captain={editingCaptain}
+        open={Boolean(editingCaptain)}
+        recentWorkspaces={recentWorkspaces}
+        existingGroupTags={existingGroupTags}
+        onClose={() => setEditingCaptainId(null)}
+        onUpdated={(updated) => {
+          toast.success(`已更新船长「${updated.alias}」资料`);
+        }}
+      />
+
+      {lightboxImage && (
+        <ImageLightbox
+          src={lightboxImage.src}
+          alt={lightboxImage.alt}
+          localPath={lightboxImage.localPath}
+          onClose={() => setLightboxImage(null)}
+        />
+      )}
 
       <CommandPalette
         open={cmdPaletteOpen}
@@ -1802,26 +2608,35 @@ export const App: React.FC = () => {
         tasks={tasks}
         liveAskCount={liveAskCount}
         themePreference={themePreference}
-        sidebarOpen={sidebarOpen}
+        sidebarOpen={!sidebarFullyHidden && !sidebarCollapsed}
+        sidebarViewMode={sidebarPrefs.mode ?? 'list'}
+        sidebarFullyHidden={sidebarFullyHidden}
         bridgeOpen={bridgeOpen}
         canToggleBridge={viewMode === 'captain' && Boolean(activeCaptain)}
+        models={allModels}
+        defaultModel={settings?.defaultModel}
         onClose={() => setCmdPaletteOpen(false)}
         onSelectCaptain={handleSelectCaptain}
         onSelectCrew={(capId, crewId) => handleSelectCrew(capId, crewId, false)}
         onSelectSession={handleSelectSession}
-        onSelectTask={(capId) => {
-          handleSelectCaptain(capId);
-          setBridgeTab('tasks');
-          setBridgeOpen(true);
-        }}
-        onNewCaptain={() => setModal({ type: 'new_captain' })}
+        onSelectTask={handleSelectTask}
+        onNewCaptain={handleOpenNewCaptainModal}
         onCreateSession={() => void handleCreateSession()}
         onOpenNeedsYou={handleSelectNeedsYou}
         onOpenSettings={handleOpenSettings}
-        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleSidebarHidden={handleToggleSidebarHidden}
+        onSetSidebarViewMode={handleSetSidebarViewMode}
+        onSetDefaultModel={handleSetDefaultModel}
         onToggleBridge={() => setBridgeOpen((v) => !v)}
         onSetTheme={handleSetTheme}
       />
     </div>
   );
 };
+
+export const App: React.FC = () => (
+  <ToastProvider>
+    <AppInner />
+  </ToastProvider>
+);

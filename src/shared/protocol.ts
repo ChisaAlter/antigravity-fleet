@@ -43,6 +43,9 @@ export type AcpThoughtLevel = 'low' | 'medium' | 'high' | 'xhigh';
 /** Specialized crew dispatch role (v5). */
 export type CrewRole = 'coder' | 'explorer' | 'reviewer' | 'architect';
 
+/** Dynamic difficulty tier for Captain crew dispatch routing. */
+export type CrewDifficultyTier = 'standard' | 'complex';
+
 /** Crew execution placement target (v5). */
 export type CrewExecutionTarget = 'local' | 'lightweight' | 'remote_ssh';
 
@@ -80,9 +83,33 @@ export interface CrewModelProfile {
   executionTarget?: CrewExecutionTarget;
 }
 
-/** Default crew profile and optional per-role profile overrides (v5). */
+/** Captain dynamic difficulty tier routing configuration. */
+export interface CrewDifficultyRouting {
+  enabled: boolean;
+  standard?: CrewModelProfile;
+  complex?: CrewModelProfile;
+}
+
+export const CREW_TIER_META: Record<
+  CrewDifficultyTier,
+  { label: string; short: string; desc: string }
+> = {
+  standard: {
+    label: '常规档',
+    short: '常规',
+    desc: '常规高效分档：优先节省额度与提升响应速度',
+  },
+  complex: {
+    label: '高难档',
+    short: '攻坚',
+    desc: '高难攻坚分档：用于复杂架构、并发排障与深度审查',
+  },
+};
+
+/** Default crew profile, difficulty routing, and optional per-role profile overrides (v5). */
 export interface CrewDefaultsConfig {
   defaultProfile?: CrewModelProfile;
+  difficultyRouting?: CrewDifficultyRouting;
   roleProfiles?: Partial<Record<CrewRole, CrewModelProfile>>;
 }
 
@@ -213,6 +240,8 @@ export const DEFAULT_COMPACT_AT = 400000;
 
 export const DEFAULT_CAPTAIN_MODEL = DEFAULT_MODEL;
 export const DEFAULT_CREW_MODEL = 'gemini-4-hydrogen-high';
+export const DEFAULT_COMPLEX_CREW_MODEL = 'gemini-4-neon-high';
+export const CAPTAIN_ALIAS_MAX_LEN = 48;
 
 // ---------------------------------------------------------------------------
 // Custom Models (Pi Agent OpenAI / Anthropic Compatible Endpoints, v6)
@@ -266,10 +295,26 @@ export function formatCustomModelId(id: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Captain Avatar Presets (Clean Minimalist Color Palette)
+// Captain Avatar Presets & Spec Parsing (16 Fleet/Engineering Semantic Icons)
 // ---------------------------------------------------------------------------
 
-export type AvatarIconKey = 'helm' | 'compass' | 'anchor' | 'orbit' | 'spark';
+export type AvatarIconKey =
+  | 'helm'
+  | 'compass'
+  | 'anchor'
+  | 'orbit'
+  | 'spark'
+  | 'beacon'
+  | 'radar'
+  | 'shield'
+  | 'terminal'
+  | 'cpu'
+  | 'rocket'
+  | 'bolt'
+  | 'branch'
+  | 'layers'
+  | 'cube'
+  | 'telescope';
 
 export interface AvatarPreset {
   id: AvatarIconKey;
@@ -315,11 +360,187 @@ export const AVATAR_PRESETS: AvatarPreset[] = [
     color: '#D93025',
     bg: 'rgba(217, 48, 37, 0.12)',
   },
+  {
+    id: 'beacon',
+    label: '灯塔信标',
+    icon: 'beacon',
+    color: '#0284C7',
+    bg: 'rgba(2, 132, 199, 0.12)',
+  },
+  {
+    id: 'radar',
+    label: '声呐雷达',
+    icon: 'radar',
+    color: '#0D9488',
+    bg: 'rgba(13, 148, 136, 0.12)',
+  },
+  {
+    id: 'shield',
+    label: '护卫盾牌',
+    icon: 'shield',
+    color: '#2563EB',
+    bg: 'rgba(37, 99, 235, 0.12)',
+  },
+  {
+    id: 'terminal',
+    label: '舰桥终端',
+    icon: 'terminal',
+    color: '#334155',
+    bg: 'rgba(51, 65, 85, 0.12)',
+  },
+  {
+    id: 'cpu',
+    label: '算力核心',
+    icon: 'cpu',
+    color: '#7C3AED',
+    bg: 'rgba(124, 58, 237, 0.12)',
+  },
+  {
+    id: 'rocket',
+    label: '跃迁推进',
+    icon: 'rocket',
+    color: '#E11D48',
+    bg: 'rgba(225, 29, 72, 0.12)',
+  },
+  {
+    id: 'bolt',
+    label: '高能脉冲',
+    icon: 'bolt',
+    color: '#CA8A04',
+    bg: 'rgba(202, 138, 4, 0.12)',
+  },
+  {
+    id: 'branch',
+    label: '航线分支',
+    icon: 'branch',
+    color: '#059669',
+    bg: 'rgba(5, 150, 105, 0.12)',
+  },
+  {
+    id: 'layers',
+    label: '架构栈层',
+    icon: 'layers',
+    color: '#4F46E5',
+    bg: 'rgba(79, 70, 229, 0.12)',
+  },
+  {
+    id: 'cube',
+    label: '模块容器',
+    icon: 'cube',
+    color: '#EA580C',
+    bg: 'rgba(234, 88, 12, 0.12)',
+  },
+  {
+    id: 'telescope',
+    label: '深空观测',
+    icon: 'telescope',
+    color: '#0891B2',
+    bg: 'rgba(8, 145, 178, 0.12)',
+  },
 ];
 
+const AVATAR_PRESET_MAP = new Map<string, AvatarPreset>(
+  AVATAR_PRESETS.map((p) => [p.id, p]),
+);
+
+export type CaptainAvatarSpec =
+  | { kind: 'preset'; id: AvatarIconKey; preset: AvatarPreset }
+  | { kind: 'emoji'; emoji: string }
+  | { kind: 'initial'; text?: string }
+  | { kind: 'asset'; filename: string; url: string };
+
+function countAvatarGraphemes(text: string): number {
+  if (!text) return 0;
+  try {
+    if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+      const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+      let count = 0;
+      for (const _ of seg.segment(text)) {
+        count += 1;
+        if (count > 3) break;
+      }
+      return count;
+    }
+  } catch {
+    // fallback below
+  }
+  return Array.from(text).length;
+}
+
+function isSafeAvatarAssetFilename(filename: string): boolean {
+  if (!filename || filename.length > 128) return false;
+  if (filename.includes('..') || /[\\/?#\s]/.test(filename)) return false;
+  return /^[a-zA-Z0-9._-]+$/.test(filename);
+}
+
+/**
+ * Parse a persisted Captain `avatar` spec string while remaining 100% backward-compatible
+ * with legacy preset keys, `'🧭'`, `'initial'`, short emojis, and prefixed forms
+ * (`preset:<id>`, `emoji:<char>`, `initial:<text>`, `asset:<filename>`).
+ */
+export function parseCaptainAvatarSpec(raw?: string | null): CaptainAvatarSpec {
+  const trimmed = (raw ?? '').trim();
+  const defaultPreset = AVATAR_PRESETS[0];
+
+  if (!trimmed || trimmed === '🧭') {
+    return { kind: 'preset', id: defaultPreset.id, preset: defaultPreset };
+  }
+
+  if (trimmed.startsWith('preset:')) {
+    const id = trimmed.slice('preset:'.length).trim();
+    const matched = AVATAR_PRESET_MAP.get(id) ?? defaultPreset;
+    return { kind: 'preset', id: matched.id, preset: matched };
+  }
+
+  const directPreset = AVATAR_PRESET_MAP.get(trimmed);
+  if (directPreset) {
+    return { kind: 'preset', id: directPreset.id, preset: directPreset };
+  }
+
+  if (trimmed.startsWith('asset:')) {
+    const filename = trimmed.slice('asset:'.length).trim();
+    if (isSafeAvatarAssetFilename(filename)) {
+      return {
+        kind: 'asset',
+        filename,
+        url: `/api/avatars/${encodeURIComponent(filename)}`,
+      };
+    }
+    return { kind: 'preset', id: defaultPreset.id, preset: defaultPreset };
+  }
+
+  if (trimmed === 'initial') {
+    return { kind: 'initial' };
+  }
+  if (trimmed.startsWith('initial:')) {
+    const text = trimmed.slice('initial:'.length).trim();
+    return text ? { kind: 'initial', text } : { kind: 'initial' };
+  }
+
+  if (trimmed.startsWith('emoji:')) {
+    const emoji = trimmed.slice('emoji:'.length).trim();
+    if (emoji) {
+      return { kind: 'emoji', emoji };
+    }
+    return { kind: 'preset', id: defaultPreset.id, preset: defaultPreset };
+  }
+
+  const graphemeCount = countAvatarGraphemes(trimmed);
+  if (
+    graphemeCount >= 1 &&
+    graphemeCount <= 2 &&
+    trimmed.length <= 16 &&
+    !/\s/.test(trimmed)
+  ) {
+    return { kind: 'emoji', emoji: trimmed };
+  }
+
+  return { kind: 'initial' };
+}
+
 export function findAvatarPreset(avatar?: string | null): AvatarPreset {
-  const key = (avatar ?? '').trim();
-  return AVATAR_PRESETS.find((p) => p.id === key) ?? AVATAR_PRESETS[0];
+  const spec = parseCaptainAvatarSpec(avatar);
+  return spec.kind === 'preset' ? spec.preset : AVATAR_PRESETS[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,6 +1536,11 @@ export interface CaptainMeta {
   crewIds: JamId[];
   crewOverrides?: CrewDefaultsConfig;
   workflowPolicy?: WorkflowPolicy;
+  accentColor?: string;
+  pinned?: boolean;
+  sortOrder?: number;
+  groupTag?: string;
+  archived?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1341,6 +1567,8 @@ export interface Jam {
   acpThoughtLevel?: string;
   acpMode?: AcpMode | string;
   crewRole?: CrewRole;
+  crewTier?: CrewDifficultyTier;
+  crewTierReason?: string;
   executionTarget?: CrewExecutionTarget;
   assignedSkills?: string[];
   reviewTargetWorktreeId?: WorktreeId;
@@ -1414,6 +1642,8 @@ export interface DispatchConfirmTask {
   brief: string;
   model?: string;
   role?: CrewRole;
+  tier?: CrewDifficultyTier;
+  tierReason?: string;
   thoughtLevel?: AcpThoughtLevel;
   mode?: AcpMode;
   executionTarget?: CrewExecutionTarget;
@@ -1430,6 +1660,8 @@ export interface DispatchTaskSpec {
   brief: string;
   model?: string;
   role?: CrewRole;
+  tier?: CrewDifficultyTier;
+  tierReason?: string;
   thoughtLevel?: AcpThoughtLevel;
   mode?: AcpMode;
   executionTarget?: CrewExecutionTarget;
@@ -1446,6 +1678,8 @@ export interface DispatchedCrewSummary {
   code: ThreadCode;
   title: string;
   role?: CrewRole;
+  tier?: CrewDifficultyTier;
+  tierReason?: string;
   workspacePath: string;
   worktreeId?: WorktreeId;
   taskId?: TaskId;
@@ -1709,8 +1943,23 @@ export interface WorkspaceFileEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Application Settings (v3 — 10 Core Fields)
+// Sidebar Preferences & Application Settings (v3 — 10 Core Fields)
 // ---------------------------------------------------------------------------
+
+export type SidebarViewMode = 'list' | 'grid' | 'rail';
+export type SidebarDensity = 'comfortable' | 'compact';
+export type CaptainSortBy = 'manual' | 'recent' | 'status' | 'name';
+export type CaptainGroupBy = 'none' | 'workspace' | 'status';
+
+export interface SidebarViewPrefs {
+  mode?: SidebarViewMode;
+  density?: SidebarDensity;
+  sortBy?: CaptainSortBy;
+  groupBy?: CaptainGroupBy;
+  widthPx?: number;
+  collapsedCaptainIds?: CaptainId[];
+  archivedOpen?: boolean;
+}
 
 export interface AppSettings {
   themePreference: ThemePreference;
@@ -1727,6 +1976,7 @@ export interface AppSettings {
   remoteSsh?: RemoteSSHNodeConfig;
   workflowPolicy?: WorkflowPolicy;
   customModels?: CustomModelConfig[];
+  sidebarPrefs?: SidebarViewPrefs;
 }
 
 // ---------------------------------------------------------------------------
@@ -1991,6 +2241,11 @@ export interface RpcContracts {
     params: {
       alias: string;
       avatar?: string;
+      accentColor?: string;
+      pinned?: boolean;
+      sortOrder?: number;
+      groupTag?: string;
+      archived?: boolean;
       description?: string;
       defaultWorkspacePath?: string;
       workspacePath?: string;
@@ -2009,6 +2264,11 @@ export interface RpcContracts {
       captainId: CaptainId;
       alias?: string;
       avatar?: string;
+      accentColor?: string;
+      pinned?: boolean;
+      sortOrder?: number;
+      groupTag?: string;
+      archived?: boolean;
       description?: string;
       defaultWorkspacePath?: string;
       workspacePath?: string;
@@ -2016,6 +2276,10 @@ export interface RpcContracts {
       paused?: boolean;
     };
     result: { captain: CaptainMeta; jam?: Jam };
+  };
+  'captain.reorder': {
+    params: { captainIds: CaptainId[] };
+    result: { captains: CaptainMeta[] };
   };
   'captain.updateConfig': {
     params: {
@@ -2043,6 +2307,8 @@ export interface RpcContracts {
       brief?: string;
       model?: string;
       role?: CrewRole;
+      tier?: CrewDifficultyTier;
+      tierReason?: string;
       thoughtLevel?: AcpThoughtLevel;
       mode?: AcpMode;
       executionTarget?: CrewExecutionTarget;
@@ -2363,6 +2629,14 @@ export interface RpcContracts {
   'desktop.pickFolder': {
     params: { defaultPath?: string; title?: string } | undefined;
     result: { path?: string; canceled: boolean };
+  };
+  'desktop.pickFile': {
+    params: { defaultPath?: string; title?: string; extensions?: string[] } | undefined;
+    result: { path?: string; canceled: boolean };
+  };
+  'desktop.saveAvatar': {
+    params: { data: string; mimeType?: string; captainId?: CaptainId };
+    result: { avatar: string; filename: string; url: string };
   };
   'desktop.openExternal': {
     params: { url: string };

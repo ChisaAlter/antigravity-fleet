@@ -1,20 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
   <style>
-    .s { stroke: #5F6368; }
+    .helm { stroke: #4b5563; }
+    .orbit { stroke: #3b5bdb; opacity: 0.72; }
+    .core { fill: #3b5bdb; }
+    .beacon { fill: #f59f00; }
     @media (prefers-color-scheme: dark) {
-      .s { stroke: #A8ABB2; }
+      .helm { stroke: #d4d4d8; }
+      .orbit { stroke: #748ffc; opacity: 0.8; }
+      .core { fill: #5c7cfa; }
+      .beacon { fill: #fab005; }
     }
   </style>
-  <g class="s" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="12" cy="12" r="8" />
-    <circle cx="12" cy="12" r="2.5" />
-    <path d="M12 2v7.5" />
-    <path d="m19 5-5.23 5.23" />
-    <path d="M22 12h-7.5" />
-    <path d="m19 19-5.23-5.23" />
-    <path d="M12 14.5V22" />
-    <path d="M10.23 13.77 5 19" />
-    <path d="M9.5 12H2" />
-    <path d="M10.23 10.23 5 5" />
+  <g class="helm" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="6.2" />
+    <path d="M12 2.4V5.8M12 18.2V21.6M2.4 12H5.8M18.2 12H21.6" />
+    <path d="M5.2 5.2L7.6 7.6M16.4 16.4L18.8 18.8M18.8 5.2L16.4 7.6M7.6 16.4L5.2 18.8" />
   </g>
+  <ellipse class="orbit" cx="12" cy="12" rx="10.4" ry="3.4" transform="rotate(-24 12 12)" stroke-width="1.35" stroke-linecap="round" />
+  <circle class="beacon" cx="12" cy="2.6" r="1.25" />
+  <circle class="core" cx="12" cy="12" r="2.35" />
 </svg>

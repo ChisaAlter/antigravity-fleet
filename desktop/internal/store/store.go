@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	stateFileName = "state.json"
-	ulidAlphabet  = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	gitCacheTTL   = 5 * time.Second
+	stateFileName  = "state.json"
+	avatarsDirName = "avatars"
+	ulidAlphabet   = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	gitCacheTTL    = 5 * time.Second
 )
 
 var (
@@ -54,6 +55,11 @@ type persistedState struct {
 type CreateCaptainParams struct {
 	Alias                string
 	Avatar               string
+	AccentColor          string
+	Pinned               bool
+	SortOrder            int
+	GroupTag             string
+	Archived             bool
 	Description          string
 	DefaultWorkspacePath string
 	AdditionalDirs       []string
@@ -78,6 +84,8 @@ type CreateCrewParams struct {
 	AcpSessionID           string
 	TaskID                 string
 	CrewRole               string
+	CrewTier               string
+	CrewTierReason         string
 	ExecutionTarget        string
 	AssignedSkills         []string
 	ReviewTargetWorktreeID string
@@ -125,7 +133,7 @@ type UpdateTaskInput struct {
 }
 
 // DeleteJamResult reports everything removed or unbound by DeleteJamDetailed so callers
-// can construct accurate StatePatch broadcasts (including RemovedWorktreeIDs and UpdatedTasks).
+// can construct accurate StatePatch broadcasts (including RemovedWorktreeIDs, UpdatedWorktrees, and UpdatedTasks).
 type DeleteJamResult struct {
 	Found              bool
 	DeletedJam         Jam
@@ -133,6 +141,7 @@ type DeleteJamResult struct {
 	RemovedCaptainIDs  []string
 	RemovedTaskIDs     []string
 	RemovedWorktreeIDs []string
+	UpdatedWorktrees   []WorktreeRecord
 	UpdatedTasks       []CaptainTask
 }
 
@@ -302,8 +311,13 @@ func (s *Store) DataDir() string {
 	return s.dataDir
 }
 
+// AvatarsDir returns the directory storing locally uploaded captain avatar assets.
+func (s *Store) AvatarsDir() string {
+	return filepath.Join(s.dataDir, avatarsDirName)
+}
+
 func (s *Store) sweepTempFilesLocked() {
-	for _, d := range []string{s.dataDir, s.sessionsDir()} {
+	for _, d := range []string{s.dataDir, s.sessionsDir(), s.AvatarsDir()} {
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			continue
@@ -418,6 +432,15 @@ func (s *Store) healOnStartupLocked(st *persistedState) bool {
 			changed = true
 		}
 	}
+	for i := range st.Worktrees {
+		if st.Worktrees[i].ReviewStatus == WorktreeReviewRunning {
+			st.Worktrees[i].ReviewStatus = WorktreeReviewNone
+			st.Worktrees[i].ReviewCrewID = ""
+			st.Worktrees[i].ReviewSummary = "应用重启时检测到上次独立审查中断，请重新发起审查"
+			st.Worktrees[i].ReviewUpdatedAt = now
+			changed = true
+		}
+	}
 	s.interruptedNotices = notices
 	return changed
 }
@@ -477,6 +500,8 @@ func (s *Store) normalizeStateLocked(st *persistedState) {
 }
 
 func normalizeCaptain(c *CaptainMeta) {
+	c.AccentColor = strings.TrimSpace(c.AccentColor)
+	c.GroupTag = strings.TrimSpace(c.GroupTag)
 	if c.AdditionalDirs == nil {
 		c.AdditionalDirs = []string{}
 	}
@@ -500,6 +525,15 @@ func normalizeJam(j *Jam) {
 	}
 	if j.Status == "" {
 		j.Status = JamStatusIdle
+	}
+	j.CrewTier = strings.ToLower(strings.TrimSpace(j.CrewTier))
+	if !IsValidCrewTier(j.CrewTier) {
+		j.CrewTier = ""
+	}
+	if j.CrewTier == "" {
+		j.CrewTierReason = ""
+	} else {
+		j.CrewTierReason = strings.TrimSpace(j.CrewTierReason)
 	}
 	if j.AdditionalDirs == nil {
 		j.AdditionalDirs = []string{}
@@ -583,6 +617,7 @@ func mergeMissingSettingDefaults(cur AppSettings) AppSettings {
 	cur.CrewDefaults = normalizeCrewDefaultsConfig(cur.CrewDefaults)
 	cur.RemoteSSH = normalizeRemoteSSHNodeConfig(cur.RemoteSSH)
 	cur.CustomModels = normalizeCustomModels(cur.CustomModels)
+	cur.SidebarPrefs = normalizeSidebarViewPrefs(cur.SidebarPrefs)
 	if cur.WorkflowPolicy == nil {
 		cur.WorkflowPolicy = cloneWorkflowPolicy(def.WorkflowPolicy)
 	} else {
@@ -907,6 +942,11 @@ func (s *Store) CreateCaptain(params CreateCaptainParams) (Jam, CaptainMeta, err
 		JamID:                id,
 		Alias:                alias,
 		Avatar:               avatar,
+		AccentColor:          strings.TrimSpace(params.AccentColor),
+		Pinned:               params.Pinned,
+		SortOrder:            params.SortOrder,
+		GroupTag:             strings.TrimSpace(params.GroupTag),
+		Archived:             params.Archived,
 		Description:          description,
 		DefaultWorkspacePath: wsPath,
 		AdditionalDirs:       cloneStringSlice(additionalDirs),
@@ -1006,6 +1046,14 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 	}
 
 	crewRole := strings.ToLower(strings.TrimSpace(params.CrewRole))
+	crewTier := strings.ToLower(strings.TrimSpace(params.CrewTier))
+	if !IsValidCrewTier(crewTier) {
+		crewTier = ""
+	}
+	crewTierReason := ""
+	if crewTier != "" {
+		crewTierReason = strings.TrimSpace(params.CrewTierReason)
+	}
 	execTarget := strings.ToLower(strings.TrimSpace(params.ExecutionTarget))
 	assignedSkills := normalizeStringList(params.AssignedSkills)
 	if len(assignedSkills) == 0 {
@@ -1017,7 +1065,7 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 	thoughtLevel := strings.TrimSpace(params.AcpThoughtLevel)
 	acpMode := strings.TrimSpace(params.AcpMode)
 
-	hasCrewConfig := crewRole != "" || s.state.Settings.CrewDefaults != nil
+	hasCrewConfig := crewRole != "" || crewTier != "" || s.state.Settings.CrewDefaults != nil
 	if !hasCrewConfig {
 		for i := range s.state.Captains {
 			if s.state.Captains[i].JamID == captainID && s.state.Captains[i].CrewOverrides != nil {
@@ -1026,12 +1074,13 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 			}
 		}
 	}
+	explicitCustomModel := IsCustomModelID(model)
 	if hasCrewConfig {
-		resolved := s.resolveCrewProfileLocked(captainID, crewRole)
+		resolved, _ := s.resolveCrewProfileLocked(captainID, crewRole, crewTier)
 		if model == "" {
 			model = resolved.Model
 		}
-		if thoughtLevel == "" {
+		if thoughtLevel == "" && !explicitCustomModel {
 			thoughtLevel = resolved.ThoughtLevel
 		}
 		if acpMode == "" {
@@ -1044,7 +1093,7 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 	if model == "" {
 		model = s.state.Settings.DefaultModel
 	}
-	if thoughtLevel == "" {
+	if thoughtLevel == "" && !IsCustomModelID(model) {
 		thoughtLevel = s.state.Settings.DefaultThoughtLevel
 	}
 	if acpMode == "" {
@@ -1086,6 +1135,8 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 		AcpThoughtLevel:        thoughtLevel,
 		AcpMode:                acpMode,
 		CrewRole:               crewRole,
+		CrewTier:               crewTier,
+		CrewTierReason:         crewTierReason,
 		ExecutionTarget:        execTarget,
 		AssignedSkills:         assignedSkills,
 		ReviewTargetWorktreeID: reviewTargetWtID,
@@ -1937,10 +1988,23 @@ func (s *Store) DeleteJamDetailed(jamID string) (DeleteJamResult, error) {
 	}
 
 	removedWorktreeIDs := []string{}
+	updatedWorktrees := []WorktreeRecord{}
 	worktrees := make([]WorktreeRecord, 0, len(s.state.Worktrees))
 	for _, w := range s.state.Worktrees {
 		if removeIDs[w.JamID] || (target.Role == RoleCaptain && w.CaptainID == jamID) {
 			removedWorktreeIDs = append(removedWorktreeIDs, w.ID)
+			continue
+		}
+		if removeIDs[w.ReviewCrewID] {
+			cur := cloneWorktree(w)
+			cur.ReviewCrewID = ""
+			if cur.ReviewStatus == WorktreeReviewRunning {
+				cur.ReviewStatus = WorktreeReviewNone
+				cur.ReviewSummary = "独立审查船员已删除，请重新发起审查"
+				cur.ReviewUpdatedAt = now
+			}
+			worktrees = append(worktrees, cur)
+			updatedWorktrees = append(updatedWorktrees, cloneWorktree(cur))
 			continue
 		}
 		worktrees = append(worktrees, w)
@@ -1990,6 +2054,7 @@ func (s *Store) DeleteJamDetailed(jamID string) (DeleteJamResult, error) {
 		RemovedCaptainIDs:  removedCaptainIDs,
 		RemovedTaskIDs:     removedTaskIDs,
 		RemovedWorktreeIDs: removedWorktreeIDs,
+		UpdatedWorktrees:   updatedWorktrees,
 		UpdatedTasks:       updatedTasks,
 	}, nil
 }
@@ -2155,6 +2220,305 @@ func (s *Store) UpdateCaptainConfig(captainID string, crewOverrides *CrewDefault
 	return CaptainMeta{}, fmt.Errorf("captain not found: %s", captainID)
 }
 
+// ReorderCaptains atomically updates SortOrder across Captains according to ids
+// (any remaining captains preserve their relative order after ids) and persists state.json.
+func (s *Store) ReorderCaptains(ids []string) ([]CaptainMeta, error) {
+	cleanIDs := normalizeStringList(ids)
+	if len(cleanIDs) == 0 {
+		return nil, errors.New("captainIds cannot be empty")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idxByID := make(map[string]int, len(s.state.Captains))
+	for i, c := range s.state.Captains {
+		idxByID[c.JamID] = i
+	}
+	for _, id := range cleanIDs {
+		if _, ok := idxByID[id]; !ok {
+			return nil, fmt.Errorf("captain not found: %s", id)
+		}
+	}
+
+	prevCaptains := make([]CaptainMeta, len(s.state.Captains))
+	for i, c := range s.state.Captains {
+		prevCaptains[i] = cloneCaptain(c)
+	}
+
+	now := nowISO()
+	reordered := make([]CaptainMeta, 0, len(s.state.Captains))
+	seen := make(map[string]bool, len(cleanIDs))
+
+	appendWithOrder := func(c CaptainMeta) {
+		order := len(reordered) + 1
+		cp := cloneCaptain(c)
+		if cp.SortOrder != order {
+			cp.SortOrder = order
+			cp.UpdatedAt = now
+		}
+		reordered = append(reordered, cp)
+	}
+
+	for _, id := range cleanIDs {
+		seen[id] = true
+		appendWithOrder(s.state.Captains[idxByID[id]])
+	}
+	for _, c := range s.state.Captains {
+		if !seen[c.JamID] {
+			appendWithOrder(c)
+		}
+	}
+
+	s.state.Captains = reordered
+	if err := s.saveLocked(); err != nil {
+		s.state.Captains = prevCaptains
+		return nil, err
+	}
+
+	out := make([]CaptainMeta, len(reordered))
+	for i, c := range reordered {
+		out[i] = cloneCaptain(c)
+	}
+	return out, nil
+}
+
+// IsAvatarAssetReferenced reports whether any CaptainMeta currently references
+// the given local avatar asset filename (accepting "<filename>" or "asset:<filename>").
+func (s *Store) IsAvatarAssetReferenced(filename string) bool {
+	target := strings.TrimSpace(filename)
+	if parsed, ok := ParseAvatarAssetFilename(target); ok {
+		target = parsed
+	}
+	if target == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.state.Captains {
+		if assetName, ok := ParseAvatarAssetFilename(c.Avatar); ok && strings.EqualFold(assetName, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferThoughtLevelFromModelID(modelID string) string {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" || IsCustomModelID(trimmed) {
+		return ""
+	}
+	if isFixedCrewModelID(trimmed) {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	for _, suffix := range []struct {
+		suf   string
+		level string
+	}{
+		{"-xhigh", "xhigh"},
+		{"-max", "xhigh"},
+		{"-high", "high"},
+		{"-medium", "medium"},
+		{"-low", "low"},
+	} {
+		if strings.HasSuffix(low, suffix.suf) && len(trimmed) > len(suffix.suf) {
+			return suffix.level
+		}
+	}
+	return ""
+}
+
+func isFixedCrewModelID(modelID string) bool {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.HasPrefix(low, "gemini-pro-orchestrator") || strings.HasPrefix(low, "gpt-oss-")
+}
+
+func findRoleProfileInConfig(cfg *CrewDefaultsConfig, normRole string) (CrewModelProfile, bool) {
+	if cfg == nil || normRole == "" || len(cfg.RoleProfiles) == 0 {
+		return CrewModelProfile{}, false
+	}
+	if rp, ok := cfg.RoleProfiles[normRole]; ok {
+		return rp, true
+	}
+	for k, rp := range cfg.RoleProfiles {
+		if strings.EqualFold(strings.TrimSpace(k), normRole) {
+			return rp, true
+		}
+	}
+	return CrewModelProfile{}, false
+}
+
+func resolveConcreteTierProfile(candidates []CrewModelProfile, fallbackModel string) CrewModelProfile {
+	var out CrewModelProfile
+	for _, c := range candidates {
+		if out.Model == "" {
+			if m := strings.TrimSpace(c.Model); m != "" {
+				out.Model = m
+			}
+		}
+		if out.ThoughtLevel == "" {
+			if tl := strings.TrimSpace(c.ThoughtLevel); tl != "" {
+				out.ThoughtLevel = tl
+			}
+		}
+		if out.Model != "" && out.ThoughtLevel == "" && !IsCustomModelID(out.Model) {
+			if inferred := inferThoughtLevelFromModelID(out.Model); inferred != "" {
+				out.ThoughtLevel = inferred
+			}
+		}
+		if out.Model != "" && (IsCustomModelID(out.Model) || isFixedCrewModelID(out.Model) || out.ThoughtLevel != "") {
+			break
+		}
+	}
+	if out.Model == "" {
+		out.Model = fallbackModel
+	}
+	if out.ThoughtLevel == "" && !IsCustomModelID(out.Model) {
+		if inferred := inferThoughtLevelFromModelID(out.Model); inferred != "" {
+			out.ThoughtLevel = inferred
+		} else if !isFixedCrewModelID(out.Model) {
+			out.ThoughtLevel = DefaultThoughtLevel
+		}
+	}
+	return out
+}
+
+// ResolveCrewDifficultyRouting returns the raw CrewDifficultyRouting for captainID,
+// preferring Captain CrewOverrides > Global Settings.CrewDefaults > DefaultCrewDifficultyRouting().
+func (s *Store) ResolveCrewDifficultyRouting(captainID string) CrewDifficultyRouting {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveCrewDifficultyRoutingLocked(captainID)
+}
+
+func (s *Store) resolveCrewDifficultyRoutingLocked(captainID string) CrewDifficultyRouting {
+	capID := strings.TrimSpace(captainID)
+	if capID != "" {
+		for i := range s.state.Captains {
+			if s.state.Captains[i].JamID == capID && s.state.Captains[i].CrewOverrides != nil && s.state.Captains[i].CrewOverrides.DifficultyRouting != nil {
+				return *normalizeCrewDifficultyRouting(s.state.Captains[i].CrewOverrides.DifficultyRouting)
+			}
+		}
+	}
+	if s.state.Settings.CrewDefaults != nil && s.state.Settings.CrewDefaults.DifficultyRouting != nil {
+		return *normalizeCrewDifficultyRouting(s.state.Settings.CrewDefaults.DifficultyRouting)
+	}
+	return DefaultCrewDifficultyRouting()
+}
+
+// ResolveEffectiveDifficultyRouting resolves concrete Standard/Complex tier profiles and any role-pinned models for captainID.
+func (s *Store) ResolveEffectiveDifficultyRouting(captainID string) ResolvedDifficultyRouting {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	capID := strings.TrimSpace(captainID)
+	var capOverrides *CrewDefaultsConfig
+	if capID != "" {
+		for i := range s.state.Captains {
+			if s.state.Captains[i].JamID == capID {
+				capOverrides = s.state.Captains[i].CrewOverrides
+				break
+			}
+		}
+	}
+	globalCfg := s.state.Settings.CrewDefaults
+	routing := s.resolveCrewDifficultyRoutingLocked(capID)
+
+	var capDefault, globalDefault CrewModelProfile
+	if capOverrides != nil {
+		capDefault = capOverrides.DefaultProfile
+	}
+	if globalCfg != nil {
+		globalDefault = globalCfg.DefaultProfile
+	}
+
+	std := resolveConcreteTierProfile([]CrewModelProfile{routing.Standard, capDefault, globalDefault}, DefaultCrewModel)
+	comp := resolveConcreteTierProfile([]CrewModelProfile{routing.Complex}, DefaultComplexCrewModel)
+
+	var capJam *Jam
+	if capID != "" {
+		for i := range s.state.Jams {
+			if s.state.Jams[i].ID == capID && s.state.Jams[i].Role == RoleCaptain {
+				capJam = &s.state.Jams[i]
+				break
+			}
+		}
+	}
+
+	locked := make(map[string]CrewModelProfile)
+	for _, role := range []string{CrewRoleCoder, CrewRoleExplorer, CrewRoleReviewer, CrewRoleArchitect} {
+		if mt, isLocked := s.resolveRoleLockedModelThoughtLocked(capID, role, capOverrides, globalCfg, capJam); isLocked {
+			locked[role] = mt
+		}
+	}
+
+	return ResolvedDifficultyRouting{
+		Enabled:     routing.Enabled,
+		Standard:    std,
+		Complex:     comp,
+		LockedRoles: locked,
+	}
+}
+
+func applyModelThoughtProfile(dst *CrewModelProfile, src CrewModelProfile) {
+	if dst.Model == "" {
+		if m := strings.TrimSpace(src.Model); m != "" {
+			dst.Model = m
+		}
+	}
+	if dst.ThoughtLevel == "" {
+		if tl := strings.TrimSpace(src.ThoughtLevel); tl != "" {
+			dst.ThoughtLevel = tl
+		}
+	}
+}
+
+func (s *Store) resolveRoleLockedModelThoughtLocked(capID, normRole string, capOverrides, globalCfg *CrewDefaultsConfig, capJam *Jam) (CrewModelProfile, bool) {
+	var mt CrewModelProfile
+	roleLocked := false
+	if rp, ok := findRoleProfileInConfig(capOverrides, normRole); ok {
+		if strings.TrimSpace(rp.Model) != "" {
+			roleLocked = true
+		}
+		applyModelThoughtProfile(&mt, rp)
+	}
+	if rp, ok := findRoleProfileInConfig(globalCfg, normRole); ok {
+		if strings.TrimSpace(rp.Model) != "" {
+			roleLocked = true
+		}
+		applyModelThoughtProfile(&mt, rp)
+	}
+	if !roleLocked {
+		return mt, false
+	}
+	if mt.ThoughtLevel == "" && !IsCustomModelID(mt.Model) {
+		if inferred := inferThoughtLevelFromModelID(mt.Model); inferred != "" {
+			mt.ThoughtLevel = inferred
+		}
+	}
+	if !IsCustomModelID(mt.Model) {
+		if capOverrides != nil {
+			applyModelThoughtProfile(&mt, capOverrides.DefaultProfile)
+		}
+		if globalCfg != nil {
+			applyModelThoughtProfile(&mt, globalCfg.DefaultProfile)
+		}
+		if capJam != nil {
+			applyModelThoughtProfile(&mt, CrewModelProfile{Model: capJam.Model, ThoughtLevel: capJam.AcpThoughtLevel})
+		}
+		applyModelThoughtProfile(&mt, CrewModelProfile{
+			Model:        s.state.Settings.DefaultModel,
+			ThoughtLevel: s.state.Settings.DefaultThoughtLevel,
+		})
+		applyModelThoughtProfile(&mt, CrewModelProfile{
+			Model:        DefaultModel,
+			ThoughtLevel: DefaultThoughtLevel,
+		})
+	}
+	return mt, true
+}
+
 // ResolveCrewProfile deterministically resolves a crew's model, thoughtLevel, mode,
 // and executionTarget across 3 levels:
 //  1. Captain-level CrewOverrides (roleProfiles[role] > defaultProfile)
@@ -2163,98 +2527,143 @@ func (s *Store) UpdateCaptainConfig(captainID string, crewOverrides *CrewDefault
 func (s *Store) ResolveCrewProfile(captainID, role string) CrewModelProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.resolveCrewProfileLocked(captainID, role)
+	prof, _ := s.resolveCrewProfileLocked(captainID, role, "")
+	return prof
 }
 
-func (s *Store) resolveCrewProfileLocked(captainID, role string) CrewModelProfile {
+// ResolveCrewProfileWithTier resolves a crew's effective profile while applying difficulty tier routing
+// when enabled and the target role is not pinned by a role profile. It returns the resolved profile and
+// the applied tier ("standard", "complex", or "" when bypassed/disabled/locked).
+func (s *Store) ResolveCrewProfileWithTier(captainID, role, tier string) (CrewModelProfile, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveCrewProfileLocked(captainID, role, tier)
+}
+
+func (s *Store) resolveCrewProfileLocked(captainID, role, tier string) (CrewModelProfile, string) {
 	normRole := strings.ToLower(strings.TrimSpace(role))
 	capID := strings.TrimSpace(captainID)
-
-	var out CrewModelProfile
-	applyProfile := func(p CrewModelProfile) {
-		if out.Model == "" {
-			if m := strings.TrimSpace(p.Model); m != "" {
-				out.Model = m
-			}
-		}
-		if out.ThoughtLevel == "" {
-			if t := strings.TrimSpace(p.ThoughtLevel); t != "" {
-				out.ThoughtLevel = t
-			}
-		}
-		if out.Mode == "" {
-			if md := strings.TrimSpace(p.Mode); md != "" {
-				out.Mode = md
-			}
-		}
-		if out.ExecutionTarget == "" {
-			if et := strings.ToLower(strings.TrimSpace(p.ExecutionTarget)); IsValidExecutionTarget(et) {
-				out.ExecutionTarget = et
-			}
-		}
+	normTier := strings.ToLower(strings.TrimSpace(tier))
+	if !IsValidCrewTier(normTier) {
+		normTier = ""
 	}
 
-	applyConfig := func(cfg *CrewDefaultsConfig) {
-		if cfg == nil {
-			return
-		}
-		if normRole != "" && len(cfg.RoleProfiles) > 0 {
-			if rp, ok := cfg.RoleProfiles[normRole]; ok {
-				applyProfile(rp)
-			} else {
-				for k, rp := range cfg.RoleProfiles {
-					if strings.EqualFold(strings.TrimSpace(k), normRole) {
-						applyProfile(rp)
-						break
-					}
-				}
-			}
-		}
-		applyProfile(cfg.DefaultProfile)
-	}
-
-	// Level 1: Captain-level overrides.
+	var capOverrides *CrewDefaultsConfig
 	if capID != "" {
 		for i := range s.state.Captains {
 			if s.state.Captains[i].JamID == capID {
-				applyConfig(s.state.Captains[i].CrewOverrides)
+				capOverrides = s.state.Captains[i].CrewOverrides
 				break
 			}
 		}
 	}
+	globalCfg := s.state.Settings.CrewDefaults
 
-	// Level 2: Global crew defaults.
-	applyConfig(s.state.Settings.CrewDefaults)
-
-	// Level 3a: Captain's current runtime configuration.
+	var capJam *Jam
 	if capID != "" {
 		for i := range s.state.Jams {
 			if s.state.Jams[i].ID == capID && s.state.Jams[i].Role == RoleCaptain {
-				applyProfile(CrewModelProfile{
-					Model:        s.state.Jams[i].Model,
-					ThoughtLevel: s.state.Jams[i].AcpThoughtLevel,
-					Mode:         s.state.Jams[i].AcpMode,
-				})
+				capJam = &s.state.Jams[i]
 				break
 			}
 		}
 	}
 
-	// Level 3b: Global AppSettings & built-in defaults.
-	applyProfile(CrewModelProfile{
-		Model:           s.state.Settings.DefaultModel,
-		ThoughtLevel:    s.state.Settings.DefaultThoughtLevel,
+	// Mode & ExecutionTarget ALWAYS follow the exact 3-level resolution chain and are never overwritten by tier.
+	var modeExec CrewModelProfile
+	applyModeExec := func(p CrewModelProfile) {
+		if modeExec.Mode == "" {
+			if md := strings.TrimSpace(p.Mode); md != "" {
+				modeExec.Mode = md
+			}
+		}
+		if modeExec.ExecutionTarget == "" {
+			if et := strings.ToLower(strings.TrimSpace(p.ExecutionTarget)); IsValidExecutionTarget(et) {
+				modeExec.ExecutionTarget = et
+			}
+		}
+	}
+	applyModeExecConfig := func(cfg *CrewDefaultsConfig) {
+		if cfg == nil {
+			return
+		}
+		if rp, ok := findRoleProfileInConfig(cfg, normRole); ok {
+			applyModeExec(rp)
+		}
+		applyModeExec(cfg.DefaultProfile)
+	}
+	applyModeExecConfig(capOverrides)
+	applyModeExecConfig(globalCfg)
+	if capJam != nil {
+		applyModeExec(CrewModelProfile{Mode: capJam.AcpMode})
+	}
+	applyModeExec(CrewModelProfile{
 		Mode:            s.state.Settings.DefaultMode,
 		ExecutionTarget: ExecTargetLocal,
 	})
-	applyProfile(CrewModelProfile{
-		Model:           DefaultModel,
-		ThoughtLevel:    DefaultThoughtLevel,
+	applyModeExec(CrewModelProfile{
 		Mode:            DefaultMode,
 		ExecutionTarget: ExecTargetLocal,
 	})
 
-	return out
+	var mt CrewModelProfile
+	appliedTier := ""
+	routing := s.resolveCrewDifficultyRoutingLocked(capID)
+	if normTier != "" && routing.Enabled {
+		var roleLocked bool
+		mt, roleLocked = s.resolveRoleLockedModelThoughtLocked(capID, normRole, capOverrides, globalCfg, capJam)
+		if !roleLocked {
+			var tierProf CrewModelProfile
+			if normTier == CrewTierComplex {
+				tierProf = resolveConcreteTierProfile([]CrewModelProfile{routing.Complex}, DefaultComplexCrewModel)
+				appliedTier = CrewTierComplex
+			} else {
+				var capDef, globalDef CrewModelProfile
+				if capOverrides != nil {
+					capDef = capOverrides.DefaultProfile
+				}
+				if globalCfg != nil {
+					globalDef = globalCfg.DefaultProfile
+				}
+				tierProf = resolveConcreteTierProfile([]CrewModelProfile{routing.Standard, capDef, globalDef}, DefaultCrewModel)
+				appliedTier = CrewTierStandard
+			}
+			applyModelThoughtProfile(&mt, tierProf)
+		}
+	} else {
+		// Preserve exact existing 3-level chain when tier is empty or difficulty routing is disabled.
+		applyMTConfig := func(cfg *CrewDefaultsConfig) {
+			if cfg == nil {
+				return
+			}
+			if rp, ok := findRoleProfileInConfig(cfg, normRole); ok {
+				applyModelThoughtProfile(&mt, rp)
+			}
+			applyModelThoughtProfile(&mt, cfg.DefaultProfile)
+		}
+		applyMTConfig(capOverrides)
+		applyMTConfig(globalCfg)
+		if !IsCustomModelID(mt.Model) {
+			if capJam != nil {
+				applyModelThoughtProfile(&mt, CrewModelProfile{Model: capJam.Model, ThoughtLevel: capJam.AcpThoughtLevel})
+			}
+			applyModelThoughtProfile(&mt, CrewModelProfile{
+				Model:        s.state.Settings.DefaultModel,
+				ThoughtLevel: s.state.Settings.DefaultThoughtLevel,
+			})
+			applyModelThoughtProfile(&mt, CrewModelProfile{
+				Model:        DefaultModel,
+				ThoughtLevel: DefaultThoughtLevel,
+			})
+		}
+	}
+
+	return CrewModelProfile{
+		Model:           mt.Model,
+		ThoughtLevel:    mt.ThoughtLevel,
+		Mode:            modeExec.Mode,
+		ExecutionTarget: modeExec.ExecutionTarget,
+	}, appliedTier
 }
 
 // ResolveWorkflowPolicy returns the effective WorkflowPolicy for captainID,
@@ -3689,6 +4098,7 @@ func cloneSettings(st AppSettings) AppSettings {
 	st.RemoteSSH = cloneRemoteSSHNodeConfig(st.RemoteSSH)
 	st.WorkflowPolicy = cloneWorkflowPolicy(st.WorkflowPolicy)
 	st.CustomModels = cloneCustomModels(st.CustomModels)
+	st.SidebarPrefs = cloneSidebarViewPrefs(st.SidebarPrefs)
 	return st
 }
 
@@ -3735,12 +4145,21 @@ func normalizeCustomModels(raw []CustomModelConfig) []CustomModelConfig {
 	return out
 }
 
+func cloneCrewDifficultyRouting(in *CrewDifficultyRouting) *CrewDifficultyRouting {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
 func cloneCrewDefaultsConfig(in *CrewDefaultsConfig) *CrewDefaultsConfig {
 	if in == nil {
 		return nil
 	}
 	cp := &CrewDefaultsConfig{
-		DefaultProfile: in.DefaultProfile,
+		DefaultProfile:    in.DefaultProfile,
+		DifficultyRouting: cloneCrewDifficultyRouting(in.DifficultyRouting),
 	}
 	if in.RoleProfiles != nil {
 		rp := make(map[string]CrewModelProfile, len(in.RoleProfiles))
@@ -3780,12 +4199,29 @@ func normalizeCrewModelProfile(p CrewModelProfile) CrewModelProfile {
 	return p
 }
 
+func normalizeCrewDifficultyRouting(in *CrewDifficultyRouting) *CrewDifficultyRouting {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Standard = CrewModelProfile{
+		Model:        strings.TrimSpace(out.Standard.Model),
+		ThoughtLevel: strings.TrimSpace(out.Standard.ThoughtLevel),
+	}
+	out.Complex = CrewModelProfile{
+		Model:        strings.TrimSpace(out.Complex.Model),
+		ThoughtLevel: strings.TrimSpace(out.Complex.ThoughtLevel),
+	}
+	return &out
+}
+
 func normalizeCrewDefaultsConfig(in *CrewDefaultsConfig) *CrewDefaultsConfig {
 	if in == nil {
 		return nil
 	}
 	out := &CrewDefaultsConfig{
-		DefaultProfile: normalizeCrewModelProfile(in.DefaultProfile),
+		DefaultProfile:    normalizeCrewModelProfile(in.DefaultProfile),
+		DifficultyRouting: normalizeCrewDifficultyRouting(in.DifficultyRouting),
 	}
 	if len(in.RoleProfiles) > 0 {
 		rp := make(map[string]CrewModelProfile, len(in.RoleProfiles))
@@ -3833,5 +4269,59 @@ func normalizeRemoteSSHNodeConfig(in *RemoteSSHNodeConfig) *RemoteSSHNodeConfig 
 	if out.Port < 0 || out.Port > 65535 {
 		out.Port = 22
 	}
+	return &out
+}
+
+func cloneSidebarViewPrefs(in *SidebarViewPrefs) *SidebarViewPrefs {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.CollapsedCaptainIds != nil {
+		cp.CollapsedCaptainIds = cloneStringSlice(in.CollapsedCaptainIds)
+	} else {
+		cp.CollapsedCaptainIds = []string{}
+	}
+	return &cp
+}
+
+func normalizeSidebarViewPrefs(in *SidebarViewPrefs) *SidebarViewPrefs {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	mode := strings.ToLower(strings.TrimSpace(out.Mode))
+	if !IsValidSidebarViewMode(mode) {
+		mode = SidebarModeList
+	}
+	out.Mode = mode
+
+	density := strings.ToLower(strings.TrimSpace(out.Density))
+	if !IsValidSidebarDensity(density) {
+		density = SidebarDensityComfortable
+	}
+	out.Density = density
+
+	sortBy := strings.ToLower(strings.TrimSpace(out.SortBy))
+	if !IsValidCaptainSortBy(sortBy) {
+		sortBy = CaptainSortManual
+	}
+	out.SortBy = sortBy
+
+	groupBy := strings.ToLower(strings.TrimSpace(out.GroupBy))
+	if !IsValidCaptainGroupBy(groupBy) {
+		groupBy = CaptainGroupNone
+	}
+	out.GroupBy = groupBy
+
+	if out.WidthPx < 0 {
+		out.WidthPx = 0
+	}
+
+	collapsed := normalizeStringList(out.CollapsedCaptainIds)
+	if collapsed == nil {
+		collapsed = []string{}
+	}
+	out.CollapsedCaptainIds = collapsed
 	return &out
 }

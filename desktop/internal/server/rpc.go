@@ -42,6 +42,63 @@ func (o *OptionalString) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// OptionalBool represents a JSON boolean field that distinguishes omitted vs explicit null vs bool value.
+type OptionalBool struct {
+	Set   bool
+	Null  bool
+	Value bool
+}
+
+func (o *OptionalBool) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		o.Null = true
+		o.Value = false
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err != nil {
+		return err
+	}
+	o.Value = b
+	return nil
+}
+
+// OptionalInt represents a JSON integer field that distinguishes omitted vs explicit null vs int value.
+type OptionalInt struct {
+	Set   bool
+	Null  bool
+	Value int
+}
+
+func (o *OptionalInt) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		o.Null = true
+		o.Value = 0
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return err
+	}
+	o.Value = n
+	return nil
+}
+
+func validateAvatarSpec(raw string) *RPCError {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, store.AvatarAssetPrefix) {
+		name, ok := store.ParseAvatarAssetFilename(trimmed)
+		if !ok || !isValidAvatarFilename(name) {
+			return &RPCError{Code: "INVALID_PARAMS", Message: "非法的本地头像资产标识"}
+		}
+	}
+	return nil
+}
+
 func normalizeThoughtLevelValue(v string) string {
 	trimmed := strings.TrimSpace(v)
 	if strings.EqualFold(trimmed, "max") {
@@ -58,6 +115,10 @@ func normalizeCrewDefaultsThoughtLevels(cfg *store.CrewDefaultsConfig) {
 	for role, prof := range cfg.RoleProfiles {
 		prof.ThoughtLevel = normalizeThoughtLevelValue(prof.ThoughtLevel)
 		cfg.RoleProfiles[role] = prof
+	}
+	if cfg.DifficultyRouting != nil {
+		cfg.DifficultyRouting.Standard.ThoughtLevel = normalizeThoughtLevelValue(cfg.DifficultyRouting.Standard.ThoughtLevel)
+		cfg.DifficultyRouting.Complex.ThoughtLevel = normalizeThoughtLevelValue(cfg.DifficultyRouting.Complex.ThoughtLevel)
 	}
 }
 
@@ -84,6 +145,8 @@ func (s *Server) handleRPC(ctx context.Context, method string, rawParams json.Ra
 		return s.rpcCaptainUpdate(rawParams)
 	case "captain.updateConfig":
 		return s.rpcCaptainUpdateConfig(rawParams)
+	case "captain.reorder":
+		return s.rpcCaptainReorder(rawParams)
 	case "captain.resetContext":
 		return s.rpcCaptainResetContext(rawParams)
 	case "captain.delete":
@@ -196,6 +259,10 @@ func (s *Server) handleRPC(ctx context.Context, method string, rawParams json.Ra
 		return s.rpcDesktopSetTheme(rawParams)
 	case "desktop.pickFolder":
 		return s.rpcDesktopPickFolder(rawParams)
+	case "desktop.pickFile":
+		return s.rpcDesktopPickFile(rawParams)
+	case "desktop.saveAvatar":
+		return s.rpcDesktopSaveAvatar(rawParams)
 	case "desktop.openExternal":
 		return s.rpcDesktopOpenExternal(rawParams)
 	case "desktop.openPath":
@@ -271,6 +338,7 @@ func (s *Server) rpcRuntimeProbe(ctx context.Context, rawParams json.RawMessage)
 	}
 
 	rtStatus, _ := s.acpMgr.ProbeRuntime(ctx, fullACP)
+	s.skillsCache.invalidateAll()
 	models := s.store.Models()
 	s.BroadcastStatePatch(store.StatePatch{
 		RuntimeStatus: &rtStatus,
@@ -344,6 +412,11 @@ func (s *Server) rpcCaptainCreate(rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
 		Alias                string                    `json:"alias"`
 		Avatar               string                    `json:"avatar"`
+		AccentColor          string                    `json:"accentColor"`
+		Pinned               bool                      `json:"pinned"`
+		SortOrder            int                       `json:"sortOrder"`
+		GroupTag             string                    `json:"groupTag"`
+		Archived             bool                      `json:"archived"`
 		Description          string                    `json:"description"`
 		DefaultWorkspacePath string                    `json:"defaultWorkspacePath"`
 		WorkspacePath        string                    `json:"workspacePath"`
@@ -357,6 +430,9 @@ func (s *Server) rpcCaptainCreate(rawParams json.RawMessage) (any, *RPCError) {
 	}
 	if err := decodeParams(rawParams, &p); err != nil {
 		return nil, err
+	}
+	if rpcErr := validateAvatarSpec(p.Avatar); rpcErr != nil {
+		return nil, rpcErr
 	}
 	normalizeCrewDefaultsThoughtLevels(p.CrewOverrides)
 	if p.WorkflowPolicy != nil && strings.TrimSpace(p.WorkflowPolicy.ReviewGateMode) != "" {
@@ -395,6 +471,11 @@ func (s *Server) rpcCaptainCreate(rawParams json.RawMessage) (any, *RPCError) {
 	jam, meta, err := s.store.CreateCaptain(store.CreateCaptainParams{
 		Alias:                alias,
 		Avatar:               strings.TrimSpace(p.Avatar),
+		AccentColor:          strings.TrimSpace(p.AccentColor),
+		Pinned:               p.Pinned,
+		SortOrder:            p.SortOrder,
+		GroupTag:             strings.TrimSpace(p.GroupTag),
+		Archived:             p.Archived,
 		Description:          strings.TrimSpace(p.Description),
 		DefaultWorkspacePath: wsPath,
 		AdditionalDirs:       p.AdditionalDirs,
@@ -440,22 +521,28 @@ func (s *Server) rpcCaptainCreate(rawParams json.RawMessage) (any, *RPCError) {
 
 func (s *Server) rpcCaptainUpdate(rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
-		CaptainID            string    `json:"captainId"`
-		JamID                string    `json:"jamId"`
-		Alias                *string   `json:"alias"`
-		Avatar               *string   `json:"avatar"`
-		Description          *string   `json:"description"`
-		DefaultWorkspacePath *string   `json:"defaultWorkspacePath"`
-		WorkspacePath        *string   `json:"workspacePath"`
-		AdditionalDirs       *[]string `json:"additionalDirs"`
-		Paused               *bool     `json:"paused"`
+		CaptainID            string         `json:"captainId"`
+		JamID                string         `json:"jamId"`
+		Alias                *string        `json:"alias"`
+		Avatar               *string        `json:"avatar"`
+		AccentColor          OptionalString `json:"accentColor"`
+		Pinned               OptionalBool   `json:"pinned"`
+		SortOrder            OptionalInt    `json:"sortOrder"`
+		GroupTag             OptionalString `json:"groupTag"`
+		Archived             OptionalBool   `json:"archived"`
+		Description          *string        `json:"description"`
+		DefaultWorkspacePath *string        `json:"defaultWorkspacePath"`
+		WorkspacePath        *string        `json:"workspacePath"`
+		AdditionalDirs       *[]string      `json:"additionalDirs"`
+		Paused               *bool          `json:"paused"`
 	}
 	if err := decodeParams(rawParams, &p); err != nil {
 		return nil, err
 	}
 
 	captainID := firstNonEmptyString(p.CaptainID, p.JamID)
-	if _, ok := s.store.GetCaptain(captainID); !ok {
+	existingCap, ok := s.store.GetCaptain(captainID)
+	if !ok {
 		return nil, &RPCError{Code: "NOT_FOUND", Message: fmt.Sprintf("船长不存在: %s", captainID)}
 	}
 
@@ -463,6 +550,11 @@ func (s *Server) rpcCaptainUpdate(rawParams json.RawMessage) (any, *RPCError) {
 		alias := strings.TrimSpace(*p.Alias)
 		if alias == "" || len([]rune(alias)) > 48 {
 			return nil, &RPCError{Code: "INVALID_PARAMS", Message: "船长名称长度必须为 1..48 个字符"}
+		}
+	}
+	if p.Avatar != nil {
+		if rpcErr := validateAvatarSpec(*p.Avatar); rpcErr != nil {
+			return nil, rpcErr
 		}
 	}
 
@@ -500,6 +592,7 @@ func (s *Server) rpcCaptainUpdate(rawParams json.RawMessage) (any, *RPCError) {
 		}
 	}
 
+	oldAvatar := existingCap.Avatar
 	needInvalidate := false
 	updatedCap, ok := s.store.UpdateCaptain(captainID, func(c *store.CaptainMeta) {
 		if p.Alias != nil {
@@ -507,6 +600,21 @@ func (s *Server) rpcCaptainUpdate(rawParams json.RawMessage) (any, *RPCError) {
 		}
 		if p.Avatar != nil && strings.TrimSpace(*p.Avatar) != "" {
 			c.Avatar = strings.TrimSpace(*p.Avatar)
+		}
+		if p.AccentColor.Set {
+			c.AccentColor = strings.TrimSpace(p.AccentColor.Value)
+		}
+		if p.Pinned.Set {
+			c.Pinned = p.Pinned.Value
+		}
+		if p.SortOrder.Set {
+			c.SortOrder = p.SortOrder.Value
+		}
+		if p.GroupTag.Set {
+			c.GroupTag = strings.TrimSpace(p.GroupTag.Value)
+		}
+		if p.Archived.Set {
+			c.Archived = p.Archived.Value
 		}
 		if p.Description != nil {
 			c.Description = strings.TrimSpace(*p.Description)
@@ -525,6 +633,10 @@ func (s *Server) rpcCaptainUpdate(rawParams json.RawMessage) (any, *RPCError) {
 	})
 	if !ok {
 		return nil, &RPCError{Code: "NOT_FOUND", Message: "船长不存在"}
+	}
+
+	if oldAvatar != updatedCap.Avatar {
+		s.cleanupOrphanAvatarAsset(oldAvatar)
 	}
 
 	if p.Paused != nil && *p.Paused {
@@ -647,6 +759,47 @@ func (s *Server) rpcCaptainUpdateConfig(rawParams json.RawMessage) (any, *RPCErr
 	}, nil
 }
 
+func (s *Server) rpcCaptainReorder(rawParams json.RawMessage) (any, *RPCError) {
+	var p struct {
+		CaptainIDs []string `json:"captainIds"`
+		IDs        []string `json:"ids"`
+	}
+	if err := decodeParams(rawParams, &p); err != nil {
+		return nil, err
+	}
+	ids := p.CaptainIDs
+	if len(ids) == 0 {
+		ids = p.IDs
+	}
+	if len(ids) == 0 {
+		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "captainIds 不能为空"}
+	}
+
+	captains, err := s.store.ReorderCaptains(ids)
+	if err != nil {
+		code := "INVALID_PARAMS"
+		if strings.Contains(err.Error(), "not found") {
+			code = "NOT_FOUND"
+		}
+		return nil, &RPCError{Code: code, Message: err.Error()}
+	}
+
+	cards := make([]store.ThreadCard, 0, len(captains))
+	for _, c := range captains {
+		if card, ok := s.store.BuildThreadCard(c.JamID); ok {
+			cards = append(cards, card)
+		}
+	}
+	s.BroadcastStatePatch(store.StatePatch{
+		Captains: captains,
+		Cards:    cards,
+	})
+
+	return map[string]any{
+		"captains": captains,
+	}, nil
+}
+
 func (s *Server) rpcCaptainResetContext(rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
 		CaptainID string `json:"captainId"`
@@ -695,9 +848,11 @@ func (s *Server) rpcCaptainDelete(rawParams json.RawMessage) (any, *RPCError) {
 		return nil, err
 	}
 	captainID := firstNonEmptyString(p.CaptainID, p.JamID)
-	if _, ok := s.store.GetCaptain(captainID); !ok {
+	existingCap, ok := s.store.GetCaptain(captainID)
+	if !ok {
 		return nil, &RPCError{Code: "NOT_FOUND", Message: fmt.Sprintf("船长不存在: %s", captainID)}
 	}
+	oldAvatar := existingCap.Avatar
 
 	crewList := s.store.ListCrewByCaptain(captainID)
 	for _, c := range crewList {
@@ -719,6 +874,8 @@ func (s *Server) rpcCaptainDelete(rawParams json.RawMessage) (any, *RPCError) {
 	if err != nil {
 		return nil, &RPCError{Code: "INTERNAL_ERROR", Message: err.Error()}
 	}
+
+	s.cleanupOrphanAvatarAsset(oldAvatar)
 
 	s.BroadcastStatePatch(store.StatePatch{
 		RemovedCaptainIDs:  delRes.RemovedCaptainIDs,
@@ -747,6 +904,8 @@ func (s *Server) rpcCrewDispatch(rawParams json.RawMessage) (any, *RPCError) {
 		Brief                  string             `json:"brief"`
 		Model                  string             `json:"model"`
 		Role                   string             `json:"role"`
+		Tier                   string             `json:"tier"`
+		TierReason             string             `json:"tierReason"`
 		ThoughtLevel           string             `json:"thoughtLevel"`
 		Mode                   string             `json:"mode"`
 		ExecutionTarget        string             `json:"executionTarget"`
@@ -774,6 +933,8 @@ func (s *Server) rpcCrewDispatch(rawParams json.RawMessage) (any, *RPCError) {
 			Brief:                  p.Brief,
 			Model:                  p.Model,
 			Role:                   p.Role,
+			Tier:                   p.Tier,
+			TierReason:             p.TierReason,
 			ThoughtLevel:           p.ThoughtLevel,
 			Mode:                   p.Mode,
 			ExecutionTarget:        p.ExecutionTarget,
@@ -966,15 +1127,20 @@ func (s *Server) rpcCrewDelete(rawParams json.RawMessage) (any, *RPCError) {
 		s.setCachedJamCaptain(jam.ID, captainID)
 	}
 
-	s.acpMgr.StopJam(jam.ID)
-	s.acpMgr.InvalidateSession(jam.ID)
-
+	var activeWT *store.WorktreeRecord
 	if jam.WorktreeID != "" {
 		if wt, wtOk := s.store.GetWorktree(jam.WorktreeID); wtOk && wt.Status == "active" {
-			if err := worktree.Discard(&wt); err != nil && !p.Force {
-				return nil, &RPCError{Code: "WORKTREE_ERROR", Message: fmt.Sprintf("清理船员 Worktree 失败: %v", err)}
-			}
+			activeWT = &wt
 		}
+	}
+	if activeWT != nil {
+		s.acpMgr.ReleaseWorktreeSessions(*activeWT)
+		if err := worktree.Discard(activeWT); err != nil && !p.Force {
+			return nil, &RPCError{Code: "WORKTREE_ERROR", Message: fmt.Sprintf("清理船员 Worktree 失败: %v", err)}
+		}
+	} else {
+		s.acpMgr.StopJam(jam.ID)
+		s.acpMgr.InvalidateSession(jam.ID)
 	}
 
 	delRes, err := s.store.DeleteJamDetailed(jam.ID)
@@ -985,6 +1151,7 @@ func (s *Server) rpcCrewDelete(rawParams json.RawMessage) (any, *RPCError) {
 	patch := store.StatePatch{
 		RemovedJamIDs:      delRes.RemovedJamIDs,
 		RemovedWorktreeIDs: delRes.RemovedWorktreeIDs,
+		Worktrees:          delRes.UpdatedWorktrees,
 		Tasks:              delRes.UpdatedTasks,
 	}
 	if captainID != "" {
@@ -1625,6 +1792,13 @@ func (s *Server) rpcChatStop(rawParams json.RawMessage) (any, *RPCError) {
 		s.BroadcastEvent(ev)
 	}
 	s.acpMgr.emitJamAndCardPatch(updatedJam)
+	if strings.TrimSpace(updatedJam.ReviewTargetWorktreeID) != "" {
+		if resetWT, reset := s.acpMgr.resetRunningWorktreeReview(updatedJam.ReviewTargetWorktreeID, updatedJam.ID, "独立审查已手动中止，请重新发起审查"); reset {
+			s.BroadcastStatePatch(store.StatePatch{
+				Worktrees: []store.WorktreeRecord{resetWT},
+			})
+		}
+	}
 	s.SyncTaskbar()
 
 	return map[string]any{
@@ -1807,6 +1981,7 @@ func (s *Server) rpcChatSetWorkspace(rawParams json.RawMessage) (any, *RPCError)
 	}
 
 	s.acpMgr.InvalidateSession(jam.ID)
+	s.gitCache.invalidateAll()
 
 	updatedJam, err := s.store.SetJamWorkspace(jam.ID, absPath, addDirs)
 	if err != nil {
@@ -1849,7 +2024,11 @@ func (s *Server) rpcChatMarkRead(rawParams json.RawMessage) (any, *RPCError) {
 	if err := decodeParams(rawParams, &p); err != nil {
 		return nil, err
 	}
-	updatedJam, ok := s.store.UpdateJam(strings.TrimSpace(p.JamID), func(j *store.Jam) {
+	jamID := strings.TrimSpace(p.JamID)
+	if cur, ok := s.store.GetJam(jamID); ok && !cur.Unread {
+		return map[string]any{"jam": cur}, nil
+	}
+	updatedJam, ok := s.store.UpdateJam(jamID, func(j *store.Jam) {
 		j.Unread = false
 	})
 	if !ok {
@@ -1878,13 +2057,18 @@ func (s *Server) rpcChatEvents(rawParams json.RawMessage) (any, *RPCError) {
 		limit = 300
 	}
 
-	allEvents, err := s.store.GetEvents(jamID, 0)
-	if err != nil {
-		return nil, &RPCError{Code: "INTERNAL_ERROR", Message: err.Error()}
-	}
-
-	filtered := allEvents
-	if p.BeforeSeq > 0 {
+	var filtered []store.EventRecord
+	if p.BeforeSeq <= 0 {
+		recentEvents, err := s.store.GetEvents(jamID, limit+1)
+		if err != nil {
+			return nil, &RPCError{Code: "INTERNAL_ERROR", Message: err.Error()}
+		}
+		filtered = recentEvents
+	} else {
+		allEvents, err := s.store.GetEvents(jamID, 0)
+		if err != nil {
+			return nil, &RPCError{Code: "INTERNAL_ERROR", Message: err.Error()}
+		}
 		filtered = make([]store.EventRecord, 0, len(allEvents))
 		for _, ev := range allEvents {
 			if ev.Seq < p.BeforeSeq {
@@ -2313,7 +2497,7 @@ func (s *Server) rpcSkillsList(rawParams json.RawMessage) (any, *RPCError) {
 	if err := decodeParams(rawParams, &p); err != nil {
 		return nil, err
 	}
-	skills, pstack, err := s.store.ScanAllSkillsCatalog(strings.TrimSpace(p.CaptainID))
+	skills, pstack, err := s.skillsCache.list(strings.TrimSpace(p.CaptainID), s.store.ScanAllSkillsCatalog)
 	if err != nil {
 		code := "INTERNAL_ERROR"
 		if errors.Is(err, store.ErrPathEscape) {
@@ -2497,6 +2681,8 @@ func (s *Server) rpcAskRespond(rawParams json.RawMessage) (any, *RPCError) {
 					Brief:           t.Brief,
 					Model:           t.Model,
 					Role:            t.Role,
+					Tier:            t.Tier,
+					TierReason:      t.TierReason,
 					ThoughtLevel:    t.ThoughtLevel,
 					Mode:            t.Mode,
 					ExecutionTarget: t.ExecutionTarget,
@@ -2659,7 +2845,7 @@ func (s *Server) rpcGitInfo(ctx context.Context, rawParams json.RawMessage) (any
 	if target == "" {
 		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "path 或 jamId 不能为空"}
 	}
-	info, err := worktree.GetRepoInfo(ctx, target)
+	info, err := s.gitCache.getRepoInfo(ctx, target)
 	if err != nil {
 		return nil, &RPCError{Code: "GIT_ERROR", Message: err.Error()}
 	}
@@ -2678,6 +2864,7 @@ func (s *Server) rpcGitDiff(ctx context.Context, rawParams json.RawMessage) (any
 	if err := decodeParams(rawParams, &p); err != nil {
 		return nil, err
 	}
+	s.gitCache.invalidateAll()
 
 	if wtID := strings.TrimSpace(p.WorktreeID); wtID != "" {
 		wt, ok := s.store.GetWorktree(wtID)
@@ -2753,7 +2940,7 @@ func (s *Server) rpcWorktreeCheckDirty(ctx context.Context, rawParams json.RawMe
 		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "必须提供 worktreeId、jamId 或 path"}
 	}
 
-	dirty, err := worktree.CheckDirty(ctx, target)
+	dirty, err := s.gitCache.checkDirty(ctx, target)
 	if err != nil {
 		return nil, &RPCError{Code: "GIT_ERROR", Message: err.Error()}
 	}
@@ -2869,6 +3056,12 @@ func (s *Server) rpcWorktreeReview(ctx context.Context, rawParams json.RawMessag
 	if captainID == "" {
 		return nil, &RPCError{Code: "NOT_FOUND", Message: "无法确定 Worktree 所属船长"}
 	}
+	if _, activeRev, running := s.isWorktreeReviewActivelyRunning(wt.ID); running {
+		return nil, &RPCError{
+			Code:    "REVIEW_ALREADY_RUNNING",
+			Message: fmt.Sprintf("该 Worktree 已有独立审查船员 %s 正在运行，请等待当前审查完成或先停止该审查员", firstNonEmptyString(activeRev.Code, activeRev.ID)),
+		}
+	}
 
 	revProfile := s.store.ResolveCrewProfile(captainID, store.CrewRoleReviewer)
 	explicitModel := strings.TrimSpace(p.Model)
@@ -2884,13 +3077,14 @@ func (s *Server) rpcWorktreeReview(ctx context.Context, rawParams json.RawMessag
 
 	var brief strings.Builder
 	brief.WriteString(fmt.Sprintf("[独立审查任务 · /%s]\n", reviewKind))
-	brief.WriteString(fmt.Sprintf("请以严格只读的独立审查员身份，审查 Worktree 目录 `%s`（分支 `%s`，基于 `%s`）上的全部代码改动。\n", wt.WtPath, wt.Branch, baseRef))
+	brief.WriteString(fmt.Sprintf("请以严格只读的独立审查员身份（当前处于 `plan` 只读模式，已禁用 `bash`/`write`/`edit`），审查 Worktree 目录 `%s`（分支 `%s`，基于 `%s`）上的全部代码改动。\n", wt.WtPath, wt.Branch, baseRef))
 	if hasOrigCrew && origCrew.Model != "" && effectiveModel == origCrew.Model && explicitModel == "" {
 		brief.WriteString("注：当前审查模型配置与原编码船员一致，已为你开启全新独立会话隔离上下文，请保持客观批判视角逐项实证核查。\n")
 	}
-	brief.WriteString(fmt.Sprintf("要求：\n1. 先加载并严格按照 `/%s` 技能流程审查 Diff 与受影响代码，严禁直接修改业务源码；\n", reviewKind))
-	brief.WriteString("2. 对关键风险、边界条件、并发安全、行为回归逐一取证核验；\n")
-	brief.WriteString("3. 审查完成后务必调用 `report_to_captain(state=\"final\", reviewVerdict=\"passed\"|\"issues\", summary=..., reportMarkdown=...)`，并在最终正文末尾明确标注 `[VERDICT: PASSED]` 或 `[VERDICT: ISSUES]`。")
+	brief.WriteString(fmt.Sprintf("要求：\n1. 先加载并严格按照 `/%s` 技能流程审查，严禁修改业务源码；\n", reviewKind))
+	brief.WriteString("2. 请优先使用内置只读 MCP 工具 `worktree_diff`（`mcp_crew_worktree_diff`）查看完整变更 Diff，并使用 `git_inspect`（`mcp_crew_git_inspect`，如 `action=\"status\"`/`\"log\"`/`\"diff\"`/`\"show\"`）查看 Git 状态与提交历史，再结合 `read`/`grep`/`find`/`ls`（或 `read_file`）只读文件工具审查受影响代码；\n")
+	brief.WriteString("3. 对关键风险、边界条件、并发安全、行为回归逐一取证核验；\n")
+	brief.WriteString("4. 审查完成后务必调用 `report_to_captain(state=\"final\", reviewVerdict=\"passed\"|\"issues\", summary=..., reportMarkdown=...)` 回传结构化结论，并在最终正文末尾明确标注 `[VERDICT: PASSED]` 或 `[VERDICT: ISSUES]`。")
 
 	outcome, err := s.dispatchCrewTasks(captainID, []dispatchTaskSpec{{
 		Title:                  title,
@@ -2901,9 +3095,13 @@ func (s *Server) rpcWorktreeReview(ctx context.Context, rawParams json.RawMessag
 		WorkspacePath:          wt.WtPath,
 		UseWorktree:            boolPtr(false),
 		Skills:                 []string{reviewKind},
+		ReviewKind:             reviewKind,
 		ReviewTargetWorktreeID: wt.ID,
 	}}, "", true)
 	if err != nil {
+		if errors.Is(err, errReviewAlreadyRunning) {
+			return nil, &RPCError{Code: "REVIEW_ALREADY_RUNNING", Message: err.Error()}
+		}
 		return nil, &RPCError{Code: "DISPATCH_ERROR", Message: err.Error()}
 	}
 	if len(outcome.Dispatched) == 0 {
@@ -2911,18 +3109,7 @@ func (s *Server) rpcWorktreeReview(ctx context.Context, rawParams json.RawMessag
 	}
 
 	reviewerID := outcome.Dispatched[0].JamID
-	updatedWt, wtErr := s.store.UpdateWorktreeReview(
-		wt.ID,
-		store.WorktreeReviewRunning,
-		reviewerID,
-		fmt.Sprintf("正在由独立审查船员 %s 执行 /%s 审查", outcome.Dispatched[0].Code, reviewKind),
-	)
-	if wtErr != nil {
-		return nil, &RPCError{Code: "INTERNAL_ERROR", Message: wtErr.Error()}
-	}
-	s.BroadcastStatePatch(store.StatePatch{
-		Worktrees: []store.WorktreeRecord{updatedWt},
-	})
+	updatedWt, _ := s.store.GetWorktree(wt.ID)
 
 	reviewerJam, _ := s.store.GetJam(reviewerID)
 	res := map[string]any{
@@ -2984,13 +3171,13 @@ func (s *Server) rpcWorktreeMerge(ctx context.Context, rawParams json.RawMessage
 		archiveCrew = *p.SettleThread
 	}
 
-	s.acpMgr.StopJam(wt.JamID)
-	s.acpMgr.InvalidateSession(wt.JamID)
+	s.acpMgr.ReleaseWorktreeSessions(wt)
 
 	mergeRes, err := worktree.MergeWithOptions(ctx, &wt, worktree.MergeOptions{
 		Strategy:      p.Strategy,
 		CommitMessage: p.CommitMessage,
 	})
+	s.gitCache.invalidateAll()
 	if err != nil {
 		var conflictErr *worktree.MergeConflictError
 		if errors.As(err, &conflictErr) {
@@ -3162,9 +3349,12 @@ func (s *Server) rpcWorktreeRebase(ctx context.Context, rawParams json.RawMessag
 		}
 	}
 	if len(conflictFiles) == 0 {
+		s.gitCache.invalidateAll()
 		if diff, dErr := worktree.Diff(&wt, false); dErr == nil && diff != nil && len(diff.ConflictFiles) > 0 {
 			conflictFiles = append(conflictFiles, diff.ConflictFiles...)
 		}
+	} else {
+		s.gitCache.invalidateAll()
 	}
 
 	// If crew was archived/settled, unarchive it cleanly first before re-enqueuing prompt.
@@ -3257,12 +3447,12 @@ func (s *Server) rpcWorktreeDiscard(rawParams json.RawMessage) (any, *RPCError) 
 		return nil, &RPCError{Code: "NOT_FOUND", Message: "Worktree 记录不存在"}
 	}
 
-	s.acpMgr.StopJam(wt.JamID)
-	s.acpMgr.InvalidateSession(wt.JamID)
+	s.acpMgr.ReleaseWorktreeSessions(wt)
 
 	if err := worktree.Discard(&wt); err != nil {
 		return nil, &RPCError{Code: "WORKTREE_ERROR", Message: err.Error()}
 	}
+	s.gitCache.invalidateAll()
 	_ = s.store.SaveWorktree(wt)
 
 	archiveCrew := p.ArchiveCrew || p.SettleThread
@@ -3540,6 +3730,41 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 	}
 
 	prev := s.store.GetSettings()
+
+	var parsedSidebarPrefs *store.SidebarViewPrefs
+	hasSidebarPrefs := false
+	if rawSP, ok := patch["sidebarPrefs"]; ok {
+		hasSidebarPrefs = true
+		trimmed := bytes.TrimSpace(rawSP)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var cfg store.SidebarViewPrefs
+			if prev.SidebarPrefs != nil {
+				cfg = *prev.SidebarPrefs
+				cfg.CollapsedCaptainIds = append([]string(nil), prev.SidebarPrefs.CollapsedCaptainIds...)
+			}
+			if err := json.Unmarshal(trimmed, &cfg); err != nil {
+				return nil, &RPCError{Code: "INVALID_PARAMS", Message: fmt.Sprintf("sidebarPrefs 参数解析失败: %v", err)}
+			}
+			if cfg.Mode != "" && !store.IsValidSidebarViewMode(strings.ToLower(strings.TrimSpace(cfg.Mode))) {
+				return nil, &RPCError{Code: "INVALID_PARAMS", Message: fmt.Sprintf("非法的 sidebarPrefs.mode: %q", cfg.Mode)}
+			}
+			if cfg.Density != "" && !store.IsValidSidebarDensity(strings.ToLower(strings.TrimSpace(cfg.Density))) {
+				return nil, &RPCError{Code: "INVALID_PARAMS", Message: fmt.Sprintf("非法的 sidebarPrefs.density: %q", cfg.Density)}
+			}
+			if cfg.SortBy != "" && !store.IsValidCaptainSortBy(strings.ToLower(strings.TrimSpace(cfg.SortBy))) {
+				return nil, &RPCError{Code: "INVALID_PARAMS", Message: fmt.Sprintf("非法的 sidebarPrefs.sortBy: %q", cfg.SortBy)}
+			}
+			if cfg.GroupBy != "" && !store.IsValidCaptainGroupBy(strings.ToLower(strings.TrimSpace(cfg.GroupBy))) {
+				return nil, &RPCError{Code: "INVALID_PARAMS", Message: fmt.Sprintf("非法的 sidebarPrefs.groupBy: %q", cfg.GroupBy)}
+			}
+			if cfg.WidthPx < 0 {
+				return nil, &RPCError{Code: "INVALID_PARAMS", Message: "sidebarPrefs.widthPx 不能为负数"}
+			}
+			parsedSidebarPrefs = &cfg
+		}
+		delete(patch, "sidebarPrefs")
+	}
+
 	updated, err := s.store.UpdateSettings(func(st *store.AppSettings) {
 		if len(patch) > 0 {
 			if mergedBytes, err := json.Marshal(patch); err == nil {
@@ -3561,6 +3786,9 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 		if parsedMaxConcurrentCrew != nil {
 			st.MaxConcurrentCrew = *parsedMaxConcurrentCrew
 		}
+		if hasSidebarPrefs {
+			st.SidebarPrefs = parsedSidebarPrefs
+		}
 		st.DefaultThoughtLevel = normalizeThoughtLevelValue(st.DefaultThoughtLevel)
 		normalizeCrewDefaultsThoughtLevels(st.CrewDefaults)
 	})
@@ -3580,6 +3808,9 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 				s.acpMgr.InvalidateSessionsForEngine(store.FormatCustomModelID(oldCM.ID))
 			}
 		}
+		if !s.hasCustomFactory {
+			s.acpMgr.WarmPiHostIfNeeded()
+		}
 	}
 
 	// Synchronize native MyGo theme immediately when themePreference changes.
@@ -3591,6 +3822,7 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 	if updated.AntigravityBinPath != prev.AntigravityBinPath {
 		rtStatus, _ = s.acpMgr.ProbeRuntime(ctx, false)
 	}
+	s.skillsCache.invalidateAll()
 	recent := s.store.ListRecentWorkspaces()
 
 	s.BroadcastStatePatch(store.StatePatch{
@@ -3638,6 +3870,19 @@ func (s *Server) rpcDesktopSetTheme(rawParams json.RawMessage) (any, *RPCError) 
 	}, nil
 }
 
+func resolveSafeDialogDefaultPath(raw string) string {
+	defPath := strings.TrimSpace(raw)
+	if defPath != "" && store.IsRestrictedSystemDir(defPath) {
+		defPath = ""
+	}
+	if defPath == "" {
+		if home, err := os.UserHomeDir(); err == nil && !store.IsRestrictedSystemDir(home) {
+			defPath = home
+		}
+	}
+	return defPath
+}
+
 func (s *Server) rpcDesktopPickFolder(rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
 		DefaultPath string `json:"defaultPath"`
@@ -3650,15 +3895,7 @@ func (s *Server) rpcDesktopPickFolder(rawParams json.RawMessage) (any, *RPCError
 		return map[string]any{"canceled": true}, nil
 	}
 
-	defPath := strings.TrimSpace(p.DefaultPath)
-	if defPath != "" && store.IsRestrictedSystemDir(defPath) {
-		defPath = ""
-	}
-	if defPath == "" {
-		if home, err := os.UserHomeDir(); err == nil && !store.IsRestrictedSystemDir(home) {
-			defPath = home
-		}
-	}
+	defPath := resolveSafeDialogDefaultPath(p.DefaultPath)
 	title := strings.TrimSpace(p.Title)
 	if title == "" {
 		title = "选择本机项目文件夹"
@@ -3678,6 +3915,72 @@ func (s *Server) rpcDesktopPickFolder(rawParams json.RawMessage) (any, *RPCError
 		"path":     chosen,
 		"canceled": false,
 	}, nil
+}
+
+func (s *Server) rpcDesktopPickFile(rawParams json.RawMessage) (any, *RPCError) {
+	var p struct {
+		DefaultPath string   `json:"defaultPath"`
+		Title       string   `json:"title"`
+		Extensions  []string `json:"extensions"`
+		Filters     []struct {
+			Name       string   `json:"name"`
+			Extensions []string `json:"extensions"`
+		} `json:"filters"`
+	}
+	if err := decodeParams(rawParams, &p); err != nil {
+		return nil, err
+	}
+	if s.pickFile == nil {
+		return map[string]any{"canceled": true}, nil
+	}
+
+	exts := make([]string, 0, len(p.Extensions))
+	exts = append(exts, p.Extensions...)
+	for _, f := range p.Filters {
+		exts = append(exts, f.Extensions...)
+	}
+
+	defPath := resolveSafeDialogDefaultPath(p.DefaultPath)
+	title := strings.TrimSpace(p.Title)
+	if title == "" {
+		title = "选择图片文件"
+	}
+
+	chosen, canceled, err := s.pickFile(defPath, title, exts)
+	if err != nil {
+		return nil, &RPCError{Code: "DESKTOP_DIALOG_ERROR", Message: err.Error()}
+	}
+	if canceled || strings.TrimSpace(chosen) == "" {
+		return map[string]any{"canceled": true}, nil
+	}
+	if store.IsRestrictedSystemDir(chosen) || store.IsRestrictedSystemDir(filepath.Dir(chosen)) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: fmt.Sprintf("禁止选择受限系统目录中的文件: %s", chosen)}
+	}
+	return map[string]any{
+		"path":     chosen,
+		"canceled": false,
+	}, nil
+}
+
+func (s *Server) rpcDesktopSaveAvatar(rawParams json.RawMessage) (any, *RPCError) {
+	var p struct {
+		Data      string `json:"data"`
+		DataURL   string `json:"dataUrl"`
+		MimeType  string `json:"mimeType"`
+		CaptainID string `json:"captainId"`
+	}
+	if err := decodeParams(rawParams, &p); err != nil {
+		return nil, err
+	}
+	payload := p.Data
+	if strings.TrimSpace(payload) == "" {
+		payload = p.DataURL
+	}
+	res, rpcErr := s.saveAvatarAsset(payload, p.MimeType)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return res, nil
 }
 
 func (s *Server) rpcDesktopOpenExternal(rawParams json.RawMessage) (any, *RPCError) {

@@ -56,14 +56,20 @@ const (
 	AskStatusDismissed = "dismissed"
 
 	// Settings defaults.
-	DefaultModel           = "gemini-4-neon-high"
-	DefaultThoughtLevel    = "high"
-	DefaultMode            = "auto"
-	DefaultDispatchMode    = "auto_async"
-	DefaultTheme           = "system"
-	DefaultMaxCrew         = 3
-	MaxConcurrentCrewLimit = 99
-	DefaultCompactAt       = 400000
+	DefaultModel            = "gemini-4-neon-high"
+	DefaultCrewModel        = "gemini-4-hydrogen-high"
+	DefaultComplexCrewModel = "gemini-4-neon-high"
+	DefaultThoughtLevel     = "high"
+	DefaultMode             = "auto"
+	DefaultDispatchMode     = "auto_async"
+	DefaultTheme            = "system"
+	DefaultMaxCrew          = 3
+	MaxConcurrentCrewLimit  = 99
+	DefaultCompactAt        = 400000
+
+	// Crew difficulty routing tiers.
+	CrewTierStandard = "standard"
+	CrewTierComplex  = "complex"
 
 	// Custom model identifier prefix and supported protocols.
 	CustomModelPrefix       = "custom:"
@@ -108,12 +114,42 @@ const (
 	SkillCategoryResearch  = "research"
 	SkillCategoryPrinciple = "principle"
 	SkillCategoryCustom    = "custom"
+
+	// AvatarAssetPrefix identifies locally uploaded captain avatar files stored under <dataDir>/avatars/.
+	AvatarAssetPrefix = "asset:"
+
+	// SidebarViewPrefs mode, density, sort, and grouping values.
+	SidebarModeList = "list"
+	SidebarModeGrid = "grid"
+	SidebarModeRail = "rail"
+
+	SidebarDensityComfortable = "comfortable"
+	SidebarDensityCompact     = "compact"
+
+	CaptainSortManual = "manual"
+	CaptainSortRecent = "recent"
+	CaptainSortStatus = "status"
+	CaptainSortName   = "name"
+
+	CaptainGroupNone      = "none"
+	CaptainGroupWorkspace = "workspace"
+	CaptainGroupStatus    = "status"
 )
 
 // IsValidCrewRole reports whether role is one of the 4 supported crew roles.
 func IsValidCrewRole(role string) bool {
 	switch role {
 	case CrewRoleCoder, CrewRoleExplorer, CrewRoleReviewer, CrewRoleArchitect:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidCrewTier reports whether tier is a supported crew difficulty routing tier.
+func IsValidCrewTier(tier string) bool {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case CrewTierStandard, CrewTierComplex:
 		return true
 	default:
 		return false
@@ -148,6 +184,59 @@ func IsValidWorktreeReviewStatus(status string) bool {
 	default:
 		return false
 	}
+}
+
+// IsValidSidebarViewMode reports whether mode is a supported SidebarViewPrefs view mode.
+func IsValidSidebarViewMode(mode string) bool {
+	switch mode {
+	case SidebarModeList, SidebarModeGrid, SidebarModeRail:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidSidebarDensity reports whether density is a supported SidebarViewPrefs density.
+func IsValidSidebarDensity(density string) bool {
+	switch density {
+	case SidebarDensityComfortable, SidebarDensityCompact:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidCaptainSortBy reports whether sortBy is a supported SidebarViewPrefs sort key.
+func IsValidCaptainSortBy(sortBy string) bool {
+	switch sortBy {
+	case CaptainSortManual, CaptainSortRecent, CaptainSortStatus, CaptainSortName:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidCaptainGroupBy reports whether groupBy is a supported SidebarViewPrefs group key.
+func IsValidCaptainGroupBy(groupBy string) bool {
+	switch groupBy {
+	case CaptainGroupNone, CaptainGroupWorkspace, CaptainGroupStatus:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseAvatarAssetFilename extracts the filename from an "asset:<filename>" avatar spec.
+func ParseAvatarAssetFilename(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, AvatarAssetPrefix) {
+		return "", false
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(trimmed, AvatarAssetPrefix))
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 // CustomModelConfig defines a user-configured OpenAI-compatible or Anthropic-compatible LLM endpoint.
@@ -250,10 +339,38 @@ type CrewModelProfile struct {
 	ExecutionTarget string `json:"executionTarget,omitempty"`
 }
 
-// CrewDefaultsConfig stores a default crew profile and optional per-role overrides.
+// CrewDifficultyRouting configures dynamic standard vs. complex tier model routing for crews.
+type CrewDifficultyRouting struct {
+	Enabled  bool             `json:"enabled"`
+	Standard CrewModelProfile `json:"standard,omitempty"`
+	Complex  CrewModelProfile `json:"complex,omitempty"`
+}
+
+// ResolvedDifficultyRouting holds effective tier profiles and role-pinned models for a Captain.
+type ResolvedDifficultyRouting struct {
+	Enabled     bool
+	Standard    CrewModelProfile
+	Complex     CrewModelProfile
+	LockedRoles map[string]CrewModelProfile
+}
+
+// DefaultCrewDifficultyRouting returns the default difficulty routing settings (4H standard / 4N complex).
+func DefaultCrewDifficultyRouting() CrewDifficultyRouting {
+	return CrewDifficultyRouting{
+		Enabled:  true,
+		Standard: CrewModelProfile{},
+		Complex: CrewModelProfile{
+			Model:        DefaultComplexCrewModel,
+			ThoughtLevel: DefaultThoughtLevel,
+		},
+	}
+}
+
+// CrewDefaultsConfig stores a default crew profile, optional per-role overrides, and difficulty routing.
 type CrewDefaultsConfig struct {
-	DefaultProfile CrewModelProfile            `json:"defaultProfile,omitempty"`
-	RoleProfiles   map[string]CrewModelProfile `json:"roleProfiles,omitempty"`
+	DefaultProfile    CrewModelProfile            `json:"defaultProfile,omitempty"`
+	RoleProfiles      map[string]CrewModelProfile `json:"roleProfiles,omitempty"`
+	DifficultyRouting *CrewDifficultyRouting      `json:"difficultyRouting,omitempty"`
 }
 
 // WorkflowPolicy controls Poteto-aligned engineering workflow orchestration and review gates.
@@ -384,6 +501,11 @@ type CaptainMeta struct {
 	JamID                string              `json:"jamId"`
 	Alias                string              `json:"alias"`
 	Avatar               string              `json:"avatar"`
+	AccentColor          string              `json:"accentColor,omitempty"`
+	Pinned               bool                `json:"pinned,omitempty"`
+	SortOrder            int                 `json:"sortOrder,omitempty"`
+	GroupTag             string              `json:"groupTag,omitempty"`
+	Archived             bool                `json:"archived,omitempty"`
 	Description          string              `json:"description"`
 	DefaultWorkspacePath string              `json:"defaultWorkspacePath"`
 	AdditionalDirs       []string            `json:"additionalDirs"`
@@ -420,6 +542,8 @@ type Jam struct {
 	AcpThoughtLevel        string                 `json:"acpThoughtLevel,omitempty"`
 	AcpMode                string                 `json:"acpMode,omitempty"`
 	CrewRole               string                 `json:"crewRole,omitempty"`
+	CrewTier               string                 `json:"crewTier,omitempty"`
+	CrewTierReason         string                 `json:"crewTierReason,omitempty"`
 	ExecutionTarget        string                 `json:"executionTarget,omitempty"`
 	AssignedSkills         []string               `json:"assignedSkills,omitempty"`
 	ReviewTargetWorktreeID string                 `json:"reviewTargetWorktreeId,omitempty"`
@@ -500,6 +624,8 @@ type DispatchConfirmTask struct {
 	Brief           string   `json:"brief"`
 	Model           string   `json:"model,omitempty"`
 	Role            string   `json:"role,omitempty"`
+	Tier            string   `json:"tier,omitempty"`
+	TierReason      string   `json:"tierReason,omitempty"`
 	ThoughtLevel    string   `json:"thoughtLevel,omitempty"`
 	Mode            string   `json:"mode,omitempty"`
 	ExecutionTarget string   `json:"executionTarget,omitempty"`
@@ -674,6 +800,17 @@ type WorkspaceOption struct {
 	Branch string `json:"branch,omitempty"`
 }
 
+// SidebarViewPrefs stores persistent sidebar layout, density, sorting, grouping, and collapse preferences.
+type SidebarViewPrefs struct {
+	Mode                string   `json:"mode"`
+	Density             string   `json:"density"`
+	SortBy              string   `json:"sortBy"`
+	GroupBy             string   `json:"groupBy"`
+	WidthPx             int      `json:"widthPx,omitempty"`
+	CollapsedCaptainIds []string `json:"collapsedCaptainIds"`
+	ArchivedOpen        bool     `json:"archivedOpen"`
+}
+
 // AppSettings stores streamlined v3 desktop preferences.
 type AppSettings struct {
 	ThemePreference     string               `json:"themePreference"`
@@ -690,6 +827,7 @@ type AppSettings struct {
 	RemoteSSH           *RemoteSSHNodeConfig `json:"remoteSsh,omitempty"`
 	WorkflowPolicy      *WorkflowPolicy      `json:"workflowPolicy,omitempty"`
 	CustomModels        []CustomModelConfig  `json:"customModels,omitempty"`
+	SidebarPrefs        *SidebarViewPrefs    `json:"sidebarPrefs,omitempty"`
 }
 
 // DeltaStepPayload represents a live streaming step update for a Jam.

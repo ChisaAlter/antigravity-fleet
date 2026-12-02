@@ -4,6 +4,13 @@
    (#fcfcfd / #1f1f22) + signature Capy Cobalt (#3b5bdb / #5c7cfa).
    ========================================================================== */
 
+@layer base, openui;
+
+@import "./styles/genui-openui.css";
+@import "./styles/avatar.css";
+@import "./styles/sidebar-views.css";
+@import "./styles/ux-polish.css";
+
 :root {
   color-scheme: light;
 
@@ -72,6 +79,7 @@
 
   /* Capy Micro-Elevation Shadows */
   --sh-panel: 0 1px 2px rgba(0, 0, 0, 0.03);
+  --sh-subtle: 0 1px 2px rgba(0, 0, 0, 0.045), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
   --sh-card: 0 1px 3px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
   --sh-composer: 0 4px 12px rgba(0, 0, 0, 0.025), 0 2px 6px rgba(0, 0, 0, 0.03), 0 1px 1px rgba(0, 0, 0, 0.035);
   --sh-composer-focus: 0 6px 16px rgba(0, 0, 0, 0.045), 0 2px 6px rgba(0, 0, 0, 0.035), 0 0 0 1px rgba(59, 91, 219, 0.14);
@@ -143,6 +151,7 @@
   --diff-del-wash: rgba(255, 135, 135, 0.14);
 
   --sh-panel: 0 1px 3px rgba(0, 0, 0, 0.24);
+  --sh-subtle: 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(255, 255, 255, 0.07);
   --sh-card: 0 2px 8px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(255, 255, 255, 0.09);
   --sh-composer: 0 4px 14px rgba(0, 0, 0, 0.26);
   --sh-composer-focus: 0 6px 20px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(92, 124, 250, 0.26);
@@ -155,40 +164,42 @@
    Base Reset & Keyframes
    ========================================================================== */
 
-* {
-  box-sizing: border-box;
-}
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
 
-html,
-body,
-#root {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: var(--canvas-bg);
-  color: var(--fg-primary);
-  font-family: var(--font-ui);
-  font-size: 14px;
-  font-weight: 450;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-}
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--canvas-bg);
+    color: var(--fg-primary);
+    font-family: var(--font-ui);
+    font-size: 14px;
+    font-weight: 450;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
 
-button,
-input,
-textarea,
-select {
-  font-family: inherit;
-  color: inherit;
-}
+  button,
+  input,
+  textarea,
+  select {
+    font-family: inherit;
+    color: inherit;
+  }
 
-button {
-  cursor: pointer;
-  border: none;
-  background: transparent;
-  padding: 0;
+  button {
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    padding: 0;
+  }
 }
 
 ::-webkit-scrollbar {
@@ -284,6 +295,7 @@ button {
   flex-shrink: 0;
   align-items: center;
   justify-items: center;
+  contain: layout style paint;
 }
 .dot-matrix-3x3 span {
   width: 2.1px;
@@ -516,7 +528,7 @@ button {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: #ffffff;
+  background: var(--primary-text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
   transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -646,7 +658,7 @@ button {
 }
 .popover-section-label {
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--fg-tertiary);
   padding: 4px 8px 3px 8px;
 }
@@ -669,8 +681,8 @@ button {
   min-height: 38px;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 calc(10px + var(--mygo-titlebar-inset-right, 128px)) 0 10px;
+  gap: 8px;
+  padding: 0 calc(10px + var(--mygo-titlebar-inset-right, 104px)) 0 10px;
   background: var(--canvas-bg);
   flex-shrink: 0;
   user-select: none;
@@ -681,6 +693,7 @@ button {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
 }
 .capy-strip-nav-group {
   display: inline-flex;
@@ -720,10 +733,61 @@ button {
   cursor: default;
   pointer-events: none;
 }
+.capy-strip-search-pill {
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+  padding: 0 7px 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+.capy-strip-search-pill:hover {
+  background: var(--card-bg);
+  border-color: var(--border-primary);
+  color: var(--fg-primary);
+}
+.capy-strip-search-pill kbd {
+  font-family: var(--font-code);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-secondary);
+  background: var(--card-bg);
+  color: var(--fg-tertiary);
+}
 .capy-strip-spacer {
   flex: 1;
   min-width: 12px;
   height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.capy-strip-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(360px, 44vw);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  pointer-events: none;
+}
+.capy-strip-brand-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .capy-body-row {
@@ -732,13 +796,13 @@ button {
   min-width: 0;
   display: flex;
   flex-direction: row;
-  padding: 0 6px 6px 0;
-  gap: 6px;
+  padding: 0 8px 8px 0;
+  gap: 8px;
   overflow: hidden;
   position: relative;
 }
 .capy-body-row.sidebar-closed {
-  padding-left: 6px;
+  padding-left: 8px;
 }
 
 .main-surface,
@@ -757,7 +821,7 @@ button {
   min-height: 0;
   display: flex;
   flex-direction: row;
-  gap: 6px;
+  gap: 8px;
   position: relative;
 }
 
@@ -773,6 +837,10 @@ button {
   overflow: hidden;
   box-shadow: var(--sh-panel);
   position: relative;
+  transition: border-color 140ms ease;
+}
+.capy-main-card:focus-within {
+  border-color: var(--border-primary);
 }
 .capy-workspace-split.is-crew-split .capy-main-card {
   flex: 1.05 1 0;
@@ -790,6 +858,12 @@ button {
   overflow: hidden;
   box-shadow: var(--sh-panel);
   position: relative;
+  container-type: inline-size;
+  container-name: split-pane;
+  transition: border-color 140ms ease;
+}
+.capy-split-crew-card:focus-within {
+  border-color: var(--border-primary);
 }
 .capy-main-card-body {
   flex: 1;
@@ -799,15 +873,6 @@ button {
   flex-direction: column;
   overflow: hidden;
   position: relative;
-}
-.capy-page-card .v2-header {
-  height: 44px;
-  min-height: 44px;
-  background: var(--panel-bg);
-  border-bottom: 1px solid var(--border-secondary);
-  padding-right: 14px !important;
-  --app-region: no-drag;
-  -webkit-app-region: no-drag;
 }
 
 .capy-side-card {
@@ -827,8 +892,8 @@ button {
 .capy-side-card.is-drawer {
   position: fixed;
   top: 44px;
-  right: 6px;
-  bottom: 6px;
+  right: 8px;
+  bottom: 8px;
   width: min(360px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
   z-index: 62;
@@ -839,7 +904,6 @@ button {
   inset: 0;
   z-index: 60;
   background: var(--backdrop-overlay);
-  backdrop-filter: blur(1px);
   border: none;
   cursor: pointer;
 }
@@ -983,7 +1047,7 @@ button {
   flex: 1;
   min-width: 0;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 600;
   line-height: 18px;
   color: var(--fg-primary);
 }
@@ -1034,12 +1098,21 @@ button {
   background: var(--primary);
   flex-shrink: 0;
 }
+.capy-row-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
 
 .capy-crew-list {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  margin: 2px 0 4px 0;
+  margin: 2px 0 4px 20px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-secondary);
 }
 .capy-crew-row {
   position: relative;
@@ -1047,7 +1120,7 @@ button {
   align-items: center;
   gap: 6px;
   height: 30px;
-  padding: 0 8px 0 42px;
+  padding: 0 8px 0 10px;
   border-radius: 8px;
   cursor: pointer;
   font-size: 12.5px;
@@ -1260,20 +1333,71 @@ button {
   color: var(--fg-tertiary);
 }
 
-/* Bottom 40px Minimal Icon Dock */
+/* Bottom 42px Balanced Dock */
 .capy-sidebar-dock {
-  height: 40px;
-  min-height: 40px;
+  height: 42px;
+  min-height: 42px;
   padding: 0 8px 4px 8px;
   display: flex;
   align-items: center;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.capy-dock-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+.capy-dock-pill {
+  position: relative;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  transition: background 100ms ease, color 100ms ease;
+}
+.capy-dock-pill:hover {
+  background: var(--bg-hover);
+  color: var(--fg-primary);
+}
+.capy-dock-pill.active {
+  background: var(--sidebar-selected);
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+.capy-dock-pill-badge {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: var(--danger-solid-text);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+.capy-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   flex-shrink: 0;
 }
 .capy-dock-btn {
   position: relative;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   border-radius: 8px;
   display: inline-flex;
   align-items: center;
@@ -1298,7 +1422,7 @@ button {
   padding: 0 3.5px;
   border-radius: 999px;
   background: var(--danger);
-  color: #ffffff;
+  color: var(--danger-solid-text);
   font-size: 9.5px;
   font-weight: 600;
   line-height: 1;
@@ -1376,7 +1500,7 @@ button {
 .capy-pane-tab.active {
   background: var(--bg-secondary);
   color: var(--fg-primary);
-  font-weight: 550;
+  font-weight: 600;
 }
 .capy-pane-tab-close {
   display: inline-flex;
@@ -1446,13 +1570,13 @@ button {
 }
 .capy-header-brand {
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 600;
   color: var(--fg-secondary);
   letter-spacing: -0.01em;
 }
 .capy-pane-tab-state.paused {
   font-size: 10.5px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--warning);
   padding: 0 4px;
   border-radius: 4px;
@@ -1568,7 +1692,7 @@ button {
 }
 .capy-menu-section-label {
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--fg-tertiary);
   padding: 5px 8px 3px;
 }
@@ -1659,20 +1783,7 @@ button {
   flex-shrink: 0;
 }
 
-/* Legacy / Shared Page Header & Layout Utilities (NeedsYouInbox / DiffView) */
-.v2-header {
-  height: 44px;
-  min-height: 44px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--border-secondary);
-  background: var(--panel-bg);
-  flex-shrink: 0;
-  position: relative;
-  min-width: 0;
-}
+/* Shared Page / Card Utilities (NeedsYouInbox / DiffView) */
 .v2-page {
   width: 100%;
   min-width: 0;
@@ -1743,7 +1854,7 @@ button {
 .capy-side-tab-crew {
   background: var(--bg-secondary);
   color: var(--fg-primary);
-  font-weight: 550;
+  font-weight: 600;
 }
 .capy-side-tab-crew:hover {
   background: var(--bg-tertiary);
@@ -1763,7 +1874,7 @@ button {
 }
 .capy-split-crew-switcher {
   position: relative;
-  min-width: 0;
+  min-width: 120px;
   flex: 0 1 auto;
   max-width: 240px;
 }
@@ -1779,7 +1890,7 @@ button {
   background: var(--bg-secondary);
   color: var(--fg-primary);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 600;
   white-space: nowrap;
   transition: background 100ms ease, border-color 100ms ease;
 }
@@ -1843,7 +1954,7 @@ button {
 .capy-side-tab.active {
   background: var(--bg-secondary);
   color: var(--fg-primary);
-  font-weight: 550;
+  font-weight: 600;
 }
 .capy-side-tab-badge {
   min-width: 15px;
@@ -1861,7 +1972,18 @@ button {
 }
 .capy-side-tab-badge.danger {
   background: var(--danger);
-  color: #ffffff;
+  color: var(--danger-solid-text);
+}
+@container split-pane (max-width: 470px) {
+  .capy-split-bridge-tabs .capy-side-tab-label {
+    display: none;
+  }
+  .capy-split-bridge-tabs .capy-side-tab {
+    padding: 0 6px;
+  }
+  .capy-split-crew-switcher {
+    max-width: 180px;
+  }
 }
 .capy-side-tab-count {
   font-size: 11px;
@@ -1905,7 +2027,7 @@ button {
 }
 .capy-rp-section-title {
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 600;
   color: var(--fg-primary);
 }
 .capy-rp-section-count {
@@ -2040,7 +2162,7 @@ button {
 }
 .capy-prio-icon.is-urgent {
   background: var(--danger);
-  color: #ffffff;
+  color: var(--danger-solid-text);
 }
 .capy-prio-icon.is-high {
   color: var(--fg-secondary);
@@ -2258,7 +2380,7 @@ button {
 }
 .rp-empty-title {
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 600;
   color: var(--fg-primary);
 }
 .rp-empty-desc {
@@ -2268,8 +2390,110 @@ button {
 }
 
 /* ==========================================================================
-   Settings View inside Floating Capy Page Card
+   Settings View inside Floating Capy Page Card (5-Category Shell)
    ========================================================================== */
+
+.capy-header-crumb {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg-tertiary);
+}
+
+.capy-settings-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.capy-settings-nav {
+  width: 224px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border-secondary);
+  padding: 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  background: var(--bg-secondary);
+}
+
+.capy-settings-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  text-align: left;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.capy-settings-nav-item:hover {
+  background: var(--bg-hover);
+  color: var(--fg-primary);
+}
+.capy-settings-nav-item.is-active {
+  background: var(--card-bg);
+  border-color: var(--border-secondary);
+  color: var(--fg-primary);
+  box-shadow: var(--sh-subtle);
+}
+
+.capy-settings-nav-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--fg-tertiary);
+}
+.capy-settings-nav-item.is-active .capy-settings-nav-icon {
+  color: var(--primary);
+}
+
+.capy-settings-nav-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.capy-settings-nav-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.capy-settings-nav-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fg-tertiary);
+}
+
+.capy-settings-nav-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex-shrink: 0;
+  margin-top: 5px;
+}
+
+.capy-settings-content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+}
+.capy-settings-content-inner {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+}
+.capy-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
 
 .capy-settings-scroll {
   flex: 1;
@@ -2289,10 +2513,25 @@ button {
   background: var(--card-bg);
   border: 1px solid var(--border-secondary);
   border-radius: 12px;
-  padding: 15px 17px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 12px;
+}
+.capy-settings-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.capy-badge-right {
+  margin-left: auto;
+}
+.capy-settings-dirty-hint {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--primary);
 }
 .capy-settings-section-title {
   font-size: 14px;
@@ -2311,14 +2550,265 @@ button {
   gap: 12px;
   padding: 4px 0;
 }
+.capy-inline-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+.field-input.is-invalid {
+  border-color: var(--danger);
+}
+.capy-field-error {
+  font-size: 11px;
+  color: var(--danger);
+  line-height: 1.35;
+}
+.capy-empty-hint {
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px dashed var(--border-primary);
+  background: var(--bg-secondary);
+  font-size: 12px;
+  color: var(--fg-tertiary);
+  text-align: center;
+}
+.capy-test-result {
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  line-height: 1.45;
+}
+.capy-test-result.ok {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+.capy-test-result.error {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+/* Theme Visual Preview Cards */
+.capy-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.capy-theme-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  text-align: left;
+  transition: border-color 110ms ease, background 110ms ease;
+}
+.capy-theme-card:hover {
+  border-color: var(--border-primary);
+  background: var(--bg-hover);
+}
+.capy-theme-card.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.capy-theme-preview {
+  height: 52px;
+  border-radius: 7px;
+  border: 1px solid var(--border-secondary);
+  overflow: hidden;
+  display: flex;
+  padding: 6px;
+  gap: 6px;
+}
+.capy-theme-preview.is-light {
+  background: #f4f5f7;
+}
+.capy-theme-preview.is-light .capy-theme-preview-sidebar {
+  background: #e6e8ec;
+}
+.capy-theme-preview.is-light .capy-theme-preview-main {
+  background: #ffffff;
+}
+.capy-theme-preview.is-light .capy-theme-preview-line {
+  background: #d5d9e0;
+}
+.capy-theme-preview.is-dark {
+  background: #17181c;
+}
+.capy-theme-preview.is-dark .capy-theme-preview-sidebar {
+  background: #23252c;
+}
+.capy-theme-preview.is-dark .capy-theme-preview-main {
+  background: #1e2026;
+}
+.capy-theme-preview.is-dark .capy-theme-preview-line {
+  background: #353844;
+}
+.capy-theme-preview.is-system {
+  background: linear-gradient(90deg, #f4f5f7 33%, #17181c 33%);
+}
+.capy-theme-preview.is-system .capy-theme-preview-sidebar {
+  background: #dce0e6;
+}
+.capy-theme-preview.is-system .capy-theme-preview-main {
+  background: #262932;
+}
+.capy-theme-preview.is-system .capy-theme-preview-line {
+  background: #474d5c;
+}
+.capy-theme-preview-sidebar {
+  width: 24%;
+  border-radius: 4px;
+}
+.capy-theme-preview-main {
+  flex: 1;
+  border-radius: 4px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.capy-theme-preview-line {
+  height: 5px;
+  border-radius: 99px;
+  width: 82%;
+}
+.capy-theme-preview-line.is-accent {
+  width: 48%;
+  background: var(--primary) !important;
+}
+.capy-theme-preview-line.is-short {
+  width: 58%;
+}
+.capy-theme-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.capy-theme-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.capy-theme-card.active .capy-theme-card-title {
+  color: var(--primary);
+}
+.capy-theme-card-desc {
+  font-size: 11px;
+  color: var(--fg-secondary);
+  line-height: 1.35;
+}
+
+/* Known & Discovered Project List */
+.capy-project-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.capy-project-row,
 .capy-settings-project-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 7px 9px;
-  border-radius: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
   background: var(--bg-secondary);
+}
+.capy-project-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.capy-project-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.capy-project-path {
+  font-family: var(--font-code);
+  font-size: 11px;
+  color: var(--fg-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.capy-discovered-projects {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+.capy-discovered-label {
+  font-size: 11px;
+  color: var(--fg-tertiary);
+}
+.capy-discovered-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.capy-discovered-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+.capy-discovered-chip:hover:not(:disabled) {
+  background: var(--primary-soft);
+  border-color: var(--primary-border-subtle);
+  color: var(--primary);
+}
+
+/* Diff Toolbar & Modal Switch Helpers */
+.capy-diff-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.capy-diff-toolbar-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.capy-modal-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  font-size: 12px;
+  color: var(--fg-secondary);
 }
 
 /* ==========================================================================
@@ -2517,6 +3007,8 @@ button {
   flex-direction: column;
   align-items: flex-end;
   gap: 5px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 .user-capsule {
   max-width: 76%;
@@ -2601,6 +3093,10 @@ button {
   gap: 10px;
   min-width: 0;
 }
+.agent-turn:not(.live-turn) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
 .agent-rel-head {
   font-size: 12px;
   color: var(--fg-secondary);
@@ -2652,7 +3148,7 @@ button {
   height: 13px;
   border-radius: 50%;
   background: var(--danger);
-  color: #ffffff;
+  color: var(--danger-solid-text);
   font-size: 8.5px;
   font-weight: 700;
   line-height: 1;
@@ -3178,7 +3674,7 @@ button {
   gap: 6px;
   color: var(--danger);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 600;
 }
 .error-card-code {
   font-family: var(--font-code);
@@ -3387,6 +3883,13 @@ button {
   flex-direction: column;
   gap: 8px;
 }
+.capy-inbox-card {
+  gap: 10px;
+  padding: 14px 16px;
+}
+.capy-inbox-card:hover {
+  border-color: var(--border-primary);
+}
 
 .acp-permission-card {
   border: 1px solid var(--warning-border);
@@ -3547,7 +4050,7 @@ button {
   padding: 0 11px;
   border-radius: 7px;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 600;
   border: 1px solid var(--border-secondary);
   background: var(--card-bg);
   color: var(--fg-primary);
@@ -3783,19 +4286,36 @@ button {
   overflow: hidden;
   animation: steerPillIn 130ms cubic-bezier(0.16, 1, 0.3, 1);
 }
+.steer-main-btn,
+.steer-interrupt-btn,
 .steer-split-main {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 100%;
-  padding: 0 9px 0 10px;
+  padding: 0 10px;
   font-size: 12px;
   font-weight: 500;
   color: inherit;
-  transition: background 100ms ease;
+  white-space: nowrap;
+  transition: background 100ms ease, color 100ms ease;
 }
+.steer-interrupt-btn {
+  border-left: 1px solid var(--border-secondary);
+  color: var(--primary);
+  font-weight: 600;
+}
+.steer-main-btn:hover:not(:disabled),
 .steer-split-main:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+.steer-interrupt-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+}
+.steer-main-btn:disabled,
+.steer-interrupt-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .steer-split-divider {
   width: 1px;
@@ -3827,7 +4347,7 @@ button {
   align-items: center;
   justify-content: center;
   background: var(--primary);
-  color: #ffffff;
+  color: var(--primary-text);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.08);
   transition: background 110ms ease, opacity 110ms ease, transform 100ms ease;
   flex-shrink: 0;
@@ -3846,7 +4366,7 @@ button {
 }
 .send-btn.stop {
   background: var(--primary);
-  color: #ffffff;
+  color: var(--primary-text);
 }
 .send-btn.stop:hover:not(:disabled) {
   background: var(--primary-hover);
@@ -4371,7 +4891,7 @@ button {
   font-family: var(--font-ui);
   font-size: 11px;
   color: var(--success);
-  font-weight: 550;
+  font-weight: 500;
 }
 .md-hr {
   border: none;
@@ -4604,7 +5124,6 @@ button.capy-code-wrap-active,
   position: fixed;
   inset: 0;
   background: var(--backdrop-overlay);
-  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4724,7 +5243,7 @@ button.capy-code-wrap-active,
 .acp-meta-value {
   font-size: 12px;
   color: var(--fg-primary);
-  font-weight: 550;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4779,7 +5298,6 @@ button.capy-code-wrap-active,
   inset: 0;
   z-index: 95;
   background: var(--backdrop-overlay);
-  backdrop-filter: blur(2px);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -4918,7 +5436,7 @@ button.capy-code-wrap-active,
   color: var(--primary);
   border: 1px solid var(--primary-border-subtle);
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
 }
 .genui-card-title { font-size: 13.5px; font-weight: 600; color: var(--fg-primary); }
 .genui-card-sub { font-size: 12px; color: var(--fg-secondary); }
@@ -4974,7 +5492,7 @@ button.capy-code-wrap-active,
   padding: 0 7px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   background: var(--bg-tertiary);
   color: var(--fg-secondary);
   border: 1px solid transparent;
@@ -5051,7 +5569,7 @@ button.capy-code-wrap-active,
 .genui-timeline-line { width: 1.5px; flex: 1; margin-top: 3px; background: var(--border-secondary); }
 .genui-timeline-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .genui-timeline-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.genui-timeline-title { font-size: 12.5px; font-weight: 550; }
+.genui-timeline-title { font-size: 12.5px; font-weight: 600; }
 .genui-timeline-time { font-size: 11px; color: var(--fg-tertiary); font-variant-numeric: tabular-nums; }
 .genui-timeline-desc { font-size: 12px; line-height: 1.5; color: var(--fg-secondary); }
 
@@ -5191,7 +5709,7 @@ button.capy-code-wrap-active,
   justify-content: space-between;
   gap: 8px;
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--fg-secondary);
 }
 .capy-pending-queue-item {
@@ -5350,7 +5868,7 @@ button.capy-code-wrap-active,
   padding: 0 7px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   background: var(--warning-soft);
   border: 1px solid var(--warning-border);
   color: var(--warning);
@@ -5501,7 +6019,7 @@ button.capy-code-wrap-active,
   background: var(--primary-soft);
   border-color: var(--primary-border);
   color: var(--primary);
-  font-weight: 550;
+  font-weight: 600;
 }
 
 /* BridgePanel Drive: Unsaved Confirmation & Disk Changed Alert */
@@ -5716,7 +6234,7 @@ button.capy-code-wrap-active,
   padding: 0 6px;
   border-radius: 5px;
   font-size: 10.5px;
-  font-weight: 550;
+  font-weight: 500;
   background: var(--bg-tertiary);
   color: var(--fg-secondary);
   white-space: nowrap;
@@ -5751,7 +6269,7 @@ button.capy-code-wrap-active,
   padding: 0 8px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
   border: 1px solid transparent;
@@ -5847,7 +6365,7 @@ button.capy-code-wrap-active,
 }
 .capy-review-menu-item-title {
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 600;
   color: var(--fg-primary);
 }
 .capy-review-menu-item-desc {
@@ -5877,7 +6395,7 @@ button.capy-code-wrap-active,
   background: var(--bg-secondary);
   color: var(--fg-primary);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 600;
   text-align: left;
   transition: background 100ms ease, border-color 100ms ease;
 }
@@ -5922,6 +6440,31 @@ button.capy-code-wrap-active,
   gap: 8px;
 }
 .capy-crew-role-fields > * {
+  min-width: 0;
+}
+
+.capy-tier-routing-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--card-bg);
+}
+.capy-tier-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.capy-tier-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.9fr);
+  gap: 8px;
+}
+.capy-tier-fields > * {
   min-width: 0;
 }
 
@@ -6054,6 +6597,43 @@ button.capy-code-wrap-active,
 }
 .capy-role-pill.active .capy-role-pill-sub {
   color: var(--primary);
+  opacity: 0.85;
+}
+
+.capy-tier-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.capy-tier-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  color: var(--fg-secondary);
+  text-align: left;
+  transition: border-color 110ms ease, background 110ms ease, color 110ms ease;
+}
+.capy-tier-pill:hover {
+  border-color: var(--border-primary);
+  color: var(--fg-primary);
+}
+.capy-tier-pill.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.capy-tier-pill.is-complex.active {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.capy-tier-pill.active .capy-role-pill-sub {
+  color: inherit;
   opacity: 0.85;
 }
 
@@ -6308,7 +6888,7 @@ button.capy-code-wrap-active,
   padding: 0 5px;
   border-radius: 4px;
   font-size: 10px;
-  font-weight: 550;
+  font-weight: 500;
   background: var(--bg-tertiary);
   color: var(--fg-tertiary);
   flex-shrink: 0;
@@ -6365,6 +6945,8 @@ button.capy-code-wrap-active,
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  flex-wrap: wrap;
+  row-gap: 4px;
   gap: 8px;
   min-height: 22px;
   padding: 4px 6px 0;
@@ -6426,7 +7008,7 @@ button.capy-code-wrap-active,
   padding: 0 6px;
   border-radius: 5px;
   font-size: 10.5px;
-  font-weight: 550;
+  font-weight: 500;
   background: var(--bg-secondary);
   border: 1px solid var(--border-secondary);
   color: var(--fg-secondary);
@@ -6571,13 +7153,23 @@ button.capy-code-wrap-active,
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-primary);
 }
-.capy-custom-model-grid {
+.capy-form-unsaved-note {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--warning);
+}
+.capy-custom-model-grid,
+.capy-custom-model-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 9px;
 }
-.capy-custom-model-grid > * {
+.capy-custom-model-grid > *,
+.capy-custom-model-form-grid > * {
   min-width: 0;
 }
 .capy-password-wrap {
@@ -6609,7 +7201,8 @@ button.capy-code-wrap-active,
   background: var(--bg-hover);
   color: var(--fg-primary);
 }
-.capy-custom-model-form-actions {
+.capy-custom-model-form-actions,
+.capy-custom-model-form-footer {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -6672,10 +7265,14 @@ button.capy-code-wrap-active,
   .merge-strategy-grid,
   .settings-grid,
   .settings-theme-grid,
+  .capy-theme-grid,
   .capy-target-grid,
   .capy-crew-role-fields,
+  .capy-tier-fields,
+  .capy-tier-pills,
   .capy-ssh-grid,
   .capy-custom-model-grid,
+  .capy-custom-model-form-grid,
   .capy-review-gate-grid,
   .capy-exec-target-row {
     grid-template-columns: minmax(0, 1fr);
@@ -6683,7 +7280,8 @@ button.capy-code-wrap-active,
   .capy-role-presets {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .capy-settings-scroll {
+  .capy-settings-scroll,
+  .capy-settings-content {
     padding: 14px 14px 24px;
   }
   .capy-settings-save-bar {
@@ -6691,9 +7289,47 @@ button.capy-code-wrap-active,
   }
 }
 
+@media (max-width: 860px) {
+  .capy-settings-shell {
+    flex-direction: column;
+  }
+  .capy-settings-nav {
+    width: 100%;
+    flex-direction: row;
+    border-right: none;
+    border-bottom: 1px solid var(--border-secondary);
+    padding: 8px 12px;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .capy-settings-nav-item {
+    width: auto;
+    flex-shrink: 0;
+    align-items: center;
+    padding: 6px 10px;
+  }
+  .capy-settings-nav-icon {
+    margin-top: 0;
+  }
+  .capy-settings-nav-desc {
+    display: none;
+  }
+  .capy-settings-nav-dot {
+    margin-top: 0;
+  }
+  .capy-strip-search-pill span,
+  .capy-strip-search-pill kbd {
+    display: none;
+  }
+  .capy-strip-search-pill {
+    padding: 0 7px;
+  }
+}
+
 @media (max-width: 900px) {
   .capy-body-row {
-    padding-left: 6px;
+    padding-left: 8px;
   }
   .sidebar,
   .sidebar.capy-sidebar {
@@ -6719,7 +7355,20 @@ button.capy-code-wrap-active,
     border: none;
     z-index: 60;
     background: var(--backdrop-overlay);
-    backdrop-filter: blur(1px);
     cursor: pointer;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot-matrix-3x3 span,
+  .cmd-palette,
+  .capy-review-menu,
+  .composer-steer-split {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
   }
 }

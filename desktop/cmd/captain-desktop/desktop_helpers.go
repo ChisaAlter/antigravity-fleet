@@ -63,6 +63,70 @@ func (h *DesktopShellHelpers) PickFolder(defaultPath, title string) (string, boo
 	return filepath.Clean(paths[0]), false, nil
 }
 
+var defaultImagePickerExtensions = []string{"png", "jpg", "jpeg", "webp", "gif"}
+
+// normalizeFileFilterExtensions sanitizes extension filters and falls back to defaultImagePickerExtensions.
+func normalizeFileFilterExtensions(raw []string) []string {
+	if len(raw) == 0 {
+		return append([]string(nil), defaultImagePickerExtensions...)
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(item), "."))
+		if ext == "" || !isAlnumASCII(ext) || seen[ext] {
+			continue
+		}
+		seen[ext] = true
+		out = append(out, ext)
+	}
+	if len(out) == 0 {
+		return append([]string(nil), defaultImagePickerExtensions...)
+	}
+	return out
+}
+
+func isAlnumASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// PickFile opens a native single-file picker dialog rooted at a safe directory
+// with file extension filters (defaulting to png/jpg/jpeg/webp/gif).
+func (h *DesktopShellHelpers) PickFile(defaultPath, title string, extensions []string) (string, bool, error) {
+	if !mygo.App.IsReady() {
+		return "", true, nil
+	}
+	resolvedTitle := strings.TrimSpace(title)
+	if resolvedTitle == "" {
+		resolvedTitle = "选择图片文件"
+	}
+	safeDefault := resolveSafeDefaultFolder(defaultPath)
+	exts := normalizeFileFilterExtensions(extensions)
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:      h.parentWindow(),
+		Title:       resolvedTitle,
+		DefaultPath: safeDefault,
+		Filters: []mygo.FileFilter{
+			{Name: "图片文件", Extensions: exts},
+		},
+		Directory: false,
+		Multiple:  false,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
+		return "", true, nil
+	}
+	return filepath.Clean(paths[0]), false, nil
+}
+
 // OpenExternal opens an http:// or https:// URL via mygo.Shell.OpenExternal,
 // falling back to OS launcher commands when the native loop is inactive or returns an error.
 func (h *DesktopShellHelpers) OpenExternal(rawURL string) error {

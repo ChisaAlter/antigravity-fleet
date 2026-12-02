@@ -10,6 +10,7 @@ type Config struct {
 	ModelID          string `json:"modelId"`
 	ContextWindow    int    `json:"contextWindow"`
 	SupportsThinking bool   `json:"supportsThinking"`
+	SessionsDir      string `json:"sessionsDir,omitempty"`
 }
 
 // PiRuntimeInfo describes the detected Pi CLI runtime on the local machine.
@@ -20,4 +21,14 @@ type PiRuntimeInfo struct {
 	Args      []string `json:"args"`
 	Path      string   `json:"path"`
 	Version   string   `json:"version"`
+}
+
+// PiHostRuntimeInfo describes the detected persistent single-process multi-session
+// Pi Runtime Host (`node` + bundled single-file host or source entry).
+type PiHostRuntimeInfo struct {
+	Available bool   `json:"available"`
+	Source    string `json:"source"` // "bundled-host" | "source-host" | "none"
+	Command   string `json:"command"`
+	Script    string `json:"script"`
+	Version   string `json:"version"`
 }

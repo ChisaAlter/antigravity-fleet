@@ -8,10 +8,10 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DesktopDir = Join-Path $RepoRoot 'desktop'
-$DistUiHtml = Join-Path $RepoRoot 'dist\ui\index.html'
+$DistUiDir = Join-Path $RepoRoot 'dist\ui'
+$DistUiHtml = Join-Path $DistUiDir 'index.html'
 $CmdDir = Join-Path $DesktopDir 'cmd\captain-desktop'
 $EmbedDir = Join-Path $CmdDir 'ui_embed'
-$EmbedHtml = Join-Path $EmbedDir 'index.html'
 $IconAsset = Join-Path $CmdDir 'assets\icon.png'
 $DistDir = Join-Path $RepoRoot 'dist'
 $OutExe = if ([string]::IsNullOrWhiteSpace($OutPath)) {
@@ -21,7 +21,7 @@ $OutExe = if ([string]::IsNullOrWhiteSpace($OutPath)) {
 }
 
 if (-not $SkipUi) {
-    Write-Host '[1/4] Building single-file frontend UI (npm run build:ui)...'
+    Write-Host '[1/5] Building offline frontend UI (npm run build:ui)...'
     Push-Location $RepoRoot
     try {
         npm run build:ui
@@ -31,34 +31,106 @@ if (-not $SkipUi) {
     }
 }
 
-if (-not (Test-Path $DistUiHtml)) {
+if (-not (Test-Path -LiteralPath $DistUiHtml -PathType Leaf)) {
     Write-Error "Missing frontend bundle at $DistUiHtml"
     exit 1
 }
 
-if (-not (Test-Path $IconAsset)) {
+if (-not (Test-Path -LiteralPath $IconAsset -PathType Leaf)) {
     Write-Error "Missing embedded icon asset at $IconAsset"
     exit 1
 }
 
-Write-Host '[2/4] Syncing dist/ui/index.html into cmd/captain-desktop/ui_embed/index.html...'
-if (-not (Test-Path $EmbedDir)) {
-    New-Item -ItemType Directory -Path $EmbedDir -Force | Out-Null
-}
-$needCopy = $true
-if (Test-Path $EmbedHtml) {
-    $srcHash = (Get-FileHash -Path $DistUiHtml -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash -Path $EmbedHtml -Algorithm SHA256).Hash
-    if ($srcHash -eq $dstHash) {
-        $needCopy = $false
-        Write-Host '  ui_embed/index.html is already up to date (preserving Go build cache).'
+function Get-DirectoryManifest {
+    param([string]$RootDir)
+    $map = [System.Collections.Generic.SortedDictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    if (-not (Test-Path -LiteralPath $RootDir -PathType Container)) {
+        return $map
     }
-}
-if ($needCopy) {
-    Copy-Item -Path $DistUiHtml -Destination $EmbedHtml -Force
+    $resolvedRoot = (Resolve-Path -LiteralPath $RootDir).Path.TrimEnd('\', '/')
+    $prefixLen = $resolvedRoot.Length + 1
+    Get-ChildItem -LiteralPath $resolvedRoot -Recurse -File -Force | ForEach-Object {
+        $rel = $_.FullName.Substring($prefixLen).Replace('\', '/')
+        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+        $map[$rel] = $hash
+    }
+    return $map
 }
 
-Write-Host '[3/4] Loading Go/MyGo build environment...'
+function Test-ManifestEqual {
+    param($Left, $Right)
+    if ($Left.Count -ne $Right.Count) {
+        return $false
+    }
+    foreach ($key in $Left.Keys) {
+        if (-not $Right.ContainsKey($key) -or $Right[$key] -ne $Left[$key]) {
+            return $false
+        }
+    }
+    return $true
+}
+
+Write-Host '[2/5] Building single-file Pi Runtime Host bundle (npm run build:pi-host)...'
+Push-Location $RepoRoot
+try {
+    node scripts/build-pi-host.mjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+
+Write-Host '[3/5] Mirroring dist/ui/ into cmd/captain-desktop/ui_embed/...'
+if (-not (Test-Path -LiteralPath $EmbedDir -PathType Container)) {
+    New-Item -ItemType Directory -Path $EmbedDir -Force | Out-Null
+}
+
+$srcManifest = Get-DirectoryManifest -RootDir $DistUiDir
+if ($srcManifest.Count -eq 0 -or -not $srcManifest.ContainsKey('index.html')) {
+    Write-Error "Frontend build directory $DistUiDir is empty or missing index.html (possibly mid-rebuild); aborting before modifying $EmbedDir."
+    exit 1
+}
+$dstManifest = Get-DirectoryManifest -RootDir $EmbedDir
+
+if (Test-ManifestEqual -Left $srcManifest -Right $dstManifest) {
+    Write-Host "  ui_embed/ is already up to date ($($srcManifest.Count) files, preserving Go build cache)."
+} else {
+    $resolvedEmbedRoot = (Resolve-Path -LiteralPath $EmbedDir).Path.TrimEnd('\', '/')
+    # Remove stale files (e.g. old hashed chunks) that are no longer in dist/ui.
+    foreach ($oldRel in @($dstManifest.Keys)) {
+        if (-not $srcManifest.ContainsKey($oldRel)) {
+            $oldFull = [System.IO.Path]::GetFullPath((Join-Path $resolvedEmbedRoot ($oldRel.Replace('/', '\'))))
+            if ($oldFull.StartsWith($resolvedEmbedRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $oldFull -Force
+            }
+        }
+    }
+    # Copy new or modified files without touching unchanged assets.
+    $copiedCount = 0
+    foreach ($rel in $srcManifest.Keys) {
+        if ($dstManifest.ContainsKey($rel) -and $dstManifest[$rel] -eq $srcManifest[$rel]) {
+            continue
+        }
+        $srcFile = Join-Path $DistUiDir ($rel.Replace('/', '\'))
+        $dstFile = Join-Path $EmbedDir ($rel.Replace('/', '\'))
+        $dstParent = Split-Path -Parent $dstFile
+        if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+        $copiedCount++
+    }
+    # Prune any empty subdirectories left behind after removing stale hashed chunks.
+    Get-ChildItem -LiteralPath $resolvedEmbedRoot -Recurse -Directory -Force |
+        Sort-Object { $_.FullName.Length } -Descending |
+        ForEach-Object {
+            if (@(Get-ChildItem -LiteralPath $_.FullName -Force).Count -eq 0) {
+                Remove-Item -LiteralPath $_.FullName -Force
+            }
+        }
+    Write-Host "  Synced ui_embed/ ($($srcManifest.Count) total files, $copiedCount updated)."
+}
+
+Write-Host '[4/5] Loading Go/MyGo build environment...'
 $localGoEnv = 'C:\AI\WhaleIsle-MyGo\scripts\env.ps1'
 if (Test-Path -LiteralPath $localGoEnv) {
     $global:LASTEXITCODE = 0
@@ -77,7 +149,7 @@ if ($Console) {
     $ldflags = '-s -w'
 }
 
-Write-Host "[4/4] Building $OutExe (ldflags: $ldflags)..."
+Write-Host "[5/5] Building $OutExe (ldflags: $ldflags)..."
 Push-Location $DesktopDir
 try {
     go build -ldflags="$ldflags" -o $OutExe ./cmd/captain-desktop

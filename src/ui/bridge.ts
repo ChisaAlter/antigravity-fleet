@@ -1,3 +1,4 @@
+import { useCallback, useSyncExternalStore } from 'react';
 import {
   App,
   applyDocumentTheme as applyHostDocumentTheme,
@@ -87,6 +88,7 @@ export interface StreamDelta {
 export interface BridgeStoreState {
   status: BridgeStatus;
   errorMessage: string | null;
+  nextReconnectAt: number | null;
   endpoint: ConnectionEndpoint | null;
   snapshot: StateSnapshot | null;
   deltas: Record<JamId, StreamDelta>;
@@ -106,6 +108,7 @@ type FileDropListener = (event: NativeFileDropEvent) => void;
 type FileDropInterceptor = (event: NativeFileDropEvent) => string[] | null | void;
 type DriveChangedListener = (info: DriveChangedInfo) => void;
 
+const EMPTY_EVENTS: EventRecord[] = [];
 const MAX_EVENTS_PER_JAM = 1200;
 const MAX_PAGINATED_EVENTS_PER_JAM = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -115,6 +118,7 @@ const STANDALONE_MISSING_AUTH_MSG =
 function getRpcTimeoutMs(method: RpcMethod): number | null {
   switch (method) {
     case 'desktop.pickFolder':
+    case 'desktop.pickFile':
       return null; // User OS dialog may stay open indefinitely
     case 'worktree.merge':
       return 180_000;
@@ -363,7 +367,13 @@ class CaptainBridge {
     }
   >();
   private eventsHasMoreMap = new Map<JamId, boolean>();
+  private hydratedEventJams = new Set<JamId>();
   private listeners = new Set<Listener>();
+  private deltaListeners = new Map<JamId, Set<Listener>>();
+  private eventListeners = new Map<JamId, Set<Listener>>();
+  private dirtyDeltaJamIds = new Set<JamId>();
+  private deltaFlushHandle: number | null = null;
+  private deltaFlushKind: 'raf' | 'timeout' | null = null;
   private shortcutListeners = new Set<ShortcutListener>();
   private fileDropListeners = new Set<FileDropListener>();
   private fileDropInterceptor: FileDropInterceptor | null = null;
@@ -378,6 +388,7 @@ class CaptainBridge {
   private state: BridgeStoreState = {
     status: 'initializing',
     errorMessage: null,
+    nextReconnectAt: null,
     endpoint: null,
     snapshot: null,
     deltas: {},
@@ -408,6 +419,108 @@ class CaptainBridge {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  public isEventsHydrated(jamId: JamId): boolean {
+    return this.hydratedEventJams.has(jamId);
+  }
+
+  public getJamDelta(jamId: JamId | null | undefined): StreamDelta | undefined {
+    return jamId ? this.state.deltas[jamId] : undefined;
+  }
+
+  public subscribeDelta(jamId: JamId, listener: Listener): () => void {
+    let set = this.deltaListeners.get(jamId);
+    if (!set) {
+      set = new Set<Listener>();
+      this.deltaListeners.set(jamId, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.deltaListeners.get(jamId);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) {
+        this.deltaListeners.delete(jamId);
+      }
+    };
+  }
+
+  public getJamEvents(jamId: JamId | null | undefined): EventRecord[] {
+    if (!jamId) return EMPTY_EVENTS;
+    const list = this.state.snapshot?.eventsByJam[jamId];
+    return list && list.length > 0 ? list : EMPTY_EVENTS;
+  }
+
+  public subscribeEvents(jamId: JamId, listener: Listener): () => void {
+    let set = this.eventListeners.get(jamId);
+    if (!set) {
+      set = new Set<Listener>();
+      this.eventListeners.set(jamId, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.eventListeners.get(jamId);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) {
+        this.eventListeners.delete(jamId);
+      }
+    };
+  }
+
+  private notifyEventListeners(jamIds: Iterable<JamId>): void {
+    for (const jamId of jamIds) {
+      const set = this.eventListeners.get(jamId);
+      if (!set || set.size === 0) continue;
+      for (const listener of set) {
+        listener();
+      }
+    }
+  }
+
+  private scheduleDeltaFlush(jamId: JamId): void {
+    this.dirtyDeltaJamIds.add(jamId);
+    if (this.deltaFlushHandle !== null || typeof window === 'undefined') {
+      if (typeof window === 'undefined') {
+        this.flushDirtyDeltas();
+      }
+      return;
+    }
+    const useTimeout =
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+      typeof window.requestAnimationFrame !== 'function';
+    if (useTimeout) {
+      this.deltaFlushKind = 'timeout';
+      this.deltaFlushHandle = window.setTimeout(() => {
+        this.flushDirtyDeltas();
+      }, 16);
+    } else {
+      this.deltaFlushKind = 'raf';
+      this.deltaFlushHandle = window.requestAnimationFrame(() => {
+        this.flushDirtyDeltas();
+      });
+    }
+  }
+
+  private flushDirtyDeltas(): void {
+    this.deltaFlushHandle = null;
+    this.deltaFlushKind = null;
+    if (this.dirtyDeltaJamIds.size === 0) return;
+    const ids = Array.from(this.dirtyDeltaJamIds);
+    this.dirtyDeltaJamIds.clear();
+    this.notifyDeltaListeners(ids);
+  }
+
+  private notifyDeltaListeners(jamIds: Iterable<JamId>): void {
+    for (const jamId of jamIds) {
+      this.dirtyDeltaJamIds.delete(jamId);
+      const set = this.deltaListeners.get(jamId);
+      if (!set || set.size === 0) continue;
+      for (const listener of set) {
+        listener();
+      }
+    }
   }
 
   /** Subscribe to native MyGo `captain-shortcut` events (Ctrl+K/N/B/,//). */
@@ -658,7 +771,7 @@ class CaptainBridge {
     if (this.state.endpoint) {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         this.reconnectAttempt = 0;
-        this.setState({ status: 'connecting', errorMessage: null });
+        this.setState({ status: 'connecting', errorMessage: null, nextReconnectAt: null });
         this.connectWebSocket(this.state.endpoint);
       }
     } else if (this.state.status === 'fallback_only') {
@@ -748,8 +861,7 @@ class CaptainBridge {
       socket = new WebSocket(url);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.setState({ status: 'reconnecting', errorMessage: message });
-      this.scheduleReconnect();
+      this.scheduleReconnect(message);
       return;
     }
 
@@ -772,8 +884,7 @@ class CaptainBridge {
           this.wsAuthenticated = false;
         }
         if (!this.disposed) {
-          this.setState({ status: 'reconnecting', errorMessage: message });
-          this.scheduleReconnect();
+          this.scheduleReconnect(message);
         }
       }
     };
@@ -802,25 +913,32 @@ class CaptainBridge {
         this.setState({
           status: 'error',
           errorMessage: 'WebSocket 鉴权失败 (4001)，请重新打开 Captain。',
+          nextReconnectAt: null,
         });
         return;
       }
       if (!this.disposed) {
-        this.setState({ status: 'reconnecting' });
         this.scheduleReconnect();
       }
     };
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(errorMessage?: string): void {
     if (this.disposed || !this.state.endpoint) return;
     if (this.reconnectTimer !== null) return;
     const attempt = this.reconnectAttempt++;
     const delayMs = Math.min(15000, Math.round(500 * Math.pow(1.6, attempt)));
+    const nextReconnectAt = Date.now() + delayMs;
     const endpoint = this.state.endpoint;
+    this.setState({
+      status: 'reconnecting',
+      nextReconnectAt,
+      ...(errorMessage !== undefined ? { errorMessage } : {}),
+    });
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.disposed) {
+        this.setState({ status: 'connecting', nextReconnectAt: null });
         this.connectWebSocket(endpoint);
       }
     }, delayMs);
@@ -837,8 +955,13 @@ class CaptainBridge {
     const incomingEvents = incoming.eventsByJam ?? {};
     const mergedEventsByJam: Record<JamId, EventRecord[]> = {};
 
+    this.hydratedEventJams.clear();
     for (const [jamId, evList] of Object.entries(incomingEvents)) {
-      mergedEventsByJam[jamId] = mergeEventLists([], evList ?? []);
+      const list = evList ?? [];
+      mergedEventsByJam[jamId] = mergeEventLists([], list);
+      if (list.length < 300) {
+        this.hydratedEventJams.add(jamId);
+      }
     }
 
     if (prevSnap) {
@@ -883,12 +1006,14 @@ class CaptainBridge {
     };
 
     const nextDeltas = { ...this.state.deltas };
+    const clearedDeltaIds: JamId[] = [];
     const activeIds = new Set(
       nextSnap.jams.filter((j) => j.status === 'working').map((j) => j.id),
     );
     for (const jamId of Object.keys(nextDeltas)) {
       if (!activeIds.has(jamId)) {
         delete nextDeltas[jamId];
+        clearedDeltaIds.push(jamId);
       }
     }
 
@@ -898,6 +1023,12 @@ class CaptainBridge {
       latestSeq: Math.max(this.state.latestSeq, nextSnap.latestSeq),
       eventsHasMore: nextEventsHasMore,
     });
+    if (this.eventListeners.size > 0) {
+      this.notifyEventListeners(this.eventListeners.keys());
+    }
+    if (clearedDeltaIds.length > 0) {
+      this.notifyDeltaListeners(clearedDeltaIds);
+    }
     this.syncThemeFromEnvironment();
   }
 
@@ -918,7 +1049,7 @@ class CaptainBridge {
         this.wsAuthenticated = true;
         this.reconnectAttempt = 0;
         this.stopFallbackPolling();
-        this.setState({ status: 'connected', errorMessage: null });
+        this.setState({ status: 'connected', errorMessage: null, nextReconnectAt: null });
         const sinceSeq = this.state.snapshot ? this.state.latestSeq : 0;
         const subFrame: ClientFrame = { type: 'subscribe', sinceSeq };
         try {
@@ -935,8 +1066,7 @@ class CaptainBridge {
             this.wsAuthenticated = false;
           }
           if (!this.disposed) {
-            this.setState({ status: 'reconnecting', errorMessage: message });
-            this.scheduleReconnect();
+            this.scheduleReconnect(message);
           }
           break;
         }
@@ -949,6 +1079,7 @@ class CaptainBridge {
         this.setState({
           status: 'error',
           errorMessage: errFrame.error?.message || 'WebSocket 鉴权失败',
+          nextReconnectAt: null,
         });
         break;
       }
@@ -1020,7 +1151,7 @@ class CaptainBridge {
     const existing = snap.eventsByJam[event.jamId] ?? [];
     if (existing.some((e) => e.seq === event.seq)) {
       if (seq > this.state.latestSeq) {
-        this.setState({ latestSeq: seq });
+        this.state = { ...this.state, latestSeq: seq };
       }
       return;
     }
@@ -1031,12 +1162,17 @@ class CaptainBridge {
       Math.max(MAX_EVENTS_PER_JAM, existing.length + 1),
     );
     const nextList = mergeEventLists(existing, [event], maxCap);
-    const nextDeltas = { ...this.state.deltas };
-    if (event.type === 'assistant' || event.type === 'error') {
+    let nextDeltas = this.state.deltas;
+    let deltaCleared = false;
+    if ((event.type === 'assistant' || event.type === 'error') && event.jamId in nextDeltas) {
+      nextDeltas = { ...nextDeltas };
       delete nextDeltas[event.jamId];
+      deltaCleared = true;
     }
 
-    this.setState({
+    // Isolate per-jam event updates just like applyDelta so background jams never trigger global App re-renders.
+    this.state = {
+      ...this.state,
       latestSeq: Math.max(this.state.latestSeq, seq, event.seq),
       deltas: nextDeltas,
       snapshot: {
@@ -1047,7 +1183,11 @@ class CaptainBridge {
           [event.jamId]: nextList,
         },
       },
-    });
+    };
+    this.notifyEventListeners([event.jamId]);
+    if (deltaCleared) {
+      this.notifyDeltaListeners([event.jamId]);
+    }
   }
 
   private applyDelta(frame: Extract<ServerFrame, { type: 'delta' }>): void {
@@ -1150,12 +1290,14 @@ class CaptainBridge {
       tool: nextTool,
       steps: nextSteps,
     };
-    this.setState({
+    this.state = {
+      ...this.state,
       deltas: {
         ...this.state.deltas,
         [frame.jamId]: updated,
       },
-    });
+    };
+    this.scheduleDeltaFlush(frame.jamId);
   }
 
   private applyStatePatch(patch: StatePatch): void {
@@ -1232,26 +1374,36 @@ class CaptainBridge {
       });
     }
 
-    const nextDeltas = { ...this.state.deltas };
+    let nextDeltas = this.state.deltas;
+    const clearedDeltaIds: JamId[] = [];
     for (const j of jams) {
-      if (j.status !== 'working') {
+      if (j.status !== 'working' && j.id in nextDeltas) {
+        if (nextDeltas === this.state.deltas) nextDeltas = { ...nextDeltas };
         delete nextDeltas[j.id];
+        clearedDeltaIds.push(j.id);
       }
     }
 
     let eventsByJam = snap.eventsByJam;
     let hasMoreChanged = false;
+    const removedEventJamIds: JamId[] = [];
     if (patch.removedJamIds?.length) {
       const nextEventsByJam = { ...eventsByJam };
       let eventsChanged = false;
       for (const removedId of patch.removedJamIds) {
-        delete nextDeltas[removedId];
+        if (removedId in nextDeltas) {
+          if (nextDeltas === this.state.deltas) nextDeltas = { ...nextDeltas };
+          delete nextDeltas[removedId];
+          clearedDeltaIds.push(removedId);
+        }
+        this.hydratedEventJams.delete(removedId);
         if (this.eventsHasMoreMap.delete(removedId)) {
           hasMoreChanged = true;
         }
         if (removedId in nextEventsByJam) {
           delete nextEventsByJam[removedId];
           eventsChanged = true;
+          removedEventJamIds.push(removedId);
         }
       }
       if (eventsChanged) {
@@ -1286,6 +1438,12 @@ class CaptainBridge {
         recentWorkspaces: patch.recentWorkspaces ?? snap.recentWorkspaces,
       },
     });
+    if (removedEventJamIds.length > 0) {
+      this.notifyEventListeners(removedEventJamIds);
+    }
+    if (clearedDeltaIds.length > 0) {
+      this.notifyDeltaListeners(clearedDeltaIds);
+    }
     if (patch.settings) {
       this.syncThemeFromEnvironment();
     }
@@ -1399,11 +1557,18 @@ class CaptainBridge {
     });
     const incoming = res.events ?? [];
     const hasMore = Boolean(res.hasMore);
+    const prevHasMore = Boolean(this.state.eventsHasMore[jamId]);
+    const hasMoreChanged = prevHasMore !== hasMore;
     this.eventsHasMoreMap.set(jamId, hasMore);
-    const nextEventsHasMore = {
-      ...this.state.eventsHasMore,
-      [jamId]: hasMore,
-    };
+    if (!opts?.beforeSeq) {
+      this.hydratedEventJams.add(jamId);
+    }
+    const nextEventsHasMore = hasMoreChanged
+      ? {
+          ...this.state.eventsHasMore,
+          [jamId]: hasMore,
+        }
+      : this.state.eventsHasMore;
 
     const snap = this.state.snapshot;
     if (snap) {
@@ -1414,7 +1579,8 @@ class CaptainBridge {
       );
       const merged = mergeEventLists(existing, incoming, maxCap);
       const maxEvSeq = merged.length > 0 ? merged[merged.length - 1].seq : 0;
-      this.setState({
+      this.state = {
+        ...this.state,
         latestSeq: Math.max(this.state.latestSeq, maxEvSeq),
         eventsHasMore: nextEventsHasMore,
         snapshot: {
@@ -1425,10 +1591,16 @@ class CaptainBridge {
             [jamId]: merged,
           },
         },
-      });
+      };
+      if (hasMoreChanged) {
+        this.emit();
+      }
+      this.notifyEventListeners([jamId]);
       return { events: merged, hasMore };
     }
-    this.setState({ eventsHasMore: nextEventsHasMore });
+    if (hasMoreChanged) {
+      this.setState({ eventsHasMore: nextEventsHasMore });
+    }
     return { events: incoming, hasMore };
   }
 
@@ -1514,6 +1686,13 @@ class CaptainBridge {
 
   public deleteCaptain(captainId: CaptainId): Promise<RpcResult<'captain.delete'>> {
     return this.rpc('captain.delete', { captainId });
+  }
+
+  public reorderCaptains(
+    captainIds: CaptainId[] | RpcParams<'captain.reorder'>,
+  ): Promise<RpcResult<'captain.reorder'>> {
+    const params = Array.isArray(captainIds) ? { captainIds } : captainIds;
+    return this.rpc('captain.reorder', params);
   }
 
   public dispatchCrew(params: RpcParams<'crew.dispatch'>): Promise<RpcResult<'crew.dispatch'>> {
@@ -1776,6 +1955,18 @@ class CaptainBridge {
     return res.path;
   }
 
+  public async pickFile(params?: RpcParams<'desktop.pickFile'>): Promise<string | null> {
+    const res = await this.rpc('desktop.pickFile', params ?? {});
+    if (res?.canceled || !res?.path) return null;
+    return res.path;
+  }
+
+  public saveAvatar(
+    params: RpcParams<'desktop.saveAvatar'>,
+  ): Promise<RpcResult<'desktop.saveAvatar'>> {
+    return this.rpc('desktop.saveAvatar', params);
+  }
+
   public async showInFolder(path: string): Promise<boolean> {
     try {
       const res = await this.rpc('desktop.showInFolder', { path });
@@ -1857,7 +2048,7 @@ class CaptainBridge {
     const endpoint = this.state.endpoint ?? parseQueryEndpoint();
     if (endpoint) {
       this.reconnectAttempt = 0;
-      this.setState({ endpoint, status: 'connecting', errorMessage: null });
+      this.setState({ endpoint, status: 'connecting', errorMessage: null, nextReconnectAt: null });
       this.connectWebSocket(endpoint);
       return;
     }
@@ -1865,6 +2056,7 @@ class CaptainBridge {
       this.setState({
         status: 'error',
         errorMessage: STANDALONE_MISSING_AUTH_MSG,
+        nextReconnectAt: null,
       });
       return;
     }
@@ -1873,13 +2065,33 @@ class CaptainBridge {
       return;
     }
     if (this.state.status === 'error') {
-      this.setState({ status: 'initializing', errorMessage: null });
+      this.setState({ status: 'initializing', errorMessage: null, nextReconnectAt: null });
       void this.bootstrapViaServerTool();
     }
   }
 }
 
 export const bridge = new CaptainBridge();
+
+export function useJamDelta(jamId: JamId | null | undefined): StreamDelta | undefined {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      jamId ? bridge.subscribeDelta(jamId, onStoreChange) : () => undefined,
+    [jamId],
+  );
+  const getSnapshot = useCallback(() => bridge.getJamDelta(jamId), [jamId]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useJamEvents(jamId: JamId | null | undefined): EventRecord[] {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      jamId ? bridge.subscribeEvents(jamId, onStoreChange) : () => undefined,
+    [jamId],
+  );
+  const getSnapshot = useCallback(() => bridge.getJamEvents(jamId), [jamId]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
 
 export function onShortcut(cb: ShortcutListener): () => void {
   return bridge.onShortcut(cb);
@@ -1970,4 +2182,22 @@ export function testCustomModel(
   params: RpcParams<'models.testCustom'>,
 ): Promise<RpcResult<'models.testCustom'>> {
   return bridge.testCustomModel(params);
+}
+
+export function reorderCaptains(
+  captainIds: CaptainId[] | RpcParams<'captain.reorder'>,
+): Promise<RpcResult<'captain.reorder'>> {
+  return bridge.reorderCaptains(captainIds);
+}
+
+export function saveAvatar(
+  params: RpcParams<'desktop.saveAvatar'>,
+): Promise<RpcResult<'desktop.saveAvatar'>> {
+  return bridge.saveAvatar(params);
+}
+
+export function pickFile(
+  params?: RpcParams<'desktop.pickFile'>,
+): Promise<string | null> {
+  return bridge.pickFile(params);
 }

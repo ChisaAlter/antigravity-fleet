@@ -5,7 +5,7 @@ import (
 	"io/fs"
 )
 
-//go:embed ui_embed
+//go:embed all:ui_embed
 var uiEmbedFS embed.FS
 
 //go:embed assets/icon.png

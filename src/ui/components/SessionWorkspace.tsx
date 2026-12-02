@@ -12,8 +12,14 @@ import {
   type WorktreeRecord,
 } from '../../shared/protocol';
 import { bridge, type BridgeStatus, type StreamDelta } from '../bridge';
-import { EmbeddedGitDiffView } from './CaptainWorkspace';
+import {
+  EmbeddedGitDiffView,
+  TabContextMenu,
+  reorderPinnedTabIds,
+  type TabContextMenuState,
+} from './CaptainWorkspace';
 import { ChatPane } from './ChatPane';
+import type { GenUiHostAction } from './GenerativeUI';
 import {
   DotMatrix3x3,
   IconArchive,
@@ -29,6 +35,7 @@ import {
   IconThread,
   IconTrash,
 } from './Icons';
+import { useToast } from './Toast';
 
 export interface SessionWorkspaceProps {
   sessionJam: Jam;
@@ -49,10 +56,13 @@ export interface SessionWorkspaceProps {
   onCreateSession: () => void;
   onPinSessionTab: (sessionJamId: JamId) => void;
   onUnpinSessionTab: (sessionJamId: JamId) => void;
+  onReorderPinnedSessionTabs?: (nextOrder: JamId[]) => void;
   onPromoteToCaptain: (sessionJam: Jam) => void;
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
   onReconnect: () => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
 }
 
 const MODE_MENU_OPTIONS: Array<{ value: AcpMode; label: string; desc: string }> = [
@@ -105,15 +115,15 @@ function parseSidebarSessionDrag(dt: DataTransfer | null): JamId | null {
 function hasSidebarSessionDrag(dt: DataTransfer | null): boolean {
   if (!dt) return false;
   const types = Array.from(dt.types ?? []);
+  if (types.includes('application/x-agy-session-tab')) return false;
   return types.includes('application/x-agy-sidebar-session') || types.includes('text/plain');
 }
 
-export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
+const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
   sessionJam,
   allSessions,
   pinnedSessionTabIds,
   events,
-  delta,
   asks,
   worktrees,
   settings,
@@ -127,15 +137,18 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
   onCreateSession,
   onPinSessionTab,
   onUnpinSessionTab,
+  onReorderPinnedSessionTabs,
   onPromoteToCaptain,
   onOpenNeedsYou,
   onOpenSettings,
   onReconnect,
+  onGenUiAction,
+  onPreviewImage,
 }) => {
+  const { showToast } = useToast();
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
-  const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -143,6 +156,9 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
   const [renameDraft, setRenameDraft] = useState('');
   const [menuBusy, setMenuBusy] = useState(false);
   const [isTabDragOver, setIsTabDragOver] = useState(false);
+  const [draggingSessionId, setDraggingSessionId] = useState<JamId | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ tabId: JamId; pos: 'before' | 'after' } | null>(null);
+  const [tabMenu, setTabMenu] = useState<TabContextMenuState | null>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const overflowMenuRef = useRef<HTMLDivElement>(null);
 
@@ -154,6 +170,7 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
     setConfirmDelete(false);
     setRenamingSession(false);
     setDiffFilesCount(null);
+    setTabMenu(null);
   }, [sessionJam.id]);
 
   // Close header menus on outside click or capture-phase Escape
@@ -291,7 +308,7 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
         .catch(() => {
           if (!canceled) setRepoInfo(null);
         });
-    }, 120);
+    }, 600);
     return () => {
       canceled = true;
       window.clearTimeout(timer);
@@ -299,7 +316,6 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
   }, [
     sessionJam.id,
     sessionJam.status,
-    sessionJam.updatedAt,
     lastEventSeq,
     boundWorkspacePath,
     subView,
@@ -333,9 +349,9 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
     try {
       await bridge.setChatConfig(sessionJam.id, 'mode', nextMode);
       const label = MODE_MENU_OPTIONS.find((m) => m.value === nextMode)?.label ?? nextMode;
-      setActionBanner(`已切换权限模式为「${label}」`);
+      showToast({ tone: 'success', message: `已切换权限模式为「${label}」` });
     } catch (err) {
-      setActionBanner(err instanceof Error ? err.message : String(err));
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setMenuBusy(false);
     }
@@ -351,16 +367,20 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
       );
       if (!picked) return;
       await bridge.setWorkspace(sessionJam.id, picked);
-      setActionBanner(`已绑定项目目录「${pathBasename(picked) || picked}」`);
+      showToast({
+        tone: 'success',
+        message: `已绑定项目目录「${pathBasename(picked) || picked}」`,
+      });
       setGitRefreshTick((n) => n + 1);
     } catch (err) {
-      setActionBanner(
-        `绑定项目目录失败：${err instanceof Error ? err.message : String(err)}`,
-      );
+      showToast({
+        tone: 'error',
+        message: `绑定项目目录失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setMenuBusy(false);
     }
-  }, [boundWorkspacePath, sessionJam.id]);
+  }, [boundWorkspacePath, sessionJam.id, showToast]);
 
   const startInlineRename = () => {
     setMoreMenuOpen(false);
@@ -374,8 +394,12 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
     if (!trimmed || trimmed === (sessionJam.title ?? '').trim()) return;
     try {
       await bridge.updateSession({ sessionId: sessionJam.id, title: trimmed });
+      showToast({ tone: 'success', message: `已重命名会话为「${trimmed}」` });
     } catch (err) {
-      setActionBanner(`重命名失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({
+        tone: 'error',
+        message: `重命名失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     }
   };
 
@@ -392,11 +416,13 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
       );
       if (fallback) {
         onSelectSession(fallback.id);
-      } else {
-        setActionBanner(`已归档会话「${getSessionTabTitle(sessionJam)}」`);
       }
+      showToast({ tone: 'success', message: `已归档会话「${getSessionTabTitle(sessionJam)}」` });
     } catch (err) {
-      setActionBanner(`归档会话失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({
+        tone: 'error',
+        message: `归档会话失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setMenuBusy(false);
     }
@@ -417,8 +443,12 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
       if (fallback) {
         onSelectSession(fallback.id);
       }
+      showToast({ tone: 'info', message: `已删除会话「${getSessionTabTitle(sessionJam)}」` });
     } catch (err) {
-      setActionBanner(`删除会话失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({
+        tone: 'error',
+        message: `删除会话失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setMenuBusy(false);
     }
@@ -427,6 +457,37 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
   const handleDiffRefreshed = useCallback((count: number) => {
     setDiffFilesCount(count);
   }, []);
+
+  const handleCloseOtherSessionTabs = useCallback(
+    (keepId: JamId) => {
+      const next = pinnedSessionTabIds.filter((id) => id === keepId);
+      if (onReorderPinnedSessionTabs) {
+        onReorderPinnedSessionTabs(next);
+      } else {
+        for (const id of pinnedSessionTabIds) {
+          if (id !== keepId) onUnpinSessionTab(id);
+        }
+      }
+    },
+    [onReorderPinnedSessionTabs, onUnpinSessionTab, pinnedSessionTabIds],
+  );
+
+  const handleCloseRightSessionTabs = useCallback(
+    (anchorId: JamId) => {
+      const idx = headerSessionTabs.findIndex((s) => s.id === anchorId);
+      if (idx < 0) return;
+      const keepVisible = new Set(headerSessionTabs.slice(0, idx + 1).map((s) => s.id));
+      const next = pinnedSessionTabIds.filter((id) => keepVisible.has(id));
+      if (onReorderPinnedSessionTabs) {
+        onReorderPinnedSessionTabs(next);
+      } else {
+        for (const id of pinnedSessionTabIds) {
+          if (!keepVisible.has(id)) onUnpinSessionTab(id);
+        }
+      }
+    },
+    [headerSessionTabs, onReorderPinnedSessionTabs, onUnpinSessionTab, pinnedSessionTabIds],
+  );
 
   return (
     <div className="capy-workspace-split">
@@ -451,6 +512,9 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
               const title = getSessionTabTitle(tabSession);
               const isPinned = pinnedIdSet.has(tabSession.id);
               const showClose = isPinned && (headerSessionTabs.length > 1 || !isActive);
+              const canDragReorder = Boolean(onReorderPinnedSessionTabs && isPinned);
+              const isDropBefore = dropTarget?.tabId === tabSession.id && dropTarget.pos === 'before';
+              const isDropAfter = dropTarget?.tabId === tabSession.id && dropTarget.pos === 'after';
 
               if (renamingSession && isActive) {
                 return (
@@ -483,7 +547,8 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
                   type="button"
                   role="tab"
                   aria-selected={isActive}
-                  className={`capy-pane-tab is-session ${isActive ? 'active' : ''}`}
+                  draggable={canDragReorder}
+                  className={`capy-pane-tab is-session ${isActive ? 'active' : ''} ${draggingSessionId === tabSession.id ? 'is-dragging' : ''} ${isDropBefore ? 'is-drop-before' : ''} ${isDropAfter ? 'is-drop-after' : ''}`}
                   title={
                     tabSession.workspacePath
                       ? `${title} · ${tabSession.workspacePath}`
@@ -495,6 +560,81 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
                     } else if (subView === 'diff') {
                       onSubViewChange('chat');
                     }
+                  }}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && showClose) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onUnpinSessionTab(tabSession.id);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const fullIdx = headerSessionTabs.findIndex((s) => s.id === tabSession.id);
+                    const hasPinnedRight =
+                      fullIdx >= 0 &&
+                      headerSessionTabs.slice(fullIdx + 1).some((s) => pinnedIdSet.has(s.id));
+                    const hasPinnedOthers = pinnedSessionTabIds.some((id) => id !== tabSession.id);
+                    setTabMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      tabId: tabSession.id,
+                      label: title,
+                      isActive,
+                      canCloseOne: showClose,
+                      hasOthers: hasPinnedOthers,
+                      hasRight: hasPinnedRight,
+                    });
+                  }}
+                  onDragStart={(e) => {
+                    if (!canDragReorder) return;
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('application/x-agy-session-tab', tabSession.id);
+                    setDraggingSessionId(tabSession.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!canDragReorder) return;
+                    const types = Array.from(e.dataTransfer?.types ?? []);
+                    if (!draggingSessionId && !types.includes('application/x-agy-session-tab')) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: 'before' | 'after' =
+                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                    if (dropTarget?.tabId !== tabSession.id || dropTarget.pos !== pos) {
+                      setDropTarget({ tabId: tabSession.id, pos });
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!canDragReorder || !onReorderPinnedSessionTabs) return;
+                    const sourceId =
+                      e.dataTransfer.getData('application/x-agy-session-tab') || draggingSessionId;
+                    if (!sourceId) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: 'before' | 'after' =
+                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                    const nextOrder = reorderPinnedTabIds(
+                      pinnedSessionTabIds,
+                      sourceId,
+                      tabSession.id,
+                      pos,
+                    );
+                    if (nextOrder !== pinnedSessionTabIds) {
+                      onReorderPinnedSessionTabs(nextOrder);
+                    }
+                    setDraggingSessionId(null);
+                    setDropTarget(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingSessionId(null);
+                    setDropTarget(null);
                   }}
                 >
                   {isWorking ? (
@@ -778,19 +918,16 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
           </div>
         </header>
 
-        {/* Notice Banner */}
-        {(actionBanner || noticeMsg) && (
+        {/* Notice Banner (retained only when caller explicitly passes noticeMsg) */}
+        {noticeMsg && (
           <div className="capy-notice-banner">
-            <span>{actionBanner || noticeMsg}</span>
+            <span>{noticeMsg}</span>
             <button
               type="button"
               className="capy-header-icon-btn"
               style={{ width: 22, height: 22 }}
               title="关闭"
-              onClick={() => {
-                setActionBanner(null);
-                onDismissNotice?.();
-              }}
+              onClick={() => onDismissNotice?.()}
             >
               <IconClose size={11} />
             </button>
@@ -806,7 +943,7 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
               worktree={activeWorktree}
               onDiffRefreshed={handleDiffRefreshed}
               onDiscarded={(msg) => {
-                setActionBanner(msg);
+                showToast({ tone: 'info', message: msg });
                 onSubViewChange('chat');
               }}
             />
@@ -816,7 +953,6 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
               captain={null}
               crewList={[]}
               events={events}
-              delta={delta}
               asks={asks}
               worktree={activeWorktree}
               settings={settings}
@@ -825,6 +961,8 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
               isCrewView={false}
               workspaceBranch={repoInfo?.branch ?? null}
               onBindWorkspace={handleBindWorkspace}
+              onGenUiAction={onGenUiAction}
+              onPreviewImage={onPreviewImage}
               onOpenNeedsYou={onOpenNeedsYou}
               onOpenSettings={onOpenSettings}
               onReconnect={onReconnect}
@@ -832,6 +970,17 @@ export const SessionWorkspace: React.FC<SessionWorkspaceProps> = ({
           )}
         </div>
       </section>
+
+      <TabContextMenu
+        menu={tabMenu}
+        onClose={() => setTabMenu(null)}
+        onActivate={onSelectSession}
+        onCloseOne={onUnpinSessionTab}
+        onCloseOthers={handleCloseOtherSessionTabs}
+        onCloseRight={handleCloseRightSessionTabs}
+      />
     </div>
   );
 };
+
+export const SessionWorkspace = React.memo(SessionWorkspaceInner);

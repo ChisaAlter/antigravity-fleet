@@ -1,5 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { AVATAR_PRESETS, findAvatarPreset } from '../../shared/protocol';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import {
+  AVATAR_PRESETS,
+  parseCaptainAvatarSpec,
+  type AvatarIconKey,
+} from '../../shared/protocol';
+import { bridge } from '../bridge';
 
 export interface IconProps {
   size?: number;
@@ -220,51 +225,128 @@ export const IconModel: React.FC<IconProps> = ({ size = 14, className }) => (
 
 export const IconHelm: React.FC<IconProps> = ({ size = 16, className }) => (
   <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-    <circle cx="12" cy="12" r="6.5" />
-    <circle cx="12" cy="12" r="2" />
-    <path d="M12 2.5V5.5M12 18.5V21.5M2.5 12H5.5M18.5 12H21.5M5.3 5.3L7.4 7.4M16.6 16.6L18.7 18.7M18.7 5.3L16.6 7.4M7.4 16.6L5.3 18.7" />
+    <circle cx="12" cy="12" r="6" />
+    <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none" />
+    <path d="M12 2.6V6M12 18V21.4M2.6 12H6M18 12H21.4" />
+    <path d="M5.4 5.4L7.7 7.7M16.3 16.3L18.6 18.6M18.6 5.4L16.3 7.7M7.7 16.3L5.4 18.6" />
+    <path d="M4.2 15.2C6.4 16.4 9.5 16.3 13 14.9C16.6 13.5 19.2 11.4 20.1 9.6" strokeOpacity="0.55" strokeWidth="1.35" />
   </svg>
 );
 
-/* Antigravity-style soft light-gray gradient monochrome helm emblem (~52px) */
-export const IconAntigravityHelm: React.FC<{ size?: number }> = ({ size = 52 }) => (
-  <svg width={size} height={size} viewBox="0 0 56 56" fill="none" aria-hidden="true">
-    <defs>
-      <linearGradient id="agy-helm-grad" x1="28" y1="4" x2="28" y2="52" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="var(--fg-tertiary, #9aa0a6)" stopOpacity="0.65" />
-        <stop offset="100%" stopColor="var(--border-primary, #dadce0)" stopOpacity="0.35" />
-      </linearGradient>
-    </defs>
-    <circle cx="28" cy="28" r="15.5" stroke="url(#agy-helm-grad)" strokeWidth="3.2" />
-    <circle cx="28" cy="28" r="5" fill="url(#agy-helm-grad)" />
-    <path
-      d="M28 5.5V12.5M28 43.5V50.5M5.5 28H12.5M43.5 28H50.5M12.1 12.1L17.1 17.1M38.9 38.9L43.9 43.9M43.9 12.1L38.9 17.1M17.1 38.9L12.1 43.9"
-      stroke="url(#agy-helm-grad)"
-      strokeWidth="3.2"
-      strokeLinecap="round"
-    />
-  </svg>
-);
+export const IconBrandBadge: React.FC<IconProps> = ({ size = 20, className }) => {
+  const uid = useId().replace(/:/g, '');
+  const bgId = `agy-brand-bg-${uid}`;
+  const glowId = `agy-brand-glow-${uid}`;
+  const coreId = `agy-brand-core-${uid}`;
+  return (
+    <svg className={className} width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={bgId} x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#14224b" />
+          <stop offset="55%" stopColor="#0d1734" />
+          <stop offset="100%" stopColor="#070c1b" />
+        </linearGradient>
+        <radialGradient id={glowId} cx="0.28" cy="0.22" r="0.72">
+          <stop offset="0%" stopColor="#5c7cfa" stopOpacity="0.55" />
+          <stop offset="100%" stopColor="#3b5bdb" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={coreId} cx="0.35" cy="0.3" r="0.7">
+          <stop offset="0%" stopColor="#a5f3fc" />
+          <stop offset="55%" stopColor="#38bdf8" />
+          <stop offset="100%" stopColor="#3b5bdb" />
+        </radialGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="15" fill={`url(#${bgId})`} />
+      <rect x="2" y="2" width="60" height="60" rx="15" fill={`url(#${glowId})`} />
+      <g stroke="#e8edff" strokeWidth="2.8" strokeLinecap="round">
+        <line x1="18.5" y1="18.5" x2="45.5" y2="45.5" strokeWidth="2.1" strokeOpacity="0.88" />
+        <line x1="45.5" y1="18.5" x2="18.5" y2="45.5" strokeWidth="2.1" strokeOpacity="0.88" />
+        <line x1="32" y1="32" x2="32" y2="52" />
+        <line x1="12" y1="32" x2="52" y2="32" />
+        <line x1="32" y1="32" x2="32" y2="17" />
+      </g>
+      <circle cx="32" cy="32" r="13.5" stroke="#f1f5ff" strokeWidth="3.4" />
+      <circle cx="32" cy="32" r="8.2" stroke="#74c0fc" strokeOpacity="0.78" strokeWidth="1.2" />
+      <path d="M30.5 18.5L30 12.2C30 10.6 34 10.6 34 12.2L33.5 18.5Z" fill="#ffd43b" />
+      <circle cx="32" cy="11.8" r="2.5" fill="#ffd43b" />
+      <ellipse cx="32" cy="32" rx="22.5" ry="7.4" transform="rotate(-24 32 32)" stroke="#a5d8ff" strokeOpacity="0.82" strokeWidth="1.6" />
+      <circle cx="51" cy="24.5" r="2.2" fill="#ffffff" />
+      <circle cx="32" cy="32" r="5" fill="#0b132b" stroke="#eef2ff" strokeWidth="1.8" />
+      <circle cx="32" cy="32" r="3.4" fill={`url(#${coreId})`} />
+      <rect x="2.5" y="2.5" width="59" height="59" rx="14.5" stroke="#dbe4ff" strokeOpacity="0.24" strokeWidth="1" />
+    </svg>
+  );
+};
+
+/* Orbital Helm hero emblem (theme-aware subtle metallic ring + cobalt star core) */
+export const IconAntigravityHelm: React.FC<{ size?: number }> = ({ size = 52 }) => {
+  const uid = useId().replace(/:/g, '');
+  const ringGrad = `agy-helm-ring-${uid}`;
+  const orbitGrad = `agy-helm-orbit-${uid}`;
+  const coreGrad = `agy-helm-core-${uid}`;
+  return (
+    <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={ringGrad} x1="16" y1="8" x2="48" y2="56" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="var(--fg-primary, #18181b)" stopOpacity="0.72" />
+          <stop offset="100%" stopColor="var(--fg-tertiary, #94949f)" stopOpacity="0.34" />
+        </linearGradient>
+        <linearGradient id={orbitGrad} x1="8" y1="42" x2="56" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="var(--primary, #3b5bdb)" stopOpacity="0.14" />
+          <stop offset="55%" stopColor="var(--primary, #3b5bdb)" stopOpacity="0.62" />
+          <stop offset="100%" stopColor="var(--primary, #3b5bdb)" stopOpacity="0.18" />
+        </linearGradient>
+        <radialGradient id={coreGrad} cx="0.35" cy="0.3" r="0.75">
+          <stop offset="0%" stopColor="#74c0fc" />
+          <stop offset="55%" stopColor="var(--primary, #3b5bdb)" />
+          <stop offset="100%" stopColor="#2b45b8" />
+        </radialGradient>
+      </defs>
+      <g stroke={`url(#${ringGrad})`} strokeLinecap="round">
+        <line x1="18" y1="18" x2="46" y2="46" strokeWidth="2.3" />
+        <line x1="46" y1="18" x2="18" y2="46" strokeWidth="2.3" />
+        <line x1="32" y1="9" x2="32" y2="55" strokeWidth="3.2" />
+        <line x1="9" y1="32" x2="55" y2="32" strokeWidth="3.2" />
+        <circle cx="32" cy="9" r="2.4" fill="var(--primary, #3b5bdb)" stroke="none" fillOpacity="0.85" />
+        <circle cx="55" cy="32" r="2" fill={`url(#${ringGrad})`} stroke="none" />
+        <circle cx="32" cy="55" r="2" fill={`url(#${ringGrad})`} stroke="none" />
+        <circle cx="9" cy="32" r="2" fill={`url(#${ringGrad})`} stroke="none" />
+      </g>
+      <circle cx="32" cy="32" r="15.5" stroke={`url(#${ringGrad})`} strokeWidth="4" />
+      <circle cx="32" cy="32" r="9.6" stroke="var(--primary, #3b5bdb)" strokeOpacity="0.28" strokeWidth="1.3" />
+      <ellipse cx="32" cy="32" rx="25" ry="8.2" transform="rotate(-24 32 32)" stroke={`url(#${orbitGrad})`} strokeWidth="1.6" />
+      <circle cx="52.6" cy="23.4" r="2.2" fill="var(--primary, #3b5bdb)" fillOpacity="0.82" />
+      <circle cx="32" cy="32" r="5.2" fill={`url(#${coreGrad})`} />
+    </svg>
+  );
+};
 
 export const IconCompass: React.FC<IconProps> = ({ size = 16, className }) => (
-  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
     <circle cx="12" cy="12" r="9" />
-    <path d="M14.7 8.7L10.6 9.8C10.2 9.9 9.9 10.2 9.8 10.6L8.7 14.7C8.6 15 9 15.4 9.3 15.3L13.4 14.2C13.8 14.1 14.1 13.8 14.2 13.4L15.3 9.3C15.4 9 15 8.6 14.7 8.7Z" />
+    <path d="M12 3.2V5M12 19V20.8M3.2 12H5M19 12H20.8" strokeOpacity="0.45" strokeWidth="1.4" />
+    <path d="M15.4 8.6L10.3 10.3L8.6 15.4L13.7 13.7L15.4 8.6Z" />
+    <path d="M15.4 8.6L10.3 10.3L13.7 13.7L15.4 8.6Z" fill="currentColor" fillOpacity="0.28" stroke="none" />
+    <circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" />
   </svg>
 );
 
 export const IconAnchor: React.FC<IconProps> = ({ size = 16, className }) => (
-  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <circle cx="12" cy="5.5" r="2" />
-    <path d="M12 7.5V20M8 10.5H16M5 13.5C5 17.5 8 20 12 20C16 20 19 17.5 19 13.5" />
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="5.2" r="2.1" />
+    <path d="M12 7.3V20.5M8.2 10.2H15.8" />
+    <path d="M4.8 13.5C4.8 17.5 8 20.5 12 20.5C16 20.5 19.2 17.5 19.2 13.5" />
+    <path d="M4 14.4L5 12.8L6.6 14M20 14.4L19 12.8L17.4 14" />
   </svg>
 );
 
 export const IconOrbit: React.FC<IconProps> = ({ size = 16, className }) => (
-  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <circle cx="12" cy="12" r="2.5" />
-    <ellipse cx="12" cy="12" rx="9" ry="4.2" transform="rotate(-28 12 12)" />
-    <ellipse cx="12" cy="12" rx="9" ry="4.2" transform="rotate(28 12 12)" />
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="2.6" fill="currentColor" fillOpacity="0.25" />
+    <circle cx="12" cy="12" r="2.6" />
+    <ellipse cx="12" cy="12" rx="9.2" ry="4" transform="rotate(-28 12 12)" />
+    <ellipse cx="12" cy="12" rx="9.2" ry="4" transform="rotate(28 12 12)" strokeOpacity="0.55" />
+    <circle cx="19.3" cy="8.2" r="1.4" fill="currentColor" stroke="none" />
   </svg>
 );
 
@@ -479,103 +561,425 @@ export const IconGitMerge: React.FC<IconProps> = ({ size = 14, className }) => (
   </svg>
 );
 
-export type AvatarPresetKey = 'helm' | 'compass' | 'anchor' | 'orbit' | 'spark';
+export const IconBeacon: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="8.5" r="1.9" fill="currentColor" stroke="none" />
+    <path d="M8.6 5.4a4.8 4.8 0 0 0 0 6.2M15.4 5.4a4.8 4.8 0 0 1 0 6.2" />
+    <path d="M5.7 3.3a8.5 8.5 0 0 0 0 10.4M18.3 3.3a8.5 8.5 0 0 1 0 10.4" strokeOpacity="0.55" />
+    <path d="M9.8 11.8L8.2 20.5H15.8L14.2 11.8" />
+    <path d="M6.5 20.5H17.5" />
+  </svg>
+);
 
-export const AVATAR_PRESET_KEYS: AvatarPresetKey[] = [
-  'helm',
-  'compass',
-  'anchor',
-  'orbit',
-  'spark',
-];
+export const IconRadar: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="9" />
+    <circle cx="12" cy="12" r="5" strokeOpacity="0.5" />
+    <path d="M12 12L18.2 5.8" />
+    <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    <circle cx="16.2" cy="14.4" r="1.25" fill="currentColor" stroke="none" />
+  </svg>
+);
 
-export const AVATAR_PRESET_LABELS: Record<AvatarPresetKey, string> = {
-  helm: '船舵',
-  compass: '罗盘',
-  anchor: '船锚',
-  orbit: '星轨',
-  spark: '星芒',
+export const IconCpu: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="6" y="6" width="12" height="12" rx="2.2" />
+    <rect x="9.5" y="9.5" width="5" height="5" rx="0.8" fill="currentColor" fillOpacity="0.22" />
+    <path d="M9.5 3V6M14.5 3V6M9.5 18V21M14.5 18V21M3 9.5H6M3 14.5H6M18 9.5H21M18 14.5H21" />
+  </svg>
+);
+
+export const IconRocket: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M19.5 4.5C16.2 4.3 12.2 6.4 9.1 10.1L13.9 14.9C17.6 11.8 19.7 7.8 19.5 4.5Z" />
+    <path d="M9.1 10.1L5.4 10.8L4.1 13.4L7.7 13.7" />
+    <path d="M13.9 14.9L13.2 18.6L10.6 19.9L10.3 16.3" />
+    <circle cx="14.5" cy="9.5" r="1.35" fill="currentColor" stroke="none" />
+    <path d="M7.6 16.4L4.6 19.4" />
+  </svg>
+);
+
+export const IconBolt: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M13 2.8L5.2 13.2H11.6L10.6 21.2L18.8 10.8H12.4L13 2.8Z" fill="currentColor" fillOpacity="0.16" />
+  </svg>
+);
+
+export const IconLayers: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 3.5L3.5 8L12 12.5L20.5 8L12 3.5Z" />
+    <path d="M3.5 12L12 16.5L20.5 12" />
+    <path d="M3.5 16L12 20.5L20.5 16" />
+  </svg>
+);
+
+export const IconCube: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 3L19.8 7.5V16.5L12 21L4.2 16.5V7.5L12 3Z" />
+    <path d="M12 12L19.8 7.5M12 12L4.2 7.5M12 12V21" />
+  </svg>
+);
+
+export const IconTelescope: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M4.5 13.2L16.8 5.2L19.5 9.4L7.2 17.4L4.5 13.2Z" />
+    <path d="M13.5 7.4L16.2 11.6" />
+    <path d="M11 14.8L8.2 20.5M11 14.8L13.8 20.5M11 14.8V20.5" />
+  </svg>
+);
+
+export const IconPin: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M15.5 4.5L19.5 8.5L15 13V16L12.5 13.5L8.5 17.5L6.5 15.5L10.5 11.5L8 9H11L15.5 4.5Z" />
+    <path d="M4.5 19.5L8.5 15.5" />
+  </svg>
+);
+
+export const IconTag: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 3H5A2 2 0 0 0 3 5V12L11.5 20.5A2 2 0 0 0 14.3 20.5L20.5 14.3A2 2 0 0 0 20.5 11.5L12 3Z" />
+    <circle cx="7.5" cy="7.5" r="1.2" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconUpload: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 15V4M7.5 8.5L12 4L16.5 8.5" />
+    <path d="M4 15.5V18A2 2 0 0 0 6 20H18A2 2 0 0 0 20 18V15.5" />
+  </svg>
+);
+
+export const IconPalette: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 3.5A8.5 8.5 0 1 0 20.5 12C20.5 13.7 19.1 14.5 17.5 14.5H15.2A1.7 1.7 0 0 0 13.6 16.8C13.9 17.6 14 18.6 13.3 19.5A8.5 8.5 0 0 0 12 3.5Z" />
+    <circle cx="8" cy="10" r="1" fill="currentColor" stroke="none" />
+    <circle cx="11.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+    <circle cx="15.5" cy="9.5" r="1" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export type AvatarPresetKey = AvatarIconKey;
+
+export const AVATAR_PRESET_KEYS: AvatarPresetKey[] = AVATAR_PRESETS.map((p) => p.id);
+
+export const AVATAR_PRESET_LABELS: Record<AvatarPresetKey, string> = AVATAR_PRESETS.reduce(
+  (acc, item) => {
+    acc[item.id] = item.label;
+    return acc;
+  },
+  {} as Record<AvatarPresetKey, string>,
+);
+
+export const AVATAR_PRESET_ICONS: Record<AvatarIconKey, React.FC<IconProps>> = {
+  helm: IconHelm,
+  compass: IconCompass,
+  anchor: IconAnchor,
+  orbit: IconOrbit,
+  spark: IconSparkles,
+  beacon: IconBeacon,
+  radar: IconRadar,
+  shield: IconShield,
+  terminal: IconTerminal,
+  cpu: IconCpu,
+  rocket: IconRocket,
+  bolt: IconBolt,
+  branch: IconBranch,
+  layers: IconLayers,
+  cube: IconCube,
+  telescope: IconTelescope,
 };
 
-function countGraphemes(text: string): number {
-  if (!text) return 0;
+export type CaptainAvatarStatus = 'working' | 'needs_you' | 'paused' | 'idle';
+
+export interface CaptainAvatarProps {
+  avatar?: string | null;
+  name: string;
+  size?: number;
+  accentColor?: string | null;
+  status?: CaptainAvatarStatus;
+  className?: string;
+}
+
+export function splitGraphemes(text: string): string[] {
+  if (!text) return [];
   try {
     if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
       const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-      let count = 0;
-      for (const _ of seg.segment(text)) {
-        count += 1;
-        if (count > 3) break;
+      const parts: string[] = [];
+      for (const item of seg.segment(text)) {
+        parts.push(item.segment);
       }
-      return count;
+      return parts;
     }
   } catch {
     // fallback below
   }
-  return Array.from(text).length;
+  return Array.from(text);
 }
 
-const PRESET_KEY_SET = new Set<string>(AVATAR_PRESETS.map((p) => p.id));
+/** Extract 1–2 concise display characters from a Captain name. */
+export function extractCaptainInitials(name: string, maxChars = 2): string {
+  const clean = (name || '').trim();
+  if (!clean) return 'C';
+  const words = clean.split(/[\s\-_/·]+/).filter(Boolean);
+  if (words.length >= 2 && maxChars >= 2) {
+    const first = splitGraphemes(words[0])[0] ?? '';
+    const second = splitGraphemes(words[1])[0] ?? '';
+    const combined = `${first}${second}`.toUpperCase();
+    if (combined) return combined;
+  }
+  const graphemes = splitGraphemes(clean);
+  if (graphemes.length === 0) return 'C';
+  return graphemes.slice(0, Math.max(1, maxChars)).join('').toUpperCase();
+}
 
-export const CaptainAvatar: React.FC<{
-  avatar?: string | null;
-  name: string;
-  size?: number;
-}> = ({ avatar, name, size = 28 }) => {
-  const radius = size >= 28 ? 8 : size >= 20 ? 6 : 5;
+interface ParsedRgb {
+  r: number;
+  g: number;
+  b: number;
+  hex: string;
+}
+
+export function parseHexColor(raw?: string | null): ParsedRgb | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  const match = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(trimmed);
+  if (!match) return null;
+  const digits = match[1];
+  const full =
+    digits.length === 3
+      ? `${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`
+      : digits;
+  const r = Number.parseInt(full.slice(0, 2), 16);
+  const g = Number.parseInt(full.slice(2, 4), 16);
+  const b = Number.parseInt(full.slice(4, 6), 16);
+  return { r, g, b, hex: `#${full.toLowerCase()}` };
+}
+
+function mixRgb(rgb: ParsedRgb, target: number, ratio: number): string {
+  const r = Math.round(rgb.r + (target - rgb.r) * ratio);
+  const g = Math.round(rgb.g + (target - rgb.g) * ratio);
+  const b = Math.round(rgb.b + (target - rgb.b) * ratio);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function getContrastForeground(rgb: ParsedRgb): string {
+  const luminance = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+  return luminance >= 0.65 ? '#18181b' : '#ffffff';
+}
+
+function resolveAvatarAssetUrl(urlPath: string): string {
+  const endpoint = bridge.getState().endpoint;
+  if (typeof window !== 'undefined') {
+    const { protocol, hostname, port } = window.location;
+    const isLocalOrigin =
+      (protocol === 'http:' || protocol === 'https:') &&
+      (hostname === '127.0.0.1' || hostname === 'localhost');
+    if (isLocalOrigin && (!endpoint?.port || port === String(endpoint.port))) {
+      return urlPath;
+    }
+  }
+  if (endpoint?.port) {
+    return `http://127.0.0.1:${endpoint.port}${urlPath}`;
+  }
+  return urlPath;
+}
+
+export const CaptainAvatar: React.FC<CaptainAvatarProps> = ({
+  avatar,
+  name,
+  size = 28,
+  accentColor,
+  status,
+  className,
+}) => {
+  const radius = size >= 36 ? 10 : size >= 28 ? 8 : size >= 20 ? 6 : 5;
   const iconSize = Math.round(size * 0.56);
-  const initialChar = (name || 'C').trim().charAt(0).toUpperCase();
-  const trimmedAvatar = avatar?.trim() ?? '';
-  const matchedPreset = PRESET_KEY_SET.has(trimmedAvatar)
-    ? findAvatarPreset(trimmedAvatar)
-    : !trimmedAvatar || trimmedAvatar === '🧭'
-      ? findAvatarPreset('helm')
-      : null;
+  const spec = parseCaptainAvatarSpec(avatar);
+  const resolvedAssetUrl = spec.kind === 'asset' ? resolveAvatarAssetUrl(spec.url) : null;
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [imgStatus, setImgStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
+
+  useEffect(() => {
+    if (!resolvedAssetUrl) return;
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImgStatus('loaded');
+    } else {
+      setImgStatus('loading');
+    }
+  }, [resolvedAssetUrl]);
+
+  const parsedAccent = parseHexColor(accentColor);
+  const trimmedAccent = (accentColor ?? '').trim();
+  const fallbackInitial = extractCaptainInitials(name, 1);
+
+  const renderInitialContent = (text?: string) => {
+    const displayText = text ? splitGraphemes(text).slice(0, 2).join('') : fallbackInitial;
+    const graphemeCount = splitGraphemes(displayText).length;
+    const fontSize =
+      graphemeCount >= 2 ? Math.max(8, Math.round(size * 0.36)) : Math.max(9, Math.round(size * 0.45));
+    return (
+      <span
+        className="captain-avatar-initial"
+        style={{
+          fontSize,
+          lineHeight: 1,
+          letterSpacing: graphemeCount >= 2 ? '-0.02em' : undefined,
+        }}
+      >
+        {displayText}
+      </span>
+    );
+  };
 
   let inner: React.ReactNode;
-  if (!trimmedAvatar || trimmedAvatar === '🧭' || trimmedAvatar === 'helm') {
-    inner = <IconHelm size={iconSize} />;
-  } else if (trimmedAvatar === 'compass') {
-    inner = <IconCompass size={iconSize} />;
-  } else if (trimmedAvatar === 'anchor') {
-    inner = <IconAnchor size={iconSize} />;
-  } else if (trimmedAvatar === 'orbit') {
-    inner = <IconOrbit size={iconSize} />;
-  } else if (trimmedAvatar === 'spark') {
-    inner = <IconSparkles size={iconSize} />;
-  } else if (trimmedAvatar === 'initial') {
-    inner = <span style={{ fontSize: Math.round(size * 0.44), lineHeight: 1 }}>{initialChar}</span>;
-  } else {
-    const graphemeCount = countGraphemes(trimmedAvatar);
-    const isShortAvatar =
-      graphemeCount >= 1 &&
-      graphemeCount <= 2 &&
-      trimmedAvatar.length <= 16 &&
-      !/\s/.test(trimmedAvatar);
-    inner = isShortAvatar ? (
-      <span style={{ fontSize: Math.round(size * 0.48), lineHeight: 1 }}>{trimmedAvatar}</span>
-    ) : (
-      <span style={{ fontSize: Math.round(size * 0.44), lineHeight: 1 }}>{initialChar}</span>
+  let badgeStyle: React.CSSProperties = {
+    width: size,
+    height: size,
+    borderRadius: radius,
+  };
+
+  if (spec.kind === 'asset' && resolvedAssetUrl && imgStatus !== 'error') {
+    inner = (
+      <>
+        {imgStatus !== 'loaded' && renderInitialContent()}
+        <img
+          ref={imgRef}
+          src={resolvedAssetUrl}
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          className={`captain-avatar-img ${imgStatus === 'loaded' ? 'is-loaded' : ''}`}
+          onLoad={() => setImgStatus('loaded')}
+          onError={() => setImgStatus('error')}
+        />
+      </>
     );
+    if (parsedAccent) {
+      badgeStyle = {
+        ...badgeStyle,
+        borderColor: `rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.55)`,
+        boxShadow: `0 0 0 1px rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.2), 0 2px 8px rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.18)`,
+      };
+    } else if (trimmedAccent) {
+      badgeStyle = { ...badgeStyle, borderColor: trimmedAccent };
+    }
+  } else if (spec.kind === 'preset') {
+    const PresetIcon = AVATAR_PRESET_ICONS[spec.id] ?? IconHelm;
+    inner = <PresetIcon size={iconSize} />;
+    if (parsedAccent) {
+      badgeStyle = {
+        ...badgeStyle,
+        background: `rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.14)`,
+        color: parsedAccent.hex,
+        borderColor: `rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.34)`,
+        boxShadow: `0 2px 8px rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.14)`,
+      };
+    } else if (trimmedAccent) {
+      badgeStyle = {
+        ...badgeStyle,
+        color: trimmedAccent,
+        borderColor: trimmedAccent,
+      };
+    } else {
+      badgeStyle = {
+        ...badgeStyle,
+        background: spec.preset.bg,
+        color: spec.preset.color,
+        borderColor: `${spec.preset.color}33`,
+      };
+    }
+  } else if (spec.kind === 'emoji') {
+    const emojiChars = splitGraphemes(spec.emoji).length;
+    const emojiSize =
+      emojiChars >= 2 ? Math.max(10, Math.round(size * 0.42)) : Math.max(11, Math.round(size * 0.54));
+    inner = (
+      <span className="captain-avatar-emoji" style={{ fontSize: emojiSize, lineHeight: 1 }}>
+        {spec.emoji}
+      </span>
+    );
+    if (parsedAccent) {
+      badgeStyle = {
+        ...badgeStyle,
+        background: `rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.15)`,
+        borderColor: `rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.36)`,
+        boxShadow: `0 2px 8px rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.14)`,
+      };
+    } else if (trimmedAccent) {
+      badgeStyle = { ...badgeStyle, borderColor: trimmedAccent };
+    } else {
+      badgeStyle = {
+        ...badgeStyle,
+        background: 'var(--bg-secondary)',
+        borderColor: 'var(--border-primary)',
+      };
+    }
+  } else {
+    // 'initial' or failed 'asset' fallback
+    const initialText = spec.kind === 'initial' ? spec.text : undefined;
+    inner = renderInitialContent(initialText);
+    if (parsedAccent) {
+      badgeStyle = {
+        ...badgeStyle,
+        background: `linear-gradient(145deg, ${mixRgb(parsedAccent, 255, 0.14)} 0%, ${parsedAccent.hex} 100%)`,
+        color: getContrastForeground(parsedAccent),
+        borderColor: `rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.55)`,
+        boxShadow: `0 2px 8px rgba(${parsedAccent.r}, ${parsedAccent.g}, ${parsedAccent.b}, 0.22)`,
+      };
+    } else if (trimmedAccent) {
+      badgeStyle = {
+        ...badgeStyle,
+        background: trimmedAccent,
+        color: '#ffffff',
+        borderColor: trimmedAccent,
+      };
+    }
   }
+
+  const badge = (
+    <span
+      className={`captain-avatar-badge ${!status && className ? className : ''}`}
+      style={badgeStyle}
+    >
+      {inner}
+    </span>
+  );
+
+  if (!status) {
+    return badge;
+  }
+
+  const dotSize = Math.max(6, Math.min(13, Math.round(size * 0.34)));
+  const statusLabel =
+    status === 'working'
+      ? '执行中'
+      : status === 'needs_you'
+        ? '待处理'
+        : status === 'paused'
+          ? '已暂停'
+          : '空闲待命';
 
   return (
     <span
-      className="captain-avatar-badge"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: radius,
-        ...(matchedPreset
-          ? {
-              background: matchedPreset.bg,
-              color: matchedPreset.color,
-              borderColor: `${matchedPreset.color}33`,
-            }
-          : {}),
-      }}
+      className={`captain-avatar-wrap is-status-${status} ${className ?? ''}`}
+      style={{ width: size, height: size, borderRadius: radius }}
+      data-status={status}
+      aria-label={`${name}（${statusLabel}）`}
     >
-      {inner}
+      {badge}
+      <span
+        className={`captain-avatar-status-dot is-${status}`}
+        style={{
+          width: dotSize,
+          height: dotSize,
+        }}
+        title={statusLabel}
+      >
+        {status === 'paused' && size >= 24 && (
+          <IconPause size={Math.max(6, Math.round(dotSize * 0.62))} />
+        )}
+      </span>
     </span>
   );
 };
@@ -605,12 +1009,36 @@ export function formatRelativeTime(iso?: string | null): string {
   return `${Math.floor(diffSec / 86400)} 天前`;
 }
 
-export const LiveTimer: React.FC<{ startedAt: string | null }> = ({ startedAt }) => {
+let sharedTickListeners = new Set<() => void>();
+let sharedTickInterval: number | null = null;
+let sharedTickNow = Date.now();
+
+function subscribeSecondTick(listener: () => void): () => void {
+  sharedTickListeners.add(listener);
+  if (sharedTickInterval === null && typeof window !== 'undefined') {
+    sharedTickNow = Date.now();
+    sharedTickInterval = window.setInterval(() => {
+      sharedTickNow = Date.now();
+      for (const cb of sharedTickListeners) {
+        cb();
+      }
+    }, 1000);
+  }
+  return () => {
+    sharedTickListeners.delete(listener);
+    if (sharedTickListeners.size === 0 && sharedTickInterval !== null && typeof window !== 'undefined') {
+      window.clearInterval(sharedTickInterval);
+      sharedTickInterval = null;
+    }
+  };
+}
+
+export const LiveTimer: React.FC<{ startedAt: string | null }> = React.memo(({ startedAt }) => {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!startedAt) return;
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    setNow(sharedTickNow);
+    return subscribeSecondTick(() => setNow(sharedTickNow));
   }, [startedAt]);
 
   if (!startedAt) return null;
@@ -625,4 +1053,4 @@ export const LiveTimer: React.FC<{ startedAt: string | null }> = ({ startedAt })
       {min}m{rem}s
     </span>
   );
-};
+});

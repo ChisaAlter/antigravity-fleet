@@ -87,6 +87,7 @@ func main() {
 		UIFS:             uiFS,
 		DSHHost:          hostRuntime.Bridge(),
 		PickFolder:       cb.PickFolder,
+		PickFile:         cb.PickFile,
 		OpenExternal:     cb.OpenExternal,
 		OpenPath:         cb.OpenPath,
 		ShowItemInFolder: cb.ShowItemInFolder,

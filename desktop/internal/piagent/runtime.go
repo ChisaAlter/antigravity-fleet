@@ -1,6 +1,7 @@
 package piagent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,13 +14,75 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	bundledPiRelCLI = "node_modules/@mariozechner/pi-coding-agent/dist/cli.js"
-	bundledPiRelPkg = "node_modules/@mariozechner/pi-coding-agent/package.json"
-	defaultRepoRoot = `C:\Ai\agy-captain`
+	bundledPiRelCLI     = "node_modules/@mariozechner/pi-coding-agent/dist/cli.js"
+	bundledPiRelPkg     = "node_modules/@mariozechner/pi-coding-agent/package.json"
+	bundledPiHostRel    = "dist/pi-host/pi-host.bundle.mjs"
+	bundledPiHostAltRel = "pi-host/pi-host.bundle.mjs"
+	sourcePiHostRel     = "scripts/pi-host/entry.mjs"
+	defaultRepoRoot     = `C:\Ai\agy-captain`
 )
+
+// DetectPiHostRuntime discovers the persistent multi-session Pi Runtime Host
+// (single-file esbuild bundle preferred, falling back to scripts/pi-host/entry.mjs).
+// Returns Available=false when PI_BIN_PATH or PI_HOST_DISABLED=1 is set so explicit
+// external CLI overrides continue using the standalone subprocess path.
+func DetectPiHostRuntime() PiHostRuntimeInfo {
+	if strings.TrimSpace(os.Getenv("PI_BIN_PATH")) != "" {
+		return PiHostRuntimeInfo{Available: false, Source: "none"}
+	}
+	if rawDisabled := strings.ToLower(strings.TrimSpace(os.Getenv("PI_HOST_DISABLED"))); rawDisabled == "1" || rawDisabled == "true" || rawDisabled == "yes" {
+		return PiHostRuntimeInfo{Available: false, Source: "none"}
+	}
+
+	nodePath, err := exec.LookPath("node")
+	if err != nil || strings.TrimSpace(nodePath) == "" {
+		return PiHostRuntimeInfo{Available: false, Source: "none"}
+	}
+	if absNode, absErr := filepath.Abs(nodePath); absErr == nil {
+		nodePath = absNode
+	}
+
+	roots := candidateBundledRoots()
+	// Priority 1: pre-bundled single-file pi-host (zero 1,300-file startup amplification).
+	for _, root := range roots {
+		for _, rel := range []string{bundledPiHostRel, bundledPiHostAltRel} {
+			scriptPath := filepath.Join(root, filepath.FromSlash(rel))
+			if st, statErr := os.Stat(scriptPath); statErr == nil && !st.IsDir() {
+				version := readNearestPackageVersion(filepath.Dir(scriptPath))
+				return PiHostRuntimeInfo{
+					Available: true,
+					Source:    "bundled-host",
+					Command:   nodePath,
+					Script:    scriptPath,
+					Version:   version,
+				}
+			}
+		}
+	}
+
+	// Priority 2: source host entry in development workspace.
+	for _, root := range roots {
+		scriptPath := filepath.Join(root, filepath.FromSlash(sourcePiHostRel))
+		pkgPath := filepath.Join(root, filepath.FromSlash(bundledPiRelPkg))
+		if st, statErr := os.Stat(scriptPath); statErr == nil && !st.IsDir() {
+			if pst, pErr := os.Stat(pkgPath); pErr == nil && !pst.IsDir() {
+				return PiHostRuntimeInfo{
+					Available: true,
+					Source:    "source-host",
+					Command:   nodePath,
+					Script:    scriptPath,
+					Version:   readPackageJSONVersion(pkgPath),
+				}
+			}
+		}
+	}
+
+	return PiHostRuntimeInfo{Available: false, Source: "none"}
+}
 
 // DetectPiRuntime discovers the available Pi CLI runtime in strict priority order:
 //  1. PI_BIN_PATH environment variable
@@ -214,9 +277,16 @@ func runCommandVersion(command string, args ...string) string {
 	return line
 }
 
-// ProbeCustomModel sends a lightweight 1-turn request directly to the configured OpenAI
+const (
+	errEmptyStreamProbeMsg = "模型接口返回流式空响应（HTTP 200 但无有效输出内容），当前通道在流式模式下不可用"
+	maxProbePreviewRunes   = 120
+	maxProbeErrorBodyBytes = 256 * 1024
+	maxProbeStreamBytes    = 2 * 1024 * 1024
+)
+
+// ProbeCustomModel sends a lightweight 1-turn streaming request directly to the configured OpenAI
 // (/chat/completions) or Anthropic (/messages) endpoint to verify reachability, auth,
-// and model validity.
+// model validity, and real streaming output.
 func ProbeCustomModel(ctx context.Context, cfg Config) (latencyMs int64, preview string, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -244,7 +314,7 @@ func ProbeCustomModel(ctx context.Context, cfg Config) (latencyMs int64, preview
 	var payload any
 	headers := map[string]string{
 		"Content-Type": "application/json",
-		"Accept":       "application/json",
+		"Accept":       "text/event-stream, application/json",
 	}
 
 	switch protocol {
@@ -258,8 +328,8 @@ func ProbeCustomModel(ctx context.Context, cfg Config) (latencyMs int64, preview
 			"messages": []map[string]any{
 				{"role": "user", "content": "Reply with OK."},
 			},
-			"max_tokens": 16,
-			"stream":     false,
+			"max_tokens": 64,
+			"stream":     true,
 		}
 	case "anthropic":
 		endpoint = buildAnthropicMessagesEndpoint(baseURL)
@@ -269,7 +339,8 @@ func ProbeCustomModel(ctx context.Context, cfg Config) (latencyMs int64, preview
 		headers["anthropic-version"] = "2023-06-01"
 		payload = map[string]any{
 			"model":      modelID,
-			"max_tokens": 16,
+			"max_tokens": 64,
+			"stream":     true,
 			"messages": []map[string]any{
 				{"role": "user", "content": "Reply with OK."},
 			},
@@ -301,12 +372,11 @@ func ProbeCustomModel(ctx context.Context, cfg Config) (latencyMs int64, preview
 	}
 	defer resp.Body.Close()
 
-	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if readErr != nil {
-		return latencyMs, "", fmt.Errorf("读取模型响应失败：%v", readErr)
-	}
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeErrorBodyBytes))
+		if readErr != nil && len(respBytes) == 0 {
+			return latencyMs, "", formatProbeReadError(ctx, endpoint, readErr)
+		}
 		detail := extractAPIErrorDetail(respBytes)
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
@@ -318,16 +388,211 @@ func ProbeCustomModel(ctx context.Context, cfg Config) (latencyMs int64, preview
 		}
 	}
 
-	switch protocol {
-	case "openai":
-		preview, err = extractOpenAIProbePreview(respBytes)
-	case "anthropic":
-		preview, err = extractAnthropicProbePreview(respBytes)
-	}
+	preview, err = readProbeResponse(ctx, protocol, endpoint, resp)
 	if err != nil {
 		return latencyMs, "", err
 	}
-	return latencyMs, truncatePreview(preview, 120), nil
+	return latencyMs, truncatePreview(preview, maxProbePreviewRunes), nil
+}
+
+func formatProbeReadError(ctx context.Context, endpoint string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("连接模型接口超时（%s）", endpoint)
+	}
+	return fmt.Errorf("读取模型响应失败：%v", err)
+}
+
+func readProbeResponse(ctx context.Context, protocol, endpoint string, resp *http.Response) (string, error) {
+	br := bufio.NewReaderSize(io.LimitReader(resp.Body, maxProbeStreamBytes), 16*1024)
+
+	var firstRawLine string
+	var firstReadErr error
+	for {
+		line, err := br.ReadString('\n')
+		if strings.TrimSpace(line) != "" {
+			firstRawLine = line
+			firstReadErr = err
+			break
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", errors.New(errEmptyStreamProbeMsg)
+			}
+			return "", formatProbeReadError(ctx, endpoint, err)
+		}
+	}
+	if firstReadErr != nil && !errors.Is(firstReadErr, io.EOF) {
+		return "", formatProbeReadError(ctx, endpoint, firstReadErr)
+	}
+
+	firstTrimmed := strings.TrimSpace(firstRawLine)
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	isJSONBody := strings.HasPrefix(firstTrimmed, "{") || strings.HasPrefix(firstTrimmed, "[")
+	isSSE := !isJSONBody && (strings.Contains(contentType, "text/event-stream") || looksLikeSSELine(firstTrimmed))
+
+	if isSSE {
+		switch protocol {
+		case "openai":
+			return extractOpenAISSEPreview(ctx, br, firstRawLine, endpoint)
+		case "anthropic":
+			return extractAnthropicSSEPreview(ctx, br, firstRawLine, endpoint)
+		default:
+			return "", fmt.Errorf("不支持的协议类型 %q（仅支持 openai 或 anthropic）", protocol)
+		}
+	}
+
+	var respBytes []byte
+	if errors.Is(firstReadErr, io.EOF) {
+		respBytes = []byte(firstRawLine)
+	} else {
+		rest, err := io.ReadAll(br)
+		if err != nil {
+			return "", formatProbeReadError(ctx, endpoint, err)
+		}
+		respBytes = make([]byte, 0, len(firstRawLine)+len(rest))
+		respBytes = append(respBytes, firstRawLine...)
+		respBytes = append(respBytes, rest...)
+	}
+
+	switch protocol {
+	case "openai":
+		return extractOpenAIProbePreview(respBytes)
+	case "anthropic":
+		return extractAnthropicProbePreview(respBytes)
+	default:
+		return "", fmt.Errorf("不支持的协议类型 %q（仅支持 openai 或 anthropic）", protocol)
+	}
+}
+
+func looksLikeSSELine(trimmedLine string) bool {
+	return strings.HasPrefix(trimmedLine, "data:") ||
+		strings.HasPrefix(trimmedLine, "event:") ||
+		strings.HasPrefix(trimmedLine, ":") ||
+		strings.HasPrefix(trimmedLine, "id:") ||
+		strings.HasPrefix(trimmedLine, "retry:")
+}
+
+func looksLikeJSON(data []byte) bool {
+	trimmed := bytes.TrimSpace(data)
+	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+}
+
+// consumeSSEStream parses SSE events line-by-line from br (starting with firstLine) and invokes
+// onEvent for each event payload. Returning stop=true terminates reading early.
+func consumeSSEStream(
+	ctx context.Context,
+	br *bufio.Reader,
+	firstLine string,
+	endpoint string,
+	onEvent func(eventName string, data []byte) (stop bool, err error),
+) error {
+	var eventName string
+	var dataLines []string
+
+	dispatchEvent := func(ev string, payload []byte) (bool, error) {
+		if strings.EqualFold(ev, "error") {
+			return false, fmt.Errorf("模型接口返回流式错误：%s", extractAPIErrorDetail(payload))
+		}
+		if detail := extractEmbeddedError(payload); detail != "" {
+			return false, fmt.Errorf("模型接口返回流式错误：%s", detail)
+		}
+		return onEvent(ev, payload)
+	}
+
+	flushEvent := func() (bool, error) {
+		curEvent := eventName
+		eventName = ""
+		if len(dataLines) == 0 {
+			if strings.EqualFold(curEvent, "message_stop") {
+				return true, nil
+			}
+			return false, nil
+		}
+		joined := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if joined == "" {
+			return false, nil
+		}
+		if joined == "[DONE]" {
+			return true, nil
+		}
+		return dispatchEvent(curEvent, []byte(joined))
+	}
+
+	processLine := func(rawLine string) (bool, error) {
+		line := strings.TrimRight(rawLine, "\r\n")
+		if line == "" {
+			return flushEvent()
+		}
+		if strings.HasPrefix(line, ":") {
+			return false, nil
+		}
+		field, value, hasColon := strings.Cut(line, ":")
+		if !hasColon {
+			return false, nil
+		}
+		if strings.HasPrefix(value, " ") {
+			value = value[1:]
+		}
+		switch field {
+		case "event":
+			if len(dataLines) > 0 {
+				if stop, err := flushEvent(); err != nil || stop {
+					return stop, err
+				}
+			}
+			eventName = strings.TrimSpace(value)
+		case "data":
+			trimmedVal := strings.TrimSpace(value)
+			if trimmedVal == "[DONE]" {
+				if len(dataLines) > 0 {
+					if stop, err := flushEvent(); err != nil || stop {
+						return stop, err
+					}
+				}
+				return true, nil
+			}
+			dataLines = append(dataLines, value)
+			// Dispatch single-line JSON chunks immediately without requiring a trailing blank line.
+			if len(dataLines) == 1 && looksLikeJSON([]byte(trimmedVal)) && json.Valid([]byte(trimmedVal)) {
+				curEvent := eventName
+				dataLines = dataLines[:0]
+				eventName = ""
+				return dispatchEvent(curEvent, []byte(trimmedVal))
+			}
+		}
+		return false, nil
+	}
+
+	if firstLine != "" {
+		stop, err := processLine(firstLine)
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
+		}
+	}
+
+	for {
+		line, readErr := br.ReadString('\n')
+		if len(line) > 0 {
+			stop, err := processLine(line)
+			if err != nil {
+				return err
+			}
+			if stop {
+				return nil
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				_, err := flushEvent()
+				return err
+			}
+			return formatProbeReadError(ctx, endpoint, readErr)
+		}
+	}
 }
 
 func normalizeProtocol(protocol string) string {
@@ -367,53 +632,240 @@ func extractAPIErrorDetail(body []byte) string {
 	if len(trimmed) == 0 {
 		return "空响应"
 	}
+	if detail := extractEmbeddedError(trimmed); detail != "" {
+		return detail
+	}
 	var parsed map[string]any
 	if err := json.Unmarshal(trimmed, &parsed); err == nil {
-		if errObj, ok := parsed["error"].(map[string]any); ok {
-			if msg, ok := errObj["message"].(string); ok && strings.TrimSpace(msg) != "" {
-				return truncatePreview(strings.TrimSpace(msg), 200)
-			}
-		}
-		if msg, ok := parsed["message"].(string); ok && strings.TrimSpace(msg) != "" {
-			return truncatePreview(strings.TrimSpace(msg), 200)
-		}
-		if msg, ok := parsed["error"].(string); ok && strings.TrimSpace(msg) != "" {
-			return truncatePreview(strings.TrimSpace(msg), 200)
+		if detail := extractErrorValueMessage(parsed); detail != "" {
+			return detail
 		}
 	}
 	return truncatePreview(string(trimmed), 200)
 }
 
+func extractEmbeddedError(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return ""
+	}
+	if errVal, ok := parsed["error"]; ok && errVal != nil {
+		if msg := extractErrorValueMessage(errVal); msg != "" {
+			return msg
+		}
+	}
+	typ, _ := parsed["type"].(string)
+	obj, _ := parsed["object"].(string)
+	if strings.EqualFold(strings.TrimSpace(typ), "error") || strings.EqualFold(strings.TrimSpace(obj), "error") {
+		if msg := extractErrorValueMessage(parsed); msg != "" {
+			return msg
+		}
+		return truncatePreview(string(trimmed), 200)
+	}
+	return ""
+}
+
+func extractErrorValueMessage(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return truncatePreview(strings.TrimSpace(val), 200)
+	case map[string]any:
+		if len(val) == 0 {
+			return ""
+		}
+		for _, key := range []string{"message", "msg", "detail"} {
+			if s, ok := val[key].(string); ok && strings.TrimSpace(s) != "" {
+				return truncatePreview(strings.TrimSpace(s), 200)
+			}
+		}
+		if nested, ok := val["error"]; ok && nested != nil {
+			if msg := extractErrorValueMessage(nested); msg != "" {
+				return msg
+			}
+		}
+		if b, err := json.Marshal(val); err == nil {
+			return truncatePreview(string(b), 200)
+		}
+	default:
+		if b, err := json.Marshal(val); err == nil {
+			s := strings.TrimSpace(string(b))
+			if s != "" && s != "null" {
+				return truncatePreview(s, 200)
+			}
+		}
+	}
+	return ""
+}
+
+type openAIMessagePayload struct {
+	Content          json.RawMessage `json:"content"`
+	ReasoningContent json.RawMessage `json:"reasoning_content"`
+	Reasoning        json.RawMessage `json:"reasoning"`
+}
+
+type openAIChoice struct {
+	Delta   openAIMessagePayload `json:"delta"`
+	Message openAIMessagePayload `json:"message"`
+	Text    string               `json:"text"`
+	Error   any                  `json:"error"`
+}
+
+func collectOpenAIChoicesPreview(choices []openAIChoice, textBuf, reasoningBuf *strings.Builder, joinPartsWithSpace bool) error {
+	for _, c := range choices {
+		if c.Error != nil {
+			if detail := extractErrorValueMessage(c.Error); detail != "" {
+				return fmt.Errorf("模型接口返回流式错误：%s", detail)
+			}
+		}
+		textPart := firstNonEmpty(
+			extractTextFromJSONRaw(c.Delta.Content, joinPartsWithSpace),
+			extractTextFromJSONRaw(c.Message.Content, joinPartsWithSpace),
+			c.Text,
+		)
+		if textPart != "" {
+			if joinPartsWithSpace {
+				appendPreviewPart(textBuf, textPart)
+			} else {
+				textBuf.WriteString(textPart)
+			}
+		}
+		reasoningPart := firstNonEmpty(
+			extractTextFromJSONRaw(c.Delta.ReasoningContent, joinPartsWithSpace),
+			extractTextFromJSONRaw(c.Delta.Reasoning, joinPartsWithSpace),
+			extractTextFromJSONRaw(c.Message.ReasoningContent, joinPartsWithSpace),
+			extractTextFromJSONRaw(c.Message.Reasoning, joinPartsWithSpace),
+		)
+		if reasoningPart != "" {
+			if joinPartsWithSpace {
+				appendPreviewPart(reasoningBuf, reasoningPart)
+			} else {
+				reasoningBuf.WriteString(reasoningPart)
+			}
+		}
+	}
+	return nil
+}
+
+func extractOpenAISSEPreview(ctx context.Context, br *bufio.Reader, firstLine, endpoint string) (string, error) {
+	var textBuf, reasoningBuf strings.Builder
+	err := consumeSSEStream(ctx, br, firstLine, endpoint, func(_ string, data []byte) (bool, error) {
+		var chunk struct {
+			Choices []openAIChoice `json:"choices"`
+		}
+		if err := json.Unmarshal(data, &chunk); err != nil {
+			if looksLikeJSON(data) {
+				return false, fmt.Errorf("解析 OpenAI 流式响应 JSON 失败：%v", err)
+			}
+			return false, nil
+		}
+		if err := collectOpenAIChoicesPreview(chunk.Choices, &textBuf, &reasoningBuf, false); err != nil {
+			return false, err
+		}
+		return hasEnoughPreview(textBuf.String(), reasoningBuf.String()), nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return pickProbePreview(textBuf.String(), reasoningBuf.String())
+}
+
 func extractOpenAIProbePreview(body []byte) (string, error) {
+	if detail := extractEmbeddedError(body); detail != "" {
+		return "", fmt.Errorf("模型接口返回错误：%s", detail)
+	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawKeys); err != nil {
+		return "", fmt.Errorf("解析 OpenAI 响应 JSON 失败：%v", err)
+	}
+	if _, hasChoices := rawKeys["choices"]; !hasChoices {
+		return "", errors.New("OpenAI 响应中缺少 choices 字段，请确认接口兼容 /chat/completions")
+	}
+
 	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content          json.RawMessage `json:"content"`
-				ReasoningContent string          `json:"reasoning_content"`
-			} `json:"message"`
-			Text string `json:"text"`
-		} `json:"choices"`
+		Choices []openAIChoice `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", fmt.Errorf("解析 OpenAI 响应 JSON 失败：%v", err)
 	}
-	if len(parsed.Choices) == 0 {
-		return "", errors.New("OpenAI 响应中缺少 choices 字段，请确认接口兼容 /chat/completions")
+
+	var textBuf, reasoningBuf strings.Builder
+	if err := collectOpenAIChoicesPreview(parsed.Choices, &textBuf, &reasoningBuf, true); err != nil {
+		return "", err
 	}
-	c := parsed.Choices[0]
-	if text := extractFlexibleContentText(c.Message.Content); text != "" {
-		return text, nil
+	return pickProbePreview(textBuf.String(), reasoningBuf.String())
+}
+
+func extractAnthropicSSEPreview(ctx context.Context, br *bufio.Reader, firstLine, endpoint string) (string, error) {
+	var textBuf, thinkingBuf strings.Builder
+	err := consumeSSEStream(ctx, br, firstLine, endpoint, func(eventName string, data []byte) (bool, error) {
+		var chunk struct {
+			Type         string `json:"type"`
+			ContentBlock struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"content_block"`
+			Delta struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal(data, &chunk); err != nil {
+			if looksLikeJSON(data) {
+				return false, fmt.Errorf("解析 Anthropic 流式响应 JSON 失败：%v", err)
+			}
+			return false, nil
+		}
+
+		evtType := strings.TrimSpace(chunk.Type)
+		if evtType == "" {
+			evtType = strings.TrimSpace(eventName)
+		}
+		switch evtType {
+		case "message_stop":
+			return true, nil
+		case "content_block_start":
+			if chunk.ContentBlock.Text != "" {
+				textBuf.WriteString(chunk.ContentBlock.Text)
+			}
+			if chunk.ContentBlock.Thinking != "" {
+				thinkingBuf.WriteString(chunk.ContentBlock.Thinking)
+			}
+		case "content_block_delta", "":
+			if chunk.Delta.Text != "" {
+				textBuf.WriteString(chunk.Delta.Text)
+			}
+			if chunk.Delta.Thinking != "" {
+				thinkingBuf.WriteString(chunk.Delta.Thinking)
+			}
+		}
+		return hasEnoughPreview(textBuf.String(), thinkingBuf.String()), nil
+	})
+	if err != nil {
+		return "", err
 	}
-	if strings.TrimSpace(c.Message.ReasoningContent) != "" {
-		return strings.TrimSpace(c.Message.ReasoningContent), nil
-	}
-	if strings.TrimSpace(c.Text) != "" {
-		return strings.TrimSpace(c.Text), nil
-	}
-	return "OK", nil
+	return pickProbePreview(textBuf.String(), thinkingBuf.String())
 }
 
 func extractAnthropicProbePreview(body []byte) (string, error) {
+	if detail := extractEmbeddedError(body); detail != "" {
+		return "", fmt.Errorf("模型接口返回错误：%s", detail)
+	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawKeys); err != nil {
+		return "", fmt.Errorf("解析 Anthropic 响应 JSON 失败：%v", err)
+	}
+	if _, hasContent := rawKeys["content"]; !hasContent {
+		return "", errors.New("Anthropic 响应中缺少 content 字段，请确认接口兼容 /v1/messages")
+	}
+
 	var parsed struct {
 		Content []struct {
 			Type     string `json:"type"`
@@ -424,55 +876,124 @@ func extractAnthropicProbePreview(body []byte) (string, error) {
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", fmt.Errorf("解析 Anthropic 响应 JSON 失败：%v", err)
 	}
-	if len(parsed.Content) == 0 {
-		return "", errors.New("Anthropic 响应中缺少 content 字段，请确认接口兼容 /v1/messages")
-	}
-	var sb strings.Builder
+
+	var textBuf, thinkingBuf strings.Builder
 	for _, block := range parsed.Content {
-		if strings.TrimSpace(block.Text) != "" {
-			if sb.Len() > 0 {
-				sb.WriteString(" ")
-			}
-			sb.WriteString(strings.TrimSpace(block.Text))
+		if t := strings.TrimSpace(block.Text); t != "" {
+			appendPreviewPart(&textBuf, t)
+		}
+		if th := strings.TrimSpace(block.Thinking); th != "" {
+			appendPreviewPart(&thinkingBuf, th)
 		}
 	}
-	if sb.Len() > 0 {
-		return sb.String(), nil
-	}
-	for _, block := range parsed.Content {
-		if strings.TrimSpace(block.Thinking) != "" {
-			return strings.TrimSpace(block.Thinking), nil
-		}
-	}
-	return "OK", nil
+	return pickProbePreview(textBuf.String(), thinkingBuf.String())
 }
 
-func extractFlexibleContentText(raw json.RawMessage) string {
+func hasEnoughPreview(text, reasoning string) bool {
+	if utf8.RuneCountInString(strings.TrimSpace(text)) >= maxProbePreviewRunes {
+		return true
+	}
+	return strings.TrimSpace(text) == "" && utf8.RuneCountInString(strings.TrimSpace(reasoning)) >= maxProbePreviewRunes*4
+}
+
+func pickProbePreview(text, reasoning string) (string, error) {
+	if trimmed := strings.TrimSpace(text); trimmed != "" {
+		return trimmed, nil
+	}
+	if trimmed := strings.TrimSpace(reasoning); trimmed != "" {
+		return trimmed, nil
+	}
+	return "", errors.New(errEmptyStreamProbeMsg)
+}
+
+func appendPreviewPart(sb *strings.Builder, part string) {
+	trimmed := strings.TrimSpace(part)
+	if trimmed == "" {
+		return
+	}
+	if sb.Len() > 0 {
+		sb.WriteString(" ")
+	}
+	sb.WriteString(trimmed)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extractTextFromJSONRaw(raw json.RawMessage, joinPartsWithSpace bool) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return ""
 	}
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err == nil {
-		return strings.TrimSpace(s)
+		return s
 	}
-	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+	var strList []string
+	if err := json.Unmarshal(trimmed, &strList); err == nil {
+		return joinTextSegments(strList, joinPartsWithSpace)
 	}
+	var parts []json.RawMessage
 	if err := json.Unmarshal(trimmed, &parts); err == nil {
-		var sb strings.Builder
+		segments := make([]string, 0, len(parts))
 		for _, p := range parts {
-			if strings.TrimSpace(p.Text) != "" {
-				if sb.Len() > 0 {
-					sb.WriteString(" ")
-				}
-				sb.WriteString(strings.TrimSpace(p.Text))
+			if seg := extractTextFromJSONObject(p, joinPartsWithSpace); seg != "" {
+				segments = append(segments, seg)
 			}
 		}
-		return sb.String()
+		return joinTextSegments(segments, joinPartsWithSpace)
+	}
+	return extractTextFromJSONObject(trimmed, joinPartsWithSpace)
+}
+
+func extractTextFromJSONObject(raw json.RawMessage, joinPartsWithSpace bool) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var obj struct {
+		Text     string          `json:"text"`
+		Thinking string          `json:"thinking"`
+		Content  json.RawMessage `json:"content"`
+		Summary  json.RawMessage `json:"summary"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return ""
+	}
+	if obj.Text != "" {
+		return obj.Text
+	}
+	if obj.Thinking != "" {
+		return obj.Thinking
+	}
+	if len(bytes.TrimSpace(obj.Content)) > 0 {
+		if c := extractTextFromJSONRaw(obj.Content, joinPartsWithSpace); c != "" {
+			return c
+		}
+	}
+	if len(bytes.TrimSpace(obj.Summary)) > 0 {
+		if c := extractTextFromJSONRaw(obj.Summary, joinPartsWithSpace); c != "" {
+			return c
+		}
 	}
 	return ""
+}
+
+func joinTextSegments(segments []string, joinPartsWithSpace bool) string {
+	if !joinPartsWithSpace {
+		return strings.Join(segments, "")
+	}
+	var sb strings.Builder
+	for _, seg := range segments {
+		appendPreviewPart(&sb, seg)
+	}
+	return sb.String()
 }
 
 func truncatePreview(s string, maxRunes int) string {

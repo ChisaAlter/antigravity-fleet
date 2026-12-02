@@ -2179,3 +2179,441 @@ func TestV6StandaloneSessionLifecycleAndPromoteToCaptain(t *testing.T) {
 		t.Fatalf("deleting standalone session harmed promoted captain")
 	}
 }
+
+func TestDifficultyRoutingResolutionAndCloneIsolation(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	// 1. Fresh state: DifficultyRouting is enabled by default; Captain is 4N, yet tier="standard" resolves to 4H.
+	capJam, _, err := st.CreateCaptain(CreateCaptainParams{
+		Alias: "分档测试船长",
+		Model: DefaultModel,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain failed: %v", err)
+	}
+
+	rawRouting := st.ResolveCrewDifficultyRouting(capJam.ID)
+	if !rawRouting.Enabled || rawRouting.Standard.Model != "" || rawRouting.Complex.Model != DefaultComplexCrewModel || rawRouting.Complex.ThoughtLevel != DefaultThoughtLevel {
+		t.Fatalf("unexpected default ResolveCrewDifficultyRouting: %+v", rawRouting)
+	}
+
+	effRouting := st.ResolveEffectiveDifficultyRouting(capJam.ID)
+	if !effRouting.Enabled ||
+		effRouting.Standard.Model != DefaultCrewModel || effRouting.Standard.ThoughtLevel != DefaultThoughtLevel ||
+		effRouting.Complex.Model != DefaultComplexCrewModel || effRouting.Complex.ThoughtLevel != DefaultThoughtLevel ||
+		len(effRouting.LockedRoles) != 0 {
+		t.Fatalf("unexpected default ResolveEffectiveDifficultyRouting: %+v", effRouting)
+	}
+
+	stdProf, stdApplied := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleCoder, CrewTierStandard)
+	if stdApplied != CrewTierStandard || stdProf.Model != DefaultCrewModel || stdProf.ThoughtLevel != DefaultThoughtLevel || stdProf.Mode != DefaultMode || stdProf.ExecutionTarget != ExecTargetLocal {
+		t.Fatalf("expected standard tier to resolve 4H even when Captain is 4N, got prof=%+v applied=%q", stdProf, stdApplied)
+	}
+
+	compProf, compApplied := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleCoder, CrewTierComplex)
+	if compApplied != CrewTierComplex || compProf.Model != DefaultComplexCrewModel || compProf.ThoughtLevel != DefaultThoughtLevel {
+		t.Fatalf("expected complex tier to resolve 4N, got prof=%+v applied=%q", compProf, compApplied)
+	}
+
+	// Empty tier preserves existing 3-level fallback (Captain/Global DefaultModel = 4N).
+	legacyProf, legacyApplied := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleCoder, "")
+	if legacyApplied != "" || legacyProf.Model != DefaultModel {
+		t.Fatalf("empty tier must preserve legacy behavior, got prof=%+v applied=%q", legacyProf, legacyApplied)
+	}
+
+	// 2. CreateCrew persists normalized CrewTier & CrewTierReason and ignores invalid tier.
+	stdCrew, _, err := st.CreateCrew(CreateCrewParams{
+		CaptainID:      capJam.ID,
+		Title:          "常规分档船员",
+		CrewRole:       CrewRoleCoder,
+		CrewTier:       "  STANDARD ",
+		CrewTierReason: "  单文件常规修复  ",
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew standard failed: %v", err)
+	}
+	if stdCrew.CrewTier != CrewTierStandard || stdCrew.CrewTierReason != "单文件常规修复" || stdCrew.Model != DefaultCrewModel {
+		t.Fatalf("unexpected persisted standard crew fields: %+v", stdCrew)
+	}
+
+	badTierCrew, _, err := st.CreateCrew(CreateCrewParams{
+		CaptainID:      capJam.ID,
+		Title:          "非法分档船员",
+		CrewTier:       "invalid-tier",
+		CrewTierReason: "不应保留",
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew invalid tier failed: %v", err)
+	}
+	if badTierCrew.CrewTier != "" || badTierCrew.CrewTierReason != "" {
+		t.Fatalf("expected invalid tier and reason cleared, got %+v", badTierCrew)
+	}
+
+	// Reopen from disk to confirm Jam.CrewTier/CrewTierReason and normalizeJam preserve them cleanly.
+	reopened, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	reloadedStd, ok := reopened.GetJam(stdCrew.ID)
+	if !ok || reloadedStd.CrewTier != CrewTierStandard || reloadedStd.CrewTierReason != "单文件常规修复" {
+		t.Fatalf("reloaded crew tier mismatch: ok=%v jam=%+v", ok, reloadedStd)
+	}
+
+	// 3. Custom tier profiles + Mode/ExecutionTarget preserved + role lock overrides tier.
+	updatedSettings, err := st.UpdateSettings(func(s *AppSettings) {
+		s.CrewDefaults = &CrewDefaultsConfig{
+			DefaultProfile: CrewModelProfile{
+				Model:           "gemini-4-argon-medium",
+				ThoughtLevel:    "medium",
+				Mode:            "accept-edits",
+				ExecutionTarget: ExecTargetLightweight,
+			},
+			RoleProfiles: map[string]CrewModelProfile{
+				CrewRoleReviewer: {
+					Model:        "claude-opus-5-5-high",
+					ThoughtLevel: "high",
+					Mode:         "plan",
+				},
+			},
+			DifficultyRouting: &CrewDifficultyRouting{
+				Enabled: true,
+				Standard: CrewModelProfile{
+					Model:           " gemini-4-hydrogen-low ",
+					Mode:            "should-be-stripped",
+					ExecutionTarget: ExecTargetRemoteSSH,
+				},
+				Complex: CrewModelProfile{
+					Model: "custom:ds-r1",
+				},
+			},
+		}
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+
+	// Normalization strips Mode/ExecutionTarget on tier profiles, and deep-clone isolates mutations.
+	if updatedSettings.CrewDefaults.DifficultyRouting.Standard.Mode != "" || updatedSettings.CrewDefaults.DifficultyRouting.Standard.ExecutionTarget != "" {
+		t.Fatalf("expected Mode/ExecutionTarget stripped from DifficultyRouting.Standard, got %+v", updatedSettings.CrewDefaults.DifficultyRouting.Standard)
+	}
+	updatedSettings.CrewDefaults.DifficultyRouting.Standard.Model = "mutated-model"
+	if st.GetSettings().CrewDefaults.DifficultyRouting.Standard.Model != "gemini-4-hydrogen-low" {
+		t.Fatalf("cloneSettings failed to deep-clone DifficultyRouting")
+	}
+
+	effCustom := st.ResolveEffectiveDifficultyRouting(capJam.ID)
+	if effCustom.Standard.Model != "gemini-4-hydrogen-low" || effCustom.Standard.ThoughtLevel != "low" {
+		t.Fatalf("expected Standard tier suffix thoughtLevel inferred as low, got %+v", effCustom.Standard)
+	}
+	if effCustom.Complex.Model != "custom:ds-r1" || effCustom.Complex.ThoughtLevel != "" {
+		t.Fatalf("expected custom Complex model to preserve empty ThoughtLevel, got %+v", effCustom.Complex)
+	}
+	if lockedRev, ok := effCustom.LockedRoles[CrewRoleReviewer]; !ok || lockedRev.Model != "claude-opus-5-5-high" || lockedRev.ThoughtLevel != "high" {
+		t.Fatalf("expected reviewer in LockedRoles, got %+v", effCustom.LockedRoles)
+	}
+
+	// Tier preserves Mode/ExecutionTarget from DefaultProfile.
+	stdWithMode, stdApplied2 := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleCoder, CrewTierStandard)
+	if stdApplied2 != CrewTierStandard || stdWithMode.Model != "gemini-4-hydrogen-low" || stdWithMode.ThoughtLevel != "low" ||
+		stdWithMode.Mode != "accept-edits" || stdWithMode.ExecutionTarget != ExecTargetLightweight {
+		t.Fatalf("expected Mode/ExecutionTarget preserved when tier applies, got %+v applied=%q", stdWithMode, stdApplied2)
+	}
+
+	// Role lock overrides tier and leaves appliedTier="".
+	revLocked, revApplied := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleReviewer, CrewTierStandard)
+	if revApplied != "" || revLocked.Model != "claude-opus-5-5-high" || revLocked.Mode != "plan" {
+		t.Fatalf("expected locked role to ignore tier, got prof=%+v applied=%q", revLocked, revApplied)
+	}
+
+	// 4. Captain CrewOverrides.DifficultyRouting overrides global & Enabled=false ignores tier; deep-clone isolation.
+	capMeta, err := st.UpdateCaptainConfig(capJam.ID, &CrewDefaultsConfig{
+		DifficultyRouting: &CrewDifficultyRouting{
+			Enabled: false,
+			Standard: CrewModelProfile{
+				Model: "gemini-3.8-flash-medium",
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdateCaptainConfig failed: %v", err)
+	}
+	capMeta.CrewOverrides.DifficultyRouting.Enabled = true
+	if st.ResolveCrewDifficultyRouting(capJam.ID).Enabled {
+		t.Fatalf("cloneCaptainMeta failed to deep-clone CrewOverrides.DifficultyRouting")
+	}
+
+	disabledProf, disabledApplied := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleCoder, CrewTierStandard)
+	if disabledApplied != "" || disabledProf.Model != "gemini-4-argon-medium" {
+		t.Fatalf("expected disabled DifficultyRouting to ignore tier and fall back to DefaultProfile, got prof=%+v applied=%q", disabledProf, disabledApplied)
+	}
+}
+
+func TestCaptainMetaExtensionsSidebarPrefsReorderAndAvatarRefs(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	// 1. Create captains with extended fields.
+	_, cap1, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:       "舰长一",
+		Avatar:      "asset:0123456789abcdef.png",
+		AccentColor: " #1A73E8 ",
+		Pinned:      true,
+		SortOrder:   10,
+		GroupTag:    " 核心组 ",
+		Archived:    false,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain 1 failed: %v", err)
+	}
+	if cap1.AccentColor != "#1A73E8" || !cap1.Pinned || cap1.SortOrder != 10 || cap1.GroupTag != "核心组" || cap1.Archived {
+		t.Fatalf("unexpected cap1 meta: %+v", cap1)
+	}
+
+	_, cap2, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:    "舰长二",
+		Avatar:   "asset:0123456789abcdef.png",
+		Archived: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain 2 failed: %v", err)
+	}
+
+	_, cap3, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:  "舰长三",
+		Avatar: "helm",
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain 3 failed: %v", err)
+	}
+
+	// 2. SidebarPrefs persistence, normalization, clone isolation, and camelCase JSON tags.
+	updatedSettings, err := st.UpdateSettings(func(s *AppSettings) {
+		s.SidebarPrefs = &SidebarViewPrefs{
+			Mode:                " GRID ",
+			Density:             "COMPACT",
+			SortBy:              "RECENT",
+			GroupBy:             "WORKSPACE",
+			WidthPx:             320,
+			CollapsedCaptainIds: []string{cap1.JamID, " ", cap1.JamID},
+			ArchivedOpen:        true,
+		}
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings SidebarPrefs failed: %v", err)
+	}
+	if updatedSettings.SidebarPrefs == nil ||
+		updatedSettings.SidebarPrefs.Mode != SidebarModeGrid ||
+		updatedSettings.SidebarPrefs.Density != SidebarDensityCompact ||
+		updatedSettings.SidebarPrefs.SortBy != CaptainSortRecent ||
+		updatedSettings.SidebarPrefs.GroupBy != CaptainGroupWorkspace ||
+		updatedSettings.SidebarPrefs.WidthPx != 320 ||
+		len(updatedSettings.SidebarPrefs.CollapsedCaptainIds) != 1 ||
+		updatedSettings.SidebarPrefs.CollapsedCaptainIds[0] != cap1.JamID ||
+		!updatedSettings.SidebarPrefs.ArchivedOpen {
+		t.Fatalf("unexpected normalized SidebarPrefs: %+v", updatedSettings.SidebarPrefs)
+	}
+	// Mutating returned slice must not affect store state.
+	updatedSettings.SidebarPrefs.Mode = "rail"
+	updatedSettings.SidebarPrefs.CollapsedCaptainIds[0] = "tampered"
+	if st.GetSettings().SidebarPrefs.Mode != SidebarModeGrid || st.GetSettings().SidebarPrefs.CollapsedCaptainIds[0] != cap1.JamID {
+		t.Fatalf("cloneSettings did not deep-clone SidebarPrefs")
+	}
+
+	rawSettings, err := json.Marshal(st.GetSettings())
+	if err != nil {
+		t.Fatalf("marshal settings failed: %v", err)
+	}
+	for _, needle := range []string{
+		`"sidebarPrefs":{`,
+		`"mode":"grid"`,
+		`"density":"compact"`,
+		`"sortBy":"recent"`,
+		`"groupBy":"workspace"`,
+		`"widthPx":320`,
+		`"collapsedCaptainIds":["` + cap1.JamID + `"]`,
+		`"archivedOpen":true`,
+	} {
+		if !strings.Contains(string(rawSettings), needle) {
+			t.Fatalf("settings JSON missing %s in: %s", needle, string(rawSettings))
+		}
+	}
+
+	// 3. ReorderCaptains: partial list, validation error rollback, and full persistence.
+	if _, err := st.ReorderCaptains(nil); err == nil {
+		t.Fatalf("expected error on empty ReorderCaptains")
+	}
+	if _, err := st.ReorderCaptains([]string{"cap_missing"}); err == nil {
+		t.Fatalf("expected error on missing captain id")
+	}
+	// Partial reorder [cap3, cap1] -> cap3=1, cap1=2, remaining cap2=3.
+	reordered, err := st.ReorderCaptains([]string{cap3.JamID, cap1.JamID, cap3.JamID})
+	if err != nil {
+		t.Fatalf("ReorderCaptains partial failed: %v", err)
+	}
+	if len(reordered) != 3 ||
+		reordered[0].JamID != cap3.JamID || reordered[0].SortOrder != 1 ||
+		reordered[1].JamID != cap1.JamID || reordered[1].SortOrder != 2 ||
+		reordered[2].JamID != cap2.JamID || reordered[2].SortOrder != 3 {
+		t.Fatalf("unexpected ReorderCaptains order: %+v", reordered)
+	}
+
+	// Reopen from disk to confirm all extended CaptainMeta, SidebarPrefs, and SortOrder persisted.
+	reopened, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	reloadedCaps := reopened.ListCaptains()
+	if len(reloadedCaps) != 3 ||
+		reloadedCaps[0].JamID != cap3.JamID || reloadedCaps[0].SortOrder != 1 ||
+		reloadedCaps[1].JamID != cap1.JamID || reloadedCaps[1].SortOrder != 2 || !reloadedCaps[1].Pinned || reloadedCaps[1].AccentColor != "#1A73E8" || reloadedCaps[1].GroupTag != "核心组" ||
+		reloadedCaps[2].JamID != cap2.JamID || reloadedCaps[2].SortOrder != 3 || !reloadedCaps[2].Archived {
+		t.Fatalf("reloaded captains mismatch: %+v", reloadedCaps)
+	}
+	if sp := reopened.GetSettings().SidebarPrefs; sp == nil || sp.Mode != SidebarModeGrid || !sp.ArchivedOpen {
+		t.Fatalf("reloaded SidebarPrefs mismatch: %+v", sp)
+	}
+
+	// 4. IsAvatarAssetReferenced checks shared references and removal.
+	if !reopened.IsAvatarAssetReferenced("0123456789abcdef.png") {
+		t.Fatalf("expected 0123456789abcdef.png referenced")
+	}
+	if !reopened.IsAvatarAssetReferenced("ASSET:0123456789ABCDEF.PNG") && !reopened.IsAvatarAssetReferenced("asset:0123456789ABCDEF.PNG") {
+		t.Fatalf("expected case-insensitive asset: prefix reference match")
+	}
+	if reopened.IsAvatarAssetReferenced("deadbeef00000000.png") {
+		t.Fatalf("unexpected reference for unreferenced asset")
+	}
+
+	// Changing cap1's avatar still keeps reference via cap2.
+	if _, ok := reopened.UpdateCaptain(cap1.JamID, func(c *CaptainMeta) {
+		c.Avatar = "compass"
+	}); !ok {
+		t.Fatalf("UpdateCaptain cap1 failed")
+	}
+	if !reopened.IsAvatarAssetReferenced("0123456789abcdef.png") {
+		t.Fatalf("expected reference still true while cap2 uses the asset")
+	}
+
+	// Deleting cap2 removes the last reference.
+	if found, err := reopened.DeleteJam(cap2.JamID); err != nil || !found {
+		t.Fatalf("DeleteJam cap2 failed: found=%v err=%v", found, err)
+	}
+	if reopened.IsAvatarAssetReferenced("0123456789abcdef.png") {
+		t.Fatalf("expected reference false after last referencing captain was deleted")
+	}
+}
+
+func TestWorktreeReviewHealAndDeleteJamCleanup(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	capJam, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "审查恢复船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain failed: %v", err)
+	}
+	coder1, _, err := st.CreateCrew(CreateCrewParams{CaptainID: capJam.ID, Title: "编码船员1", CrewRole: CrewRoleCoder})
+	if err != nil {
+		t.Fatalf("CreateCrew coder1 failed: %v", err)
+	}
+	coder2, _, err := st.CreateCrew(CreateCrewParams{CaptainID: capJam.ID, Title: "编码船员2", CrewRole: CrewRoleCoder})
+	if err != nil {
+		t.Fatalf("CreateCrew coder2 failed: %v", err)
+	}
+	reviewer1, _, err := st.CreateCrew(CreateCrewParams{
+		CaptainID: capJam.ID,
+		Title:     "独立审查员1",
+		CrewRole:  CrewRoleReviewer,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew reviewer1 failed: %v", err)
+	}
+	reviewer2, _, err := st.CreateCrew(CreateCrewParams{
+		CaptainID: capJam.ID,
+		Title:     "独立审查员2",
+		CrewRole:  CrewRoleReviewer,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew reviewer2 failed: %v", err)
+	}
+
+	if err := st.SaveWorktree(WorktreeRecord{
+		ID:        "wt_running",
+		JamID:     coder1.ID,
+		CaptainID: capJam.ID,
+		RepoRoot:  dir,
+		WtPath:    filepath.Join(dir, "wt_running"),
+		Branch:    "crew/running",
+		Status:    "active",
+	}); err != nil {
+		t.Fatalf("SaveWorktree wt_running failed: %v", err)
+	}
+	if err := st.SaveWorktree(WorktreeRecord{
+		ID:        "wt_passed",
+		JamID:     coder2.ID,
+		CaptainID: capJam.ID,
+		RepoRoot:  dir,
+		WtPath:    filepath.Join(dir, "wt_passed"),
+		Branch:    "crew/passed",
+		Status:    "active",
+	}); err != nil {
+		t.Fatalf("SaveWorktree wt_passed failed: %v", err)
+	}
+
+	if _, err := st.UpdateWorktreeReview("wt_running", WorktreeReviewRunning, reviewer1.ID, "审查中"); err != nil {
+		t.Fatalf("UpdateWorktreeReview wt_running failed: %v", err)
+	}
+	if _, err := st.UpdateWorktreeReview("wt_passed", WorktreeReviewPassed, reviewer2.ID, "已通过"); err != nil {
+		t.Fatalf("UpdateWorktreeReview wt_passed failed: %v", err)
+	}
+
+	// Deleting reviewer1 clears ReviewCrewID and resets WorktreeReviewRunning -> WorktreeReviewNone,
+	// while leaving unrelated WorktreeReviewPassed untouched.
+	delRes, err := st.DeleteJamDetailed(reviewer1.ID)
+	if err != nil || !delRes.Found {
+		t.Fatalf("DeleteJamDetailed reviewer1 failed: res=%+v err=%v", delRes, err)
+	}
+	if len(delRes.UpdatedWorktrees) != 1 || delRes.UpdatedWorktrees[0].ID != "wt_running" {
+		t.Fatalf("expected UpdatedWorktrees=[wt_running], got %+v", delRes.UpdatedWorktrees)
+	}
+	wtRunningAfterDel, ok := st.GetWorktree("wt_running")
+	if !ok {
+		t.Fatalf("expected wt_running to remain present after deleting independent reviewer")
+	}
+	if wtRunningAfterDel.ReviewStatus != WorktreeReviewNone || wtRunningAfterDel.ReviewCrewID != "" {
+		t.Fatalf("expected wt_running reset to none with empty ReviewCrewID, got %+v", wtRunningAfterDel)
+	}
+	wtPassedAfterDel, ok := st.GetWorktree("wt_passed")
+	if !ok || wtPassedAfterDel.ReviewStatus != WorktreeReviewPassed || wtPassedAfterDel.ReviewCrewID != reviewer2.ID {
+		t.Fatalf("expected unrelated wt_passed to remain passed with reviewer2, got %+v (ok=%v)", wtPassedAfterDel, ok)
+	}
+
+	// Re-mark wt_running as WorktreeReviewRunning before reopening the store to verify healOnStartupLocked.
+	if _, err := st.UpdateWorktreeReview("wt_running", WorktreeReviewRunning, reviewer2.ID, "重启前遗留 running"); err != nil {
+		t.Fatalf("UpdateWorktreeReview wt_running before reopen failed: %v", err)
+	}
+	reopened, err := New(dir)
+	if err != nil {
+		t.Fatalf("reopen New failed: %v", err)
+	}
+	wtHealed, ok := reopened.GetWorktree("wt_running")
+	if !ok {
+		t.Fatalf("expected wt_running present after reopen")
+	}
+	if wtHealed.ReviewStatus != WorktreeReviewNone || wtHealed.ReviewCrewID != "" {
+		t.Fatalf("expected healOnStartupLocked to reset running->none and clear ReviewCrewID, got %+v", wtHealed)
+	}
+	wtPassedHealed, ok := reopened.GetWorktree("wt_passed")
+	if !ok || wtPassedHealed.ReviewStatus != WorktreeReviewPassed || wtPassedHealed.ReviewCrewID != reviewer2.ID {
+		t.Fatalf("expected wt_passed intact after healOnStartupLocked, got %+v (ok=%v)", wtPassedHealed, ok)
+	}
+}

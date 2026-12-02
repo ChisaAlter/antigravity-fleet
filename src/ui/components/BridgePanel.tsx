@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type AskAnswer,
   type AskOption,
   type CaptainMeta,
   type CaptainTask,
   type DriveFileInfo,
+  type EventRecord,
   type Jam,
   type JamId,
   type PendingAsk,
@@ -16,7 +17,16 @@ import {
   type TaskStatus,
   type WorktreeRecord,
 } from '../../shared/protocol';
-import { bridge } from '../bridge';
+import { bridge, useJamEvents } from '../bridge';
+import {
+  AgentEmbedWidget,
+  GenerativeHtmlWidget,
+  GenerativeUiBlock,
+  type GenUiHostAction,
+  resolvePathAgainstBase,
+} from './GenerativeUI';
+import { Markdown } from './Markdown';
+import type { OpenUiHostAction } from './OpenUiAdapter';
 import {
   DotMatrix3x3,
   formatRelativeTime,
@@ -24,6 +34,8 @@ import {
   IconArchive,
   IconCheck,
   IconChevDown,
+  IconCode,
+  IconCopy,
   IconDiff,
   IconEdit,
   IconExternalLink,
@@ -40,7 +52,11 @@ import {
   LiveTimer,
 } from './Icons';
 
-export type BridgeTab = 'overview' | 'tasks' | 'drive';
+const LazyOpenUiBlock = React.lazy(() =>
+  import('./OpenUiAdapter').then((m) => ({ default: m.OpenUiBlock })),
+);
+
+export type BridgeTab = 'overview' | 'tasks' | 'drive' | 'artifacts';
 
 export interface BridgePanelProps {
   captain: CaptainMeta;
@@ -59,6 +75,8 @@ export interface BridgePanelProps {
   onSelectCrew: (crewJamId: JamId, openDiff?: boolean) => void;
   onOpenDispatchCrew: (defaultTaskId?: TaskId) => void;
   onRequestArchiveCrew: (crewJam: Jam) => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
 }
 
 const TASK_GROUPS: Array<{ status: TaskStatus; label: string }> = [
@@ -289,9 +307,9 @@ const PriorityGlyph: React.FC<{ priority: TaskPriority }> = ({ priority }) => {
    BridgePanel Root (Independent Floating Rounded White Card)
    ========================================================================== */
 
-export const BridgePanel: React.FC<BridgePanelProps> = ({
+const BridgePanelInner: React.FC<BridgePanelProps> = ({
   captain,
-  captainJam: _captainJam,
+  captainJam,
   crewList,
   tasks,
   asks,
@@ -306,11 +324,15 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({
   onSelectCrew,
   onOpenDispatchCrew,
   onRequestArchiveCrew,
+  onGenUiAction,
+  onPreviewImage,
 }) => {
   const [focusedTask, setFocusedTask] = useState<{ id: TaskId; seq: number } | null>(null);
-  const [driveOpenRequest, setDriveOpenRequest] = useState<{ path: string; seq: number } | null>(
-    null,
-  );
+  const [driveOpenRequest, setDriveOpenRequest] = useState<{
+    path: string;
+    seq: number;
+    mode?: 'preview' | 'edit';
+  } | null>(null);
   const [driveDirty, setDriveDirty] = useState(false);
   const [pendingTabSwitch, setPendingTabSwitch] = useState<BridgeTab | null>(null);
 
@@ -352,11 +374,57 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({
   );
 
   const handleJumpToDriveFile = useCallback(
-    (relPath: string) => {
-      setDriveOpenRequest({ path: relPath, seq: Date.now() });
+    (relPath: string, mode?: 'preview' | 'edit') => {
+      setDriveOpenRequest({ path: relPath, seq: Date.now(), mode });
       onTabChange('drive');
     },
     [onTabChange],
+  );
+
+  const handleBridgeGenUiAction = useCallback(
+    (action: GenUiHostAction) => {
+      if (onGenUiAction) {
+        onGenUiAction(action);
+        return;
+      }
+      if (action.type === 'open_bridge_tab') {
+        requestTabChange(action.tab);
+        return;
+      }
+      if (action.type === 'focus_crew') {
+        let targetId = action.crewId?.trim() || '';
+        if (!targetId && action.crewCode) {
+          const codeUpper = action.crewCode.trim().toUpperCase();
+          const matched = crewList.find((c) => c.code.toUpperCase() === codeUpper);
+          if (matched) targetId = matched.id;
+        }
+        if (targetId) onSelectCrew(targetId, Boolean(action.openDiff));
+        return;
+      }
+      if (action.type === 'open_file') {
+        const resolved =
+          resolvePathAgainstBase(action.path, captain.defaultWorkspacePath) ??
+          resolvePathAgainstBase(action.path, captain.driveDir) ??
+          action.path;
+        void bridge.openFileInHost(resolved);
+        return;
+      }
+      if (action.type === 'copy') {
+        void navigator.clipboard?.writeText(action.text);
+        return;
+      }
+      if (action.type === 'fill_prompt' || action.type === 'send_prompt') {
+        window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: action }));
+      }
+    },
+    [
+      onGenUiAction,
+      requestTabChange,
+      crewList,
+      onSelectCrew,
+      captain.defaultWorkspacePath,
+      captain.driveDir,
+    ],
   );
 
   const liveAsks = useMemo(
@@ -386,7 +454,9 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({
   );
 
   return (
-    <aside className={`capy-side-card bridge-panel ${isDrawer ? 'is-drawer' : ''}`}>
+    <aside
+      className={`capy-side-card bridge-panel ${isDrawer ? 'is-drawer' : ''} ${activeTab === 'artifacts' ? 'has-artifacts-active' : ''}`}
+    >
       {/* 44px Capy-style Flat Header Tab Row */}
       <header className="capy-side-header">
         <div className="capy-side-tabs" role="tablist" aria-label="舰桥面板">
@@ -448,6 +518,18 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({
               <span className="capy-tab-alert-dot" title="有未保存修改" />
             )}
           </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'artifacts'}
+            className={`capy-side-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
+            onClick={() => requestTabChange('artifacts')}
+            title="产物中心：查看本对话交互视图与报告文件"
+          >
+            <IconSparkles size={13} />
+            <span>产物</span>
+          </button>
         </div>
 
         <button
@@ -495,6 +577,7 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({
           <BridgeOverviewTab
             captainId={captain.jamId}
             captainAlias={captain.alias}
+            workspacePath={captain.defaultWorkspacePath}
             driveDir={captain.driveDir}
             liveAsks={liveAsks}
             tasks={tasks}
@@ -504,7 +587,9 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({
             onOpenDispatchCrew={onOpenDispatchCrew}
             onRequestArchiveCrew={onRequestArchiveCrew}
             onSwitchToTasks={handleJumpToTask}
-            onOpenDigest={() => handleJumpToDriveFile('DIGEST.md')}
+            onOpenDigest={(mode) => handleJumpToDriveFile('DIGEST.md', mode)}
+            onGenUiAction={handleBridgeGenUiAction}
+            onPreviewImage={onPreviewImage}
           />
         )}
 
@@ -525,12 +610,27 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({
             captain={captain}
             openRequest={driveOpenRequest}
             onDirtyChange={setDriveDirty}
+            onGenUiAction={handleBridgeGenUiAction}
+            onPreviewImage={onPreviewImage}
+          />
+        )}
+
+        {activeTab === 'artifacts' && (
+          <BridgeArtifactsTab
+            captain={captain}
+            captainJam={captainJam}
+            crewList={crewList}
+            onOpenDriveFile={(relPath, mode) => handleJumpToDriveFile(relPath, mode)}
+            onGenUiAction={handleBridgeGenUiAction}
+            onPreviewImage={onPreviewImage}
           />
         )}
       </div>
     </aside>
   );
 };
+
+export const BridgePanel = React.memo(BridgePanelInner);
 
 /* ==========================================================================
    Tab 1: 概览 — DIGEST 摘要 + 需要你 + 进行中 + 活跃船员
@@ -541,6 +641,7 @@ const OVERVIEW_TASK_LIMIT = 10;
 const BridgeOverviewTab: React.FC<{
   captainId: string;
   captainAlias: string;
+  workspacePath?: string;
   driveDir?: string;
   liveAsks: PendingAsk[];
   tasks: CaptainTask[];
@@ -550,10 +651,13 @@ const BridgeOverviewTab: React.FC<{
   onOpenDispatchCrew: (defaultTaskId?: TaskId) => void;
   onRequestArchiveCrew: (crewJam: Jam) => void;
   onSwitchToTasks: (taskId?: TaskId) => void;
-  onOpenDigest: () => void;
+  onOpenDigest: (mode?: 'preview' | 'edit') => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
 }> = ({
   captainId,
   captainAlias,
+  workspacePath,
   driveDir,
   liveAsks,
   tasks,
@@ -564,6 +668,8 @@ const BridgeOverviewTab: React.FC<{
   onRequestArchiveCrew,
   onSwitchToTasks,
   onOpenDigest,
+  onGenUiAction,
+  onPreviewImage,
 }) => {
   const [busyAskId, setBusyAskId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -571,6 +677,7 @@ const BridgeOverviewTab: React.FC<{
   const [clarifySelections, setClarifySelections] = useState<Record<string, string | null>>({});
   const [digestExcerpt, setDigestExcerpt] = useState<string>('');
   const [digestExpanded, setDigestExpanded] = useState(false);
+  const [digestShowSource, setDigestShowSource] = useState(false);
   const [digestFull, setDigestFull] = useState('');
   const [collapsed, setCollapsed] = useState<{
     needsYou: boolean;
@@ -692,28 +799,51 @@ const BridgeOverviewTab: React.FC<{
           <span className="capy-digest-title">简报 · DIGEST.md</span>
           <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
             {digestExcerpt && (
-              <button
-                type="button"
-                className="capy-rp-section-action"
-                onClick={() => setDigestExpanded((v) => !v)}
-              >
-                {digestExpanded ? '收起' : '展开'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="capy-rp-section-action"
+                  onClick={() => setDigestShowSource((v) => !v)}
+                  title={digestShowSource ? '切换到 Markdown 渲染视图' : '查看 Markdown 原文'}
+                >
+                  {digestShowSource ? '预览' : '源码'}
+                </button>
+                <button
+                  type="button"
+                  className="capy-rp-section-action"
+                  onClick={() => setDigestExpanded((v) => !v)}
+                >
+                  {digestExpanded ? '收起' : '展开'}
+                </button>
+              </>
             )}
             <button
               type="button"
               className="capy-rp-section-action"
               title="在 Drive 中查看或编辑 DIGEST.md"
-              onClick={onOpenDigest}
+              onClick={() => onOpenDigest('edit')}
             >
               编辑
             </button>
           </div>
         </div>
         {digestExcerpt ? (
-          <div className={`capy-digest-body ${digestExpanded ? 'is-expanded' : ''}`}>
-            {digestExpanded ? digestFull : digestExcerpt}
-          </div>
+          digestShowSource ? (
+            <pre className={`capy-digest-body capy-digest-source ${digestExpanded ? 'is-expanded' : ''}`}>
+              {digestExpanded ? digestFull : digestExcerpt}
+            </pre>
+          ) : (
+            <div className={`capy-digest-body capy-digest-md ${digestExpanded ? 'is-expanded' : ''}`}>
+              <Markdown
+                text={digestExpanded ? digestFull : digestExcerpt}
+                workspacePath={workspacePath}
+                driveDir={driveDir}
+                onGenUiAction={onGenUiAction}
+                onPreviewImage={onPreviewImage}
+                stateScopeKey={`digest:${captainId}`}
+              />
+            </div>
+          )
         ) : (
           <div className="capy-digest-empty">暂无阶段简报，可点击右上角在 Drive 中查看或编辑</div>
         )}
@@ -776,7 +906,16 @@ const BridgeOverviewTab: React.FC<{
                         {ask.kind === 'clarify' ? (
                           <div className="capy-rp-clarify-box">
                             {ask.description && (
-                              <div className="capy-rp-clarify-preview">{ask.description}</div>
+                              <div className="capy-rp-clarify-preview">
+                                <Markdown
+                                  text={ask.description}
+                                  workspacePath={workspacePath}
+                                  driveDir={driveDir}
+                                  onGenUiAction={onGenUiAction}
+                                  onPreviewImage={onPreviewImage}
+                                  stateScopeKey={`ask-rp:${ask.id}`}
+                                />
+                              </div>
                             )}
                             {ask.options && ask.options.length > 0 && (
                               <div className="capy-rp-clarify-opts">
@@ -1957,7 +2096,7 @@ type SkillFilterCategory = 'all' | SkillCategory;
 
 type PendingDriveNav =
   | { type: 'list' }
-  | { type: 'file'; path: string }
+  | { type: 'file'; path: string; mode?: 'preview' | 'edit' }
   | { type: 'view'; view: DriveSubView };
 
 const SKILL_CATEGORY_FILTERS: Array<{ id: SkillFilterCategory; label: string }> = [
@@ -1993,9 +2132,11 @@ function formatSkillSourceLabel(source: SkillCatalogItem['source']): string {
 
 const BridgeDriveTab: React.FC<{
   captain: CaptainMeta;
-  openRequest: { path: string; seq: number } | null;
+  openRequest: { path: string; seq: number; mode?: 'preview' | 'edit' } | null;
   onDirtyChange: (dirty: boolean) => void;
-}> = ({ captain, openRequest, onDirtyChange }) => {
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = ({ captain, openRequest, onDirtyChange, onGenUiAction, onPreviewImage }) => {
   const [driveView, setDriveView] = useState<DriveSubView>('files');
   const [files, setFiles] = useState<DriveFileInfo[]>([]);
   const [driveDir, setDriveDir] = useState<string>(captain.driveDir || '');
@@ -2004,6 +2145,7 @@ const BridgeDriveTab: React.FC<{
   const [content, setContent] = useState('');
   const [originalContent, setOriginalContent] = useState('');
   const [tsvMode, setTsvMode] = useState<'table' | 'source'>('table');
+  const [docMode, setDocMode] = useState<'preview' | 'edit'>('preview');
   const [loadingFile, setLoadingFile] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -2020,6 +2162,7 @@ const BridgeDriveTab: React.FC<{
   const [skillCategory, setSkillCategory] = useState<SkillFilterCategory>('all');
   const [activeSkill, setActiveSkill] = useState<SkillCatalogItem | null>(null);
   const [activeSkillContent, setActiveSkillContent] = useState('');
+  const [skillShowSource, setSkillShowSource] = useState(false);
   const [loadingSkillDoc, setLoadingSkillDoc] = useState(false);
   const [skillDocError, setSkillDocError] = useState<string | null>(null);
 
@@ -2030,6 +2173,9 @@ const BridgeDriveTab: React.FC<{
 
   const isDirty = selectedPath !== null && !loadError && content !== originalContent;
   const isTsvFile = Boolean(selectedPath && selectedPath.toLowerCase().endsWith('.tsv'));
+  const isMarkdownFile = Boolean(selectedPath && /\.(md|markdown|mdx)$/i.test(selectedPath));
+  const isHtmlFile = Boolean(selectedPath && /\.(html|htm)$/i.test(selectedPath));
+  const isPreviewableDoc = isMarkdownFile || isHtmlFile;
 
   useEffect(() => {
     selectedPathRef.current = selectedPath;
@@ -2118,6 +2264,7 @@ const BridgeDriveTab: React.FC<{
       setActiveSkill(item);
       setActiveSkillContent('');
       setSkillDocError(null);
+      setSkillShowSource(false);
       setLoadingSkillDoc(true);
       try {
         const res = await bridge.readSkill({
@@ -2150,10 +2297,13 @@ const BridgeDriveTab: React.FC<{
   );
 
   const openFileNow = useCallback(
-    async (relPath: string, opts?: { silentFeedback?: boolean }) => {
+    async (relPath: string, opts?: { silentFeedback?: boolean; mode?: 'preview' | 'edit' }) => {
       setDriveView('files');
       setSelectedPath(relPath);
-      setTsvMode(relPath.toLowerCase().endsWith('.tsv') ? 'table' : 'source');
+      const lower = relPath.toLowerCase();
+      setTsvMode(lower.endsWith('.tsv') ? 'table' : 'source');
+      const previewable = /\.(md|markdown|mdx|html|htm)$/i.test(lower);
+      setDocMode(previewable ? (opts?.mode ?? 'preview') : 'edit');
       setLoadingFile(true);
       setLoadError(null);
       setDiskUpdatedBanner(false);
@@ -2178,13 +2328,19 @@ const BridgeDriveTab: React.FC<{
   );
 
   const requestOpenFile = useCallback(
-    (relPath: string) => {
-      if (driveView === 'files' && selectedPath === relPath && !loadError) return;
-      if (isDirtyRef.current) {
-        setPendingNav({ type: 'file', path: relPath });
+    (relPath: string, mode?: 'preview' | 'edit') => {
+      if (driveView === 'files' && selectedPath === relPath && !loadError) {
+        if (mode) {
+          const previewable = /\.(md|markdown|mdx|html|htm)$/i.test(relPath);
+          setDocMode(previewable ? mode : 'edit');
+        }
         return;
       }
-      void openFileNow(relPath);
+      if (isDirtyRef.current) {
+        setPendingNav({ type: 'file', path: relPath, mode });
+        return;
+      }
+      void openFileNow(relPath, { mode });
     },
     [driveView, selectedPath, loadError, openFileNow],
   );
@@ -2237,7 +2393,7 @@ const BridgeDriveTab: React.FC<{
   // Honor external jump requests (e.g. Overview -> DIGEST.md)
   useEffect(() => {
     if (!openRequest) return;
-    requestOpenFile(openRequest.path);
+    requestOpenFile(openRequest.path, openRequest.mode);
   }, [openRequest, requestOpenFile]);
 
   // Real-time refresh on `drive_changed` push from backend / crew reports
@@ -2289,7 +2445,7 @@ const BridgeDriveTab: React.FC<{
       setLoadError(null);
       setDiskUpdatedBanner(false);
     } else if (action.type === 'file') {
-      void openFileNow(action.path);
+      void openFileNow(action.path, { mode: action.mode });
     } else if (action.type === 'view') {
       setSelectedPath(null);
       setContent('');
@@ -2469,7 +2625,16 @@ const BridgeDriveTab: React.FC<{
                   {tsvMode === 'table' ? '源码编辑' : '表格预览'}
                 </button>
               )}
-              {(!isTsvFile || tsvMode === 'source') && (
+              {isPreviewableDoc && !loadError && !loadingFile && (
+                <button
+                  type="button"
+                  className="capy-rp-mini-btn"
+                  onClick={() => setDocMode((m) => (m === 'preview' ? 'edit' : 'preview'))}
+                >
+                  {docMode === 'preview' ? '源码编辑' : '效果预览'}
+                </button>
+              )}
+              {((!isTsvFile && (!isPreviewableDoc || docMode === 'edit')) || tsvMode === 'source' || isDirty) && (
                 <button
                   type="button"
                   className="capy-rp-mini-btn primary"
@@ -2568,6 +2733,40 @@ const BridgeDriveTab: React.FC<{
                       )}
                     </tbody>
                   </table>
+                )}
+              </div>
+            ) : isMarkdownFile && docMode === 'preview' && !loadError ? (
+              <div className="capy-drive-preview-wrap">
+                {loadingFile ? (
+                  <div className="capy-rp-empty">读取中…</div>
+                ) : content.trim() ? (
+                  <Markdown
+                    text={content}
+                    workspacePath={captain.defaultWorkspacePath}
+                    driveDir={driveDir || captain.driveDir}
+                    onGenUiAction={onGenUiAction}
+                    onPreviewImage={onPreviewImage}
+                    stateScopeKey={`drive:${captain.jamId}:${selectedPath}`}
+                  />
+                ) : (
+                  <div className="capy-rp-empty">（该 Markdown 文档为空）</div>
+                )}
+              </div>
+            ) : isHtmlFile && docMode === 'preview' && !loadError ? (
+              <div className="capy-drive-preview-wrap is-html">
+                {loadingFile ? (
+                  <div className="capy-rp-empty">读取中…</div>
+                ) : content.trim() ? (
+                  <GenerativeHtmlWidget
+                    html={content}
+                    isClosed={true}
+                    title={selectedPath}
+                    onAction={onGenUiAction}
+                    stateScopeKey={`drive-html:${captain.jamId}:${selectedPath}`}
+                    defaultExpanded={true}
+                  />
+                ) : (
+                  <div className="capy-rp-empty">（该 HTML 文档为空）</div>
                 )}
               </div>
             ) : (
@@ -2733,6 +2932,13 @@ const BridgeDriveTab: React.FC<{
             </span>
             <button
               type="button"
+              className="capy-rp-mini-btn"
+              onClick={() => setSkillShowSource((v) => !v)}
+            >
+              {skillShowSource ? '效果预览' : '查看源码'}
+            </button>
+            <button
+              type="button"
               className="capy-rp-mini-btn primary"
               onClick={() => handleInsertSkillPrompt(activeSkill)}
             >
@@ -2768,10 +2974,21 @@ const BridgeDriveTab: React.FC<{
             <div className="error-banner">{skillDocError}</div>
           ) : loadingSkillDoc ? (
             <div className="capy-rp-empty">正在读取技能说明…</div>
-          ) : (
+          ) : skillShowSource ? (
             <pre className="capy-skill-preview-body">
               {activeSkillContent || '（该技能文件为空）'}
             </pre>
+          ) : (
+            <div className="capy-drive-preview-wrap">
+              <Markdown
+                text={activeSkillContent || '（该技能文件为空）'}
+                workspacePath={captain.defaultWorkspacePath}
+                driveDir={driveDir || captain.driveDir}
+                onGenUiAction={onGenUiAction}
+                onPreviewImage={onPreviewImage}
+                stateScopeKey={`skill:${activeSkill.source}:${activeSkill.name}`}
+              />
+            </div>
           )}
         </div>
       ) : (
@@ -2885,3 +3102,695 @@ function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   return `${(n / 1024).toFixed(1)} KB`;
 }
+
+/* ==========================================================================
+   Tab 4: 产物中心 (Artifacts Center) — OpenUI / GenUI / Widget / Embed / Reports
+   ========================================================================== */
+
+type ArtifactKind = 'openui' | 'ui' | 'widget' | 'embed' | 'drive-html' | 'drive-md';
+type ArtifactFilter = 'all' | 'views' | 'reports';
+
+interface ArtifactEntry {
+  id: string;
+  kind: ArtifactKind;
+  kindLabel: string;
+  category: 'views' | 'reports';
+  title: string;
+  sourceLabel: string;
+  timestampMs: number;
+  code?: string;
+  embedSrc?: string;
+  drivePath?: string;
+}
+
+const ARTIFACT_FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/;
+const ARTIFACT_EMBED_RE =
+  /^\s*<agent-embed\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>(?:\s*<\/agent-embed>)?\s*$/i;
+
+function deriveArtifactTitle(kind: ArtifactKind, code: string, fallbackSrc?: string): string {
+  if (kind === 'openui') {
+    const match =
+      /\bCard\s*\(\s*"([^"\n]{1,64})"/.exec(code) ??
+      /\bHeader\s*\(\s*"([^"\n]{1,64})"/.exec(code);
+    if (match?.[1]?.trim()) return match[1].trim();
+    return 'OpenUI 交互视图';
+  }
+  if (kind === 'ui') {
+    const match = /"title"\s*:\s*"([^"\n]{1,64})"/.exec(code);
+    if (match?.[1]?.trim()) return match[1].trim();
+    return '结构化交互卡';
+  }
+  if (kind === 'widget') {
+    const match =
+      /<title>([^<\n]{1,64})<\/title>/i.exec(code) ??
+      /<h[12][^>]*>([^<\n]{1,64})<\/h[12]>/i.exec(code);
+    if (match?.[1]?.trim()) return match[1].trim();
+    return 'HTML 交互组件';
+  }
+  if (kind === 'embed' && fallbackSrc) {
+    return fallbackSrc.split(/[\\/]/).filter(Boolean).pop() || fallbackSrc;
+  }
+  return '产物视图';
+}
+
+function extractArtifactsFromEvents(
+  events: EventRecord[],
+  jamId: JamId,
+  sourceLabel: string,
+): ArtifactEntry[] {
+  const results: ArtifactEntry[] = [];
+  for (const ev of events) {
+    if (ev.type !== 'assistant') continue;
+    const payload = ev.payload as
+      | { blocks?: Array<{ type?: string; text?: string }> }
+      | undefined;
+    if (!Array.isArray(payload?.blocks)) continue;
+    const tsMs = typeof ev.ts === 'number' && Number.isFinite(ev.ts) ? ev.ts : ev.seq;
+    let cardIdx = 0;
+
+    for (const blk of payload.blocks) {
+      if (blk?.type !== 'text' || !blk.text) continue;
+      const lines = blk.text.replace(/\r\n?/g, '\n').split('\n');
+      let i = 0;
+      while (i < lines.length) {
+        const line = lines[i];
+        const openMatch = ARTIFACT_FENCE_OPEN_RE.exec(line);
+        if (openMatch) {
+          const fence = openMatch[1];
+          const fenceChar = fence[0];
+          const fenceLen = fence.length;
+          const langLower = (openMatch[2] || '').toLowerCase();
+          const codeLines: string[] = [];
+          i++;
+          while (i < lines.length) {
+            const trimmed = lines[i].trim();
+            if (
+              trimmed.length >= fenceLen &&
+              trimmed[0] === fenceChar &&
+              new RegExp(`^${fenceChar}{${fenceLen},}$`).test(trimmed)
+            ) {
+              i++;
+              break;
+            }
+            codeLines.push(lines[i]);
+            i++;
+          }
+          const body = codeLines.join('\n').trim();
+          if (!body) continue;
+
+          let kind: ArtifactKind | null = null;
+          let kindLabel = '';
+          if (langLower === 'openui' || langLower === 'openui-lang') {
+            kind = 'openui';
+            kindLabel = 'OpenUI';
+          } else if (langLower === 'ui' || langLower === 'genui') {
+            kind = 'ui';
+            kindLabel = 'GenUI';
+          } else if (
+            langLower === 'widget' ||
+            langLower === 'html-widget' ||
+            langLower === 'ui-html'
+          ) {
+            kind = 'widget';
+            kindLabel = 'HTML';
+          }
+          if (kind) {
+            results.push({
+              id: `conv:${jamId}:${ev.seq}:${cardIdx++}`,
+              kind,
+              kindLabel,
+              category: 'views',
+              title: deriveArtifactTitle(kind, body),
+              sourceLabel,
+              timestampMs: tsMs + cardIdx * 0.001,
+              code: body,
+            });
+          }
+          continue;
+        }
+
+        const embedMatch = ARTIFACT_EMBED_RE.exec(line);
+        const embedSrc = (embedMatch?.[1] || embedMatch?.[2] || '').trim();
+        if (embedSrc) {
+          results.push({
+            id: `conv:${jamId}:${ev.seq}:${cardIdx++}`,
+            kind: 'embed',
+            kindLabel: 'Embed',
+            category: 'views',
+            title: deriveArtifactTitle('embed', '', embedSrc),
+            sourceLabel,
+            timestampMs: tsMs + cardIdx * 0.001,
+            embedSrc,
+          });
+        }
+        i++;
+      }
+    }
+  }
+  return results;
+}
+
+function downloadArtifactText(filename: string, content: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function sanitizeArtifactFilename(name: string, ext: string): string {
+  const base = name.replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-').trim() || 'artifact';
+  return base.toLowerCase().endsWith(ext) ? base : `${base}${ext}`;
+}
+
+const BridgeArtifactsTab: React.FC<{
+  captain: CaptainMeta;
+  captainJam: Jam;
+  crewList: Jam[];
+  onOpenDriveFile: (relPath: string, mode?: 'preview' | 'edit') => void;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = ({
+  captain,
+  captainJam,
+  crewList,
+  onOpenDriveFile,
+  onGenUiAction,
+  onPreviewImage,
+}) => {
+  const captainEvents = useJamEvents(captainJam.id);
+  const [crewEventsMap, setCrewEventsMap] = useState<Record<JamId, EventRecord[]>>({});
+  const [reportFiles, setReportFiles] = useState<DriveFileInfo[]>([]);
+  const [driveContents, setDriveContents] = useState<
+    Record<string, { content?: string; loading?: boolean; error?: string }>
+  >({});
+  const [loadingReports, setLoadingReports] = useState(false);
+  const [filterKind, setFilterKind] = useState<ArtifactFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const activeCaptainIdRef = useRef(captain.jamId);
+  const driveInflightRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const loadReports = useCallback(async () => {
+    setLoadingReports(true);
+    try {
+      const res = await bridge.listDriveFiles(captain.jamId);
+      const filtered = (res.files ?? []).filter((f) => {
+        if (f.isDir) return false;
+        const norm = f.path.replace(/\\/g, '/').toLowerCase();
+        const inReports = f.category === 'reports' || norm.startsWith('reports/');
+        return inReports && /\.(html|htm|md|markdown)$/i.test(norm);
+      });
+      setReportFiles(filtered);
+    } catch {
+      setReportFiles([]);
+    } finally {
+      setLoadingReports(false);
+    }
+  }, [captain.jamId]);
+
+  const crewSig = useMemo(
+    () =>
+      crewList
+        .filter((c) => c.status !== 'archived')
+        .map((c) => `${c.id}:${c.updatedAt}`)
+        .join('\n'),
+    [crewList],
+  );
+
+  const loadCrewEvents = useCallback(async () => {
+    const targets = crewList.filter((c) => c.status !== 'archived').slice(0, 24);
+    if (targets.length === 0) {
+      setCrewEventsMap({});
+      return;
+    }
+    const entries = await Promise.all(
+      targets.map(async (crew) => {
+        try {
+          const evs = await bridge.getJamEvents(crew.id);
+          return [crew.id, evs ?? []] as const;
+        } catch {
+          return [crew.id, [] as EventRecord[]] as const;
+        }
+      }),
+    );
+    const next: Record<JamId, EventRecord[]> = {};
+    for (const [id, evs] of entries) {
+      next[id] = evs;
+    }
+    setCrewEventsMap(next);
+  }, [crewList]);
+
+  useEffect(() => {
+    activeCaptainIdRef.current = captain.jamId;
+    driveInflightRef.current.clear();
+    setSelectedId(null);
+    setDriveContents({});
+    setViewMode('preview');
+    void loadReports();
+  }, [captain.jamId, loadReports]);
+
+  useEffect(() => {
+    void loadCrewEvents();
+  }, [crewSig, loadCrewEvents]);
+
+  useEffect(() => {
+    return bridge.onDriveChanged((info) => {
+      if (info.captainId !== captain.jamId) return;
+      void loadReports();
+      const norm = normalizeDrivePath(info.path);
+      if (!norm) {
+        driveInflightRef.current.clear();
+        setDriveContents({});
+      } else {
+        driveInflightRef.current.delete(norm);
+        setDriveContents((prev) => {
+          if (!prev[norm]) return prev;
+          const next = { ...prev };
+          delete next[norm];
+          return next;
+        });
+      }
+    });
+  }, [captain.jamId, loadReports]);
+
+  const allArtifacts = useMemo(() => {
+    const list: ArtifactEntry[] = [];
+    list.push(...extractArtifactsFromEvents(captainEvents, captainJam.id, captain.alias || '船长'));
+    for (const crew of crewList) {
+      if (crew.status === 'archived') continue;
+      const evs = crewEventsMap[crew.id];
+      if (!evs || evs.length === 0) continue;
+      list.push(...extractArtifactsFromEvents(evs, crew.id, crew.code));
+    }
+    for (const file of reportFiles) {
+      const norm = file.path.replace(/\\/g, '/');
+      const isHtml = /\.(html|htm)$/i.test(norm);
+      list.push({
+        id: `drive:${norm}`,
+        kind: isHtml ? 'drive-html' : 'drive-md',
+        kindLabel: isHtml ? 'HTML 报告' : 'MD 报告',
+        category: 'reports',
+        title: norm.replace(/^reports\//i, ''),
+        sourceLabel: 'Drive',
+        timestampMs: Date.parse(file.updatedAt) || 0,
+        drivePath: norm,
+      });
+    }
+    return list.sort((a, b) => b.timestampMs - a.timestampMs);
+  }, [captainEvents, captainJam.id, captain.alias, crewList, crewEventsMap, reportFiles]);
+
+  const filteredArtifacts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allArtifacts.filter((item) => {
+      if (filterKind !== 'all' && item.category !== filterKind) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.sourceLabel.toLowerCase().includes(q) ||
+        item.kindLabel.toLowerCase().includes(q) ||
+        (item.drivePath ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [allArtifacts, filterKind, searchQuery]);
+
+  const activeArtifact = useMemo(() => {
+    if (filteredArtifacts.length === 0) return null;
+    if (selectedId) {
+      const found = filteredArtifacts.find((a) => a.id === selectedId);
+      if (found) return found;
+    }
+    return filteredArtifacts[0];
+  }, [filteredArtifacts, selectedId]);
+
+  useEffect(() => {
+    const path = activeArtifact?.drivePath;
+    if (!path) return;
+    const cur = driveContents[path];
+    if (cur && (cur.loading || cur.content !== undefined || cur.error)) return;
+    if (driveInflightRef.current.has(path)) return;
+    const reqCaptainId = captain.jamId;
+    driveInflightRef.current.add(path);
+    setDriveContents((prev) => ({ ...prev, [path]: { loading: true } }));
+    void bridge
+      .readDriveFile(reqCaptainId, path)
+      .then((res) => {
+        driveInflightRef.current.delete(path);
+        if (!mountedRef.current || activeCaptainIdRef.current !== reqCaptainId) return;
+        setDriveContents((prev) => ({ ...prev, [path]: { content: res.content ?? '' } }));
+      })
+      .catch((err) => {
+        driveInflightRef.current.delete(path);
+        if (!mountedRef.current || activeCaptainIdRef.current !== reqCaptainId) return;
+        setDriveContents((prev) => ({
+          ...prev,
+          [path]: { error: err instanceof Error ? err.message : String(err) },
+        }));
+      });
+  }, [activeArtifact?.drivePath, captain.jamId, driveContents]);
+
+  const handleOpenUiBridgeAction = useCallback(
+    (act: OpenUiHostAction) => {
+      if (!onGenUiAction) return;
+      if (act.type === 'fill_prompt') {
+        onGenUiAction({
+          type: 'fill_prompt',
+          text: act.text,
+          source: act.formName || act.sourceActionType,
+          context: act.context,
+        });
+      } else if (act.type === 'propose_send') {
+        onGenUiAction({
+          type: 'send_prompt',
+          text: act.text,
+          requireConfirm: true,
+          source: act.formName || act.sourceActionType,
+          context: act.context,
+        });
+      } else if (act.type === 'copy') {
+        onGenUiAction({ type: 'copy', text: act.text });
+      }
+    },
+    [onGenUiAction],
+  );
+
+  const activeSourceText = useMemo(() => {
+    if (!activeArtifact) return '';
+    if (activeArtifact.drivePath) {
+      return driveContents[activeArtifact.drivePath]?.content ?? '';
+    }
+    return activeArtifact.code ?? (activeArtifact.embedSrc ? `<agent-embed src="${activeArtifact.embedSrc}" />` : '');
+  }, [activeArtifact, driveContents]);
+
+  const handleCopyArtifact = () => {
+    if (!activeArtifact || !activeSourceText) return;
+    void navigator.clipboard?.writeText(activeSourceText).then(() => {
+      setCopiedId(activeArtifact.id);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId(null);
+        copyTimerRef.current = null;
+      }, 1600);
+    });
+  };
+
+  const handleExportArtifact = () => {
+    if (!activeArtifact || !activeSourceText) return;
+    if (activeArtifact.kind === 'widget' || activeArtifact.kind === 'drive-html') {
+      downloadArtifactText(
+        sanitizeArtifactFilename(activeArtifact.title, '.html'),
+        activeSourceText,
+        'text/html;charset=utf-8',
+      );
+    } else if (activeArtifact.kind === 'drive-md') {
+      downloadArtifactText(
+        sanitizeArtifactFilename(activeArtifact.title, '.md'),
+        activeSourceText,
+        'text/markdown;charset=utf-8',
+      );
+    } else if (activeArtifact.kind === 'ui') {
+      downloadArtifactText(
+        sanitizeArtifactFilename(activeArtifact.title, '.json'),
+        activeSourceText,
+        'application/json;charset=utf-8',
+      );
+    } else {
+      downloadArtifactText(
+        sanitizeArtifactFilename(activeArtifact.title, '.txt'),
+        activeSourceText,
+        'text/plain;charset=utf-8',
+      );
+    }
+  };
+
+  const viewsCount = useMemo(
+    () => allArtifacts.filter((a) => a.category === 'views').length,
+    [allArtifacts],
+  );
+  const reportsCount = useMemo(
+    () => allArtifacts.filter((a) => a.category === 'reports').length,
+    [allArtifacts],
+  );
+
+  const driveLoadState = activeArtifact?.drivePath
+    ? driveContents[activeArtifact.drivePath]
+    : undefined;
+
+  return (
+    <div className="capy-artifacts-root">
+      {/* Top filter + search + refresh bar */}
+      <div className="capy-artifacts-toolbar">
+        <div className="capy-artifacts-filters" role="tablist" aria-label="产物分类">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterKind === 'all'}
+            className={`capy-filter-chip ${filterKind === 'all' ? 'active' : ''}`}
+            onClick={() => setFilterKind('all')}
+          >
+            全部 ({allArtifacts.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterKind === 'views'}
+            className={`capy-filter-chip ${filterKind === 'views' ? 'active' : ''}`}
+            onClick={() => setFilterKind('views')}
+          >
+            交互视图 ({viewsCount})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterKind === 'reports'}
+            className={`capy-filter-chip ${filterKind === 'reports' ? 'active' : ''}`}
+            onClick={() => setFilterKind('reports')}
+          >
+            报告 ({reportsCount})
+          </button>
+        </div>
+
+        <div className="capy-artifacts-search">
+          <IconSearch size={12} />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="筛选产物…"
+            aria-label="筛选产物"
+          />
+        </div>
+
+        <button
+          type="button"
+          className="capy-sidebar-icon-btn"
+          title="刷新产物与报告"
+          disabled={loadingReports}
+          onClick={() => {
+            void loadReports();
+            void loadCrewEvents();
+          }}
+        >
+          <IconRefresh size={12.5} />
+        </button>
+      </div>
+
+      {filteredArtifacts.length === 0 ? (
+        <div className="capy-rp-empty" style={{ marginTop: 18 }}>
+          {allArtifacts.length === 0
+            ? '当前对话尚无交互视图（OpenUI / GenUI / HTML 挂件）或 Drive reports/* 报告文件。'
+            : '没有匹配当前筛选条件的产物。'}
+        </div>
+      ) : (
+        <div className="capy-artifacts-layout">
+          {/* Left list */}
+          <div className="capy-artifacts-list" role="listbox" aria-label="产物列表">
+            {filteredArtifacts.map((item) => {
+              const isSelected = activeArtifact?.id === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`capy-artifact-item ${isSelected ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedId(item.id);
+                    setViewMode('preview');
+                  }}
+                >
+                  <div className="capy-artifact-item-top">
+                    <span className={`capy-artifact-kind-tag is-${item.kind}`}>
+                      {item.kindLabel}
+                    </span>
+                    <span className="capy-artifact-source">{item.sourceLabel}</span>
+                  </div>
+                  <div className="capy-artifact-item-title" title={item.title}>
+                    {item.title}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right full-height live preview */}
+          {activeArtifact && (
+            <div className="capy-artifacts-preview">
+              <div className="capy-artifacts-preview-head">
+                <div className="capy-artifacts-preview-title-wrap">
+                  <span className={`capy-artifact-kind-tag is-${activeArtifact.kind}`}>
+                    {activeArtifact.kindLabel}
+                  </span>
+                  <span className="capy-artifacts-preview-title" title={activeArtifact.title}>
+                    {activeArtifact.title}
+                  </span>
+                </div>
+                <div className="capy-artifacts-preview-actions">
+                  <button
+                    type="button"
+                    className={`capy-rp-mini-btn ${viewMode === 'source' ? 'primary' : ''}`}
+                    onClick={() => setViewMode((m) => (m === 'preview' ? 'source' : 'preview'))}
+                    title={viewMode === 'preview' ? '查看源码' : '切换实时预览'}
+                  >
+                    <IconCode size={11} />
+                    <span>{viewMode === 'preview' ? '源码' : '预览'}</span>
+                  </button>
+                  {activeSourceText && (
+                    <>
+                      <button
+                        type="button"
+                        className="capy-rp-mini-btn"
+                        onClick={handleCopyArtifact}
+                        title="复制产物源码"
+                      >
+                        {copiedId === activeArtifact.id ? (
+                          <IconCheck size={11} />
+                        ) : (
+                          <IconCopy size={11} />
+                        )}
+                        <span>{copiedId === activeArtifact.id ? '已复制' : '复制'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="capy-rp-mini-btn"
+                        onClick={handleExportArtifact}
+                        title="导出到本地文件"
+                      >
+                        <span>导出</span>
+                      </button>
+                    </>
+                  )}
+                  {activeArtifact.drivePath && (
+                    <button
+                      type="button"
+                      className="capy-rp-mini-btn"
+                      onClick={() => onOpenDriveFile(activeArtifact.drivePath!, 'edit')}
+                      title="在 Drive 中编辑原文件"
+                    >
+                      <IconEdit size={11} />
+                      <span>编辑</span>
+                    </button>
+                  )}
+                  {activeArtifact.embedSrc && (
+                    <button
+                      type="button"
+                      className="capy-rp-mini-btn"
+                      onClick={() =>
+                        onGenUiAction?.({ type: 'open_file', path: activeArtifact.embedSrc! })
+                      }
+                      title="在主机编辑器打开源 HTML"
+                    >
+                      <IconExternalLink size={11} />
+                      <span>打开</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="capy-artifacts-stage">
+                {driveLoadState?.loading ? (
+                  <div className="capy-rp-empty">正在加载报告内容…</div>
+                ) : driveLoadState?.error ? (
+                  <div className="error-banner">{driveLoadState.error}</div>
+                ) : viewMode === 'source' ? (
+                  <pre className="capy-skill-preview-body">
+                    {activeSourceText || '（无源码内容）'}
+                  </pre>
+                ) : activeArtifact.kind === 'openui' ? (
+                  <Suspense fallback={<div className="capy-rp-empty">正在加载 OpenUI 视图…</div>}>
+                    <LazyOpenUiBlock
+                      response={activeArtifact.code ?? ''}
+                      isStreaming={false}
+                      onAction={handleOpenUiBridgeAction}
+                    />
+                  </Suspense>
+                ) : activeArtifact.kind === 'ui' ? (
+                  <GenerativeUiBlock
+                    raw={activeArtifact.code ?? ''}
+                    isClosed={true}
+                    onAction={onGenUiAction}
+                    stateScopeKey={`artifact:${activeArtifact.id}`}
+                  />
+                ) : activeArtifact.kind === 'widget' ? (
+                  <GenerativeHtmlWidget
+                    html={activeArtifact.code ?? ''}
+                    isClosed={true}
+                    title={activeArtifact.title}
+                    onAction={onGenUiAction}
+                    stateScopeKey={`artifact:${activeArtifact.id}`}
+                    defaultExpanded={true}
+                  />
+                ) : activeArtifact.kind === 'embed' ? (
+                  <AgentEmbedWidget
+                    src={activeArtifact.embedSrc ?? ''}
+                    workspacePath={captain.defaultWorkspacePath}
+                    driveDir={captain.driveDir}
+                    onAction={onGenUiAction}
+                    stateScopeKey={`artifact:${activeArtifact.id}`}
+                    defaultExpanded={true}
+                  />
+                ) : activeArtifact.kind === 'drive-html' ? (
+                  <GenerativeHtmlWidget
+                    html={activeSourceText}
+                    isClosed={true}
+                    title={activeArtifact.title}
+                    onAction={onGenUiAction}
+                    stateScopeKey={`artifact-drive:${activeArtifact.drivePath}`}
+                    defaultExpanded={true}
+                  />
+                ) : (
+                  <div className="capy-artifacts-md-wrap">
+                    <Markdown
+                      text={activeSourceText}
+                      workspacePath={captain.defaultWorkspacePath}
+                      driveDir={captain.driveDir}
+                      onGenUiAction={onGenUiAction}
+                      onPreviewImage={onPreviewImage}
+                      stateScopeKey={`artifact-drive:${activeArtifact.drivePath}`}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

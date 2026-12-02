@@ -17,6 +17,9 @@
     "baseUrl": ".",
     "paths": {
       "@deepseek-ai/cordis": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/vendor/cordis/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-agent": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/packages/core/agent/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-llm": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/packages/llm/llm/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-subagent": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/packages/subagent/subagent/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-typert-protocol": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/packages/typert/protocol/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-tools": ["C:/AI/Deepseek-Harness-Desktop/vendor/deepseek-harness/packages/core/tools/lib/types/index.d.ts"]
     }
