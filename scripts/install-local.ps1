@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BuildScript = Join-Path $PSScriptRoot 'build-desktop.ps1'
 $SourceExe = Join-Path $RepoRoot 'dist\captain-desktop.exe'
+$SourcePiHostDir = Join-Path $RepoRoot 'dist\pi-host'
 $SourceIconPng = Join-Path $RepoRoot 'desktop\cmd\captain-desktop\assets\icon.png'
 
 if (-not $SkipBuild) {
@@ -29,11 +30,22 @@ if (-not (Test-Path -LiteralPath $SourceIconPng)) {
 
 $ResolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $TargetExe = Join-Path $ResolvedInstallDir 'captain-desktop.exe'
+$TargetPiHostDir = Join-Path $ResolvedInstallDir 'pi-host'
 $TargetIco = Join-Path $ResolvedInstallDir 'app.ico'
 
 Write-Host "[2/4] Installing binaries and assets to $ResolvedInstallDir..."
 New-Item -ItemType Directory -Path $ResolvedInstallDir -Force | Out-Null
 Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
+
+$installedPiHostBundle = $null
+$SourcePiHostBundle = Join-Path $SourcePiHostDir 'pi-host.bundle.mjs'
+if (Test-Path -LiteralPath $SourcePiHostBundle -PathType Leaf) {
+    New-Item -ItemType Directory -Path $TargetPiHostDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $SourcePiHostDir -File -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $TargetPiHostDir $_.Name) -Force
+    }
+    $installedPiHostBundle = Join-Path $TargetPiHostDir 'pi-host.bundle.mjs'
+}
 
 # Wrap the 256x256 PNG asset into a standard Vista+ PNG-in-ICO container (6B ICONDIR + 16B ICONDIRENTRY + raw PNG).
 $pngBytes = [System.IO.File]::ReadAllBytes($SourceIconPng)
@@ -108,6 +120,9 @@ if (-not $NoStartMenuShortcut) {
 Write-Host '[4/4] Install completed:'
 Write-Host "  Executable : $TargetExe"
 Write-Host "  App Icon   : $TargetIco"
+if ($installedPiHostBundle) {
+    Write-Host "  Pi Host    : $installedPiHostBundle"
+}
 foreach ($lnk in $createdShortcuts) {
     Write-Host "  Shortcut   : $lnk"
 }
