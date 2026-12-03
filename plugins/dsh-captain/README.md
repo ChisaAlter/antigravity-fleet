@@ -65,10 +65,11 @@ hostprobe \
 
 ## Local model probe
 
-`overlay/magpie.patch.yml` mirrors the local Magpie model route without storing
-any credential value. For a local proof, hostprobe can copy the single
-`MAGPIE_GATEWAY_KEY` reference from the Desktop Harness credential store into
-its owned temporary `DSH_HOME`; the copied secret is never printed and is
+Copy `overlay/magpie.patch.example.yml` to `overlay/magpie.patch.yml` (git-ignored)
+and replace `example-provider/your-model-id` with your local gateway model route;
+the file stores no credential value. For a local proof, hostprobe can copy the
+single `MAGPIE_GATEWAY_KEY` reference from the Desktop Harness credential store
+into its owned temporary `DSH_HOME`; the copied secret is never printed and is
 removed with that home:
 
 ```sh
@@ -83,7 +84,7 @@ hostprobe \
 Verified result:
 
 ```text
-hostprobe: rpc session/modelCatalog ok default=magpie/https-gogo-aiqingxiang-xyz-v1/claude-opus-5-5 routable=1 magpie_models=1 failures=0
+hostprobe: rpc session/modelCatalog ok default=magpie/<provider>/<model-id> routable=1 magpie_models=1 failures=0
 hostprobe: rpc session/prompt accepted model_probe=true
 hostprobe: model probe ok session_id=session-b3e46ead-... wait_reason=idle assistant_text="ok"
 hostprobe: cleanup dsh_home=removed

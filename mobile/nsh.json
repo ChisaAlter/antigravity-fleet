@@ -1,0 +1,39 @@
+{
+  "name": "Whitehole Mobile",
+  "id": "com.agycaptain.mobile",
+  "version": "1.0.0",
+  "build": 1,
+  "icon": "assets/icon.png",
+  "schemes": ["agycap"],
+  "capabilities": {
+    "windows": true,
+    "network": {
+      "hosts": ["*"]
+    },
+    "clipboard": true,
+    "picker": true,
+    "notifications": true,
+    "statusBar": true,
+    "application": true,
+    "openUrl": {
+      "schemes": ["https", "http"]
+    },
+    "host": ["rpc"]
+  },
+  "appearance": "system",
+  "theme": "theme.json",
+  "tailwind": {
+    "radius": {
+      "card": 16
+    }
+  },
+  "dependencies": {
+    "captain-mobile-native": {
+      "path": "ext/captain-mobile-native"
+    },
+    "nsh-extra": {
+      "version": "^0.8.0",
+      "features": ["camera", "push"]
+    }
+  }
+}

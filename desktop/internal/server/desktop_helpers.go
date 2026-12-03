@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"agy-captain-desktop/internal/acp"
+	"agy-captain-desktop/internal/remote"
 	"agy-captain-desktop/internal/store"
 )
 
@@ -278,15 +280,65 @@ func isPathInside(root, target string) bool {
 	return true
 }
 
+func isInsideDirTree(dirPath, rawTarget string) bool {
+	trimmedDir := strings.TrimSpace(dirPath)
+	trimmedTarget := strings.TrimSpace(rawTarget)
+	if trimmedDir == "" || trimmedTarget == "" {
+		return false
+	}
+	absDir, err := filepath.Abs(trimmedDir)
+	if err != nil {
+		absDir = filepath.Clean(trimmedDir)
+	} else {
+		absDir = filepath.Clean(absDir)
+	}
+	absTarget, err := filepath.Abs(trimmedTarget)
+	if err != nil {
+		absTarget = filepath.Clean(trimmedTarget)
+	} else {
+		absTarget = filepath.Clean(absTarget)
+	}
+	if isPathInside(absDir, absTarget) {
+		return true
+	}
+
+	realDir := absDir
+	if r, rErr := filepath.EvalSymlinks(absDir); rErr == nil {
+		realDir = filepath.Clean(r)
+	}
+	if realTarget, rErr := filepath.EvalSymlinks(absTarget); rErr == nil {
+		if isPathInside(realDir, filepath.Clean(realTarget)) || isPathInside(absDir, filepath.Clean(realTarget)) {
+			return true
+		}
+	} else if parentReal, pErr := filepath.EvalSymlinks(filepath.Dir(absTarget)); pErr == nil {
+		candidate := filepath.Join(filepath.Clean(parentReal), filepath.Base(absTarget))
+		if isPathInside(realDir, candidate) || isPathInside(absDir, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInsideRemoteSecretsDir(st *store.Store, rawTarget string) bool {
+	if st == nil {
+		return false
+	}
+	return isInsideDirTree(remote.SecretsDir(st.DataDir()), rawTarget)
+}
+
+func isInsideStoreDataDir(st *store.Store, rawTarget string) bool {
+	if st == nil {
+		return false
+	}
+	return isInsideDirTree(st.DataDir(), rawTarget)
+}
+
 func collectAllowedPreviewRoots(st *store.Store) ([]string, []string) {
 	var candidates []string
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		candidates = append(candidates, filepath.Join(home, ".gemini", "antigravity", "brain"))
 	}
 	if st != nil {
-		if st.DataDir() != "" {
-			candidates = append(candidates, st.DataDir())
-		}
 		settings := st.GetSettings()
 		for _, kp := range settings.KnownProjects {
 			if strings.TrimSpace(kp.Path) != "" {
@@ -422,9 +474,17 @@ func detectMimeForPath(path string, data []byte) string {
 }
 
 // readFilePreview safely reads a local text or image file inside allowed workspace/drive/brain roots,
-// and also allows user-dropped raster images (png/jpg/jpeg/webp/gif <= 10 MiB) outside the workspace
-// while strictly blocking restricted system directories and out-of-workspace non-image files.
+// and for local sessions also allows user-dropped raster images (png/jpg/jpeg/webp/gif <= 10 MiB) outside
+// the workspace while strictly blocking restricted system directories, remote secrets, and non-image escapes.
 func readFilePreview(st *store.Store, rawPath string, maxBytes int) (*FilePreviewResult, *RPCError) {
+	return readFilePreviewWithOptions(st, rawPath, maxBytes, true)
+}
+
+func readFilePreviewForSession(ctx context.Context, st *store.Store, rawPath string, maxBytes int) (*FilePreviewResult, *RPCError) {
+	return readFilePreviewWithOptions(st, rawPath, maxBytes, !isRemoteSession(ctx))
+}
+
+func readFilePreviewWithOptions(st *store.Store, rawPath string, maxBytes int, allowExternal bool) (*FilePreviewResult, *RPCError) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
 		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "文件路径不能为空"}
@@ -448,6 +508,9 @@ func readFilePreview(st *store.Store, rawPath string, maxBytes int) (*FilePrevie
 	if store.IsRestrictedSystemDir(absLocal) || store.IsRestrictedSystemDir(filepath.Dir(absLocal)) {
 		return nil, &RPCError{Code: "FORBIDDEN", Message: "拒绝读取受限系统目录中的文件"}
 	}
+	if isInsideRemoteSecretsDir(st, absLocal) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "拒绝访问远程密钥与设备凭证目录"}
+	}
 
 	allowedRoots, realRoots := collectAllowedPreviewRoots(st)
 	inside := false
@@ -458,7 +521,7 @@ func readFilePreview(st *store.Store, rawPath string, maxBytes int) (*FilePrevie
 		}
 	}
 
-	allowExternalImage := !inside && isSafeExternalImageExt(filepath.Ext(absLocal))
+	allowExternalImage := allowExternal && !inside && isSafeExternalImageExt(filepath.Ext(absLocal))
 	if !inside && !allowExternalImage {
 		return nil, &RPCError{Code: "FORBIDDEN", Message: "目标文件不在允许的工作区或船长 Drive 目录内"}
 	}
@@ -475,6 +538,9 @@ func readFilePreview(st *store.Store, rawPath string, maxBytes int) (*FilePrevie
 
 	if store.IsRestrictedSystemDir(realTarget) || store.IsRestrictedSystemDir(filepath.Dir(realTarget)) {
 		return nil, &RPCError{Code: "FORBIDDEN", Message: "拒绝读取指向受限系统目录的文件"}
+	}
+	if isInsideRemoteSecretsDir(st, realTarget) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "符号链接逃逸：拒绝访问远程密钥目录"}
 	}
 
 	if allowExternalImage {
@@ -684,8 +750,13 @@ func listWorkspaceFiles(rawDir, query string, limit int) (string, []WorkspaceFil
 	return absDir, entries, nil
 }
 
-// buildPromptBlocks converts user text and multimodal attachments into ACP ContentBlocks.
+// buildPromptBlocks converts user text and multimodal attachments into ACP ContentBlocks (local policy).
 func buildPromptBlocks(text string, attachments []ChatAttachment) ([]acp.ContentBlock, error) {
+	return buildPromptBlocksWithPolicy(context.Background(), nil, text, attachments)
+}
+
+func buildPromptBlocksWithPolicy(ctx context.Context, st *store.Store, text string, attachments []ChatAttachment) ([]acp.ContentBlock, error) {
+	isRemote := isRemoteSession(ctx)
 	blocks := make([]acp.ContentBlock, 0, len(attachments)+1)
 	if strings.TrimSpace(text) != "" {
 		blocks = append(blocks, acp.ContentBlock{
@@ -695,7 +766,7 @@ func buildPromptBlocks(text string, attachments []ChatAttachment) ([]acp.Content
 	}
 
 	buildImageBlockFromPath := func(rawPath, explicitMime string) (acp.ContentBlock, error) {
-		absPath, info, err := resolveSafeAttachmentPath(rawPath)
+		absPath, info, err := resolveSafeAttachmentPathWithPolicy(st, isRemote, rawPath)
 		if err != nil {
 			return acp.ContentBlock{}, err
 		}
@@ -773,7 +844,7 @@ func buildPromptBlocks(text string, attachments []ChatAttachment) ([]acp.Content
 				continue
 			}
 			if strings.TrimSpace(att.Path) != "" {
-				absPath, info, err := resolveSafeAttachmentPath(att.Path)
+				absPath, info, err := resolveSafeAttachmentPathWithPolicy(st, isRemote, att.Path)
 				if err != nil {
 					return nil, err
 				}
@@ -830,7 +901,7 @@ func buildPromptBlocks(text string, attachments []ChatAttachment) ([]acp.Content
 	return blocks, nil
 }
 
-func resolveSafeAttachmentPath(rawPath string) (string, os.FileInfo, error) {
+func resolveSafeAttachmentPathWithPolicy(st *store.Store, isRemote bool, rawPath string) (string, os.FileInfo, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
 		return "", nil, errors.New("附件路径不能为空")
@@ -850,6 +921,9 @@ func resolveSafeAttachmentPath(rawPath string) (string, os.FileInfo, error) {
 	if store.IsRestrictedSystemDir(abs) || store.IsRestrictedSystemDir(filepath.Dir(abs)) {
 		return "", nil, fmt.Errorf("出于安全限制，拒绝读取受限系统目录附件: %s", abs)
 	}
+	if isInsideRemoteSecretsDir(st, abs) || (isRemote && isInsideStoreDataDir(st, abs)) {
+		return "", nil, errors.New("出于安全限制，拒绝将本机配置或密钥目录作为附件读取")
+	}
 	info, err := os.Stat(abs)
 	if err != nil {
 		return "", nil, fmt.Errorf("附件文件不存在: %s", abs)
@@ -860,9 +934,234 @@ func resolveSafeAttachmentPath(rawPath string) (string, os.FileInfo, error) {
 		if store.IsRestrictedSystemDir(realPath) || store.IsRestrictedSystemDir(filepath.Dir(realPath)) {
 			return "", nil, fmt.Errorf("出于安全限制，拒绝读取指向系统目录的附件: %s", realPath)
 		}
+		if isInsideRemoteSecretsDir(st, realPath) || (isRemote && isInsideStoreDataDir(st, realPath)) {
+			return "", nil, errors.New("出于安全限制，拒绝读取指向配置或密钥目录的附件")
+		}
 		abs = realPath
 	}
+	if isRemote {
+		allowedRoots, realRoots := collectAllowedPreviewRoots(st)
+		inAllowed := false
+		for _, r := range allowedRoots {
+			if isPathInside(r, abs) {
+				inAllowed = true
+				break
+			}
+		}
+		if !inAllowed {
+			for _, r := range realRoots {
+				if isPathInside(r, abs) {
+					inAllowed = true
+					break
+				}
+			}
+		}
+		if !inAllowed {
+			return "", nil, errors.New("远程附件路径必须在已注册的工作区或船长 Drive 目录内，其他文件请内联发送内容")
+		}
+	}
 	return abs, info, nil
+}
+
+func isPathAllowedForRemoteWorkspaceList(st *store.Store, rawDir string) bool {
+	if isInsideRemoteSecretsDir(st, rawDir) || isInsideStoreDataDir(st, rawDir) {
+		return false
+	}
+	abs, err := filepath.Abs(strings.TrimSpace(rawDir))
+	if err != nil {
+		return false
+	}
+	abs = filepath.Clean(abs)
+	realDir := abs
+	if r, rErr := filepath.EvalSymlinks(abs); rErr == nil {
+		realDir = filepath.Clean(r)
+	}
+	allowedRoots, realRoots := collectAllowedPreviewRoots(st)
+	for _, root := range allowedRoots {
+		if isPathInside(root, abs) {
+			return true
+		}
+	}
+	for _, root := range realRoots {
+		if isPathInside(root, realDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// HostBrowseRoot describes a quick-jump root directory for remote directory browsing.
+type HostBrowseRoot struct {
+	Label string `json:"label"`
+	Path  string `json:"path"`
+	Kind  string `json:"kind"` // "home" | "project" | "drive"
+}
+
+// HostBrowseEntry describes a subdirectory in host.browseDir.
+type HostBrowseEntry struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	IsDir      bool   `json:"isDir"`
+	IsGit      bool   `json:"isGit"`
+	Selectable bool   `json:"selectable"`
+}
+
+// HostBrowseResult is returned by host.browseDir.
+type HostBrowseResult struct {
+	Path       string            `json:"path"`
+	ParentPath string            `json:"parentPath,omitempty"`
+	Selectable bool              `json:"selectable"`
+	Roots      []HostBrowseRoot  `json:"roots"`
+	Entries    []HostBrowseEntry `json:"entries"`
+}
+
+func collectHostBrowseRoots(st *store.Store) []HostBrowseRoot {
+	var roots []HostBrowseRoot
+	seen := make(map[string]bool)
+	add := func(label, p, kind string) {
+		abs, err := filepath.Abs(strings.TrimSpace(p))
+		if err != nil {
+			return
+		}
+		abs = filepath.Clean(abs)
+		if isInsideRemoteSecretsDir(st, abs) || isInsideStoreDataDir(st, abs) {
+			return
+		}
+		key := strings.ToLower(abs)
+		if seen[key] {
+			return
+		}
+		if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			return
+		}
+		seen[key] = true
+		roots = append(roots, HostBrowseRoot{Label: label, Path: abs, Kind: kind})
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		add("主目录", home, "home")
+	}
+	if st != nil {
+		for _, kp := range st.GetSettings().KnownProjects {
+			if strings.TrimSpace(kp.Path) != "" {
+				name := strings.TrimSpace(kp.Name)
+				if name == "" {
+					name = filepath.Base(kp.Path)
+				}
+				add(name, kp.Path, "project")
+			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		for c := 'C'; c <= 'Z'; c++ {
+			drv := fmt.Sprintf("%c:\\", c)
+			if info, err := os.Stat(drv); err == nil && info.IsDir() {
+				add(fmt.Sprintf("%c:", c), drv, "drive")
+			}
+		}
+	} else {
+		add("/", "/", "drive")
+	}
+	return roots
+}
+
+func isBrowseContainerRoot(cleaned string) bool {
+	slash := strings.ToLower(strings.TrimRight(strings.ReplaceAll(cleaned, `\`, "/"), "/"))
+	if slash == "" || slash == "/users" || slash == "/volumes" {
+		return true
+	}
+	return len(slash) == 2 && slash[0] >= 'a' && slash[0] <= 'z' && slash[1] == ':'
+}
+
+func browseHostDirectories(st *store.Store, rawPath string) (*HostBrowseResult, *RPCError) {
+	roots := collectHostBrowseRoots(st)
+	target := strings.TrimSpace(rawPath)
+	if target == "" {
+		if len(roots) > 0 {
+			target = roots[0].Path
+		} else if home, err := os.UserHomeDir(); err == nil {
+			target = home
+		}
+	}
+	if target == "" {
+		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "无法确定可浏览的起始目录"}
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return nil, &RPCError{Code: "INVALID_PARAMS", Message: "无效目录路径"}
+	}
+	abs = filepath.Clean(abs)
+	if isInsideRemoteSecretsDir(st, abs) || isInsideStoreDataDir(st, abs) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "禁止浏览应用内部数据与远程密钥目录"}
+	}
+	containerRoot := isBrowseContainerRoot(abs)
+	if store.IsRestrictedSystemDir(abs) && !containerRoot {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: fmt.Sprintf("禁止浏览受限系统目录: %s", abs)}
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		return nil, &RPCError{Code: "NOT_FOUND", Message: fmt.Sprintf("目录不存在: %s", abs)}
+	}
+	if realAbs, rErr := filepath.EvalSymlinks(abs); rErr == nil {
+		realAbs = filepath.Clean(realAbs)
+		if isInsideRemoteSecretsDir(st, realAbs) || isInsideStoreDataDir(st, realAbs) {
+			return nil, &RPCError{Code: "FORBIDDEN", Message: "禁止浏览指向内部数据目录的符号链接"}
+		}
+		if store.IsRestrictedSystemDir(realAbs) && !isBrowseContainerRoot(realAbs) {
+			return nil, &RPCError{Code: "FORBIDDEN", Message: "禁止浏览指向受限系统目录的符号链接"}
+		}
+	}
+
+	dirEntries, err := os.ReadDir(abs)
+	if err != nil {
+		return nil, &RPCError{Code: "READ_ERROR", Message: fmt.Sprintf("读取目录失败: %v", err)}
+	}
+
+	entries := make([]HostBrowseEntry, 0, len(dirEntries))
+	for _, de := range dirEntries {
+		name := de.Name()
+		if !de.IsDir() {
+			if de.Type()&os.ModeSymlink != 0 {
+				if fi, sErr := os.Stat(filepath.Join(abs, name)); sErr != nil || !fi.IsDir() {
+					continue
+				}
+			} else {
+				continue
+			}
+		}
+		childPath := filepath.Join(abs, name)
+		if isInsideRemoteSecretsDir(st, childPath) || isInsideStoreDataDir(st, childPath) {
+			continue
+		}
+		if store.IsRestrictedSystemDir(childPath) && !isBrowseContainerRoot(childPath) {
+			continue
+		}
+		_, gitErr := os.Stat(filepath.Join(childPath, ".git"))
+		entries = append(entries, HostBrowseEntry{
+			Name:       name,
+			Path:       childPath,
+			IsDir:      true,
+			IsGit:      gitErr == nil,
+			Selectable: !store.IsRestrictedSystemDir(childPath),
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsGit != entries[j].IsGit {
+			return entries[i].IsGit
+		}
+		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+	})
+
+	parent := filepath.Dir(abs)
+	if strings.EqualFold(filepath.Clean(parent), abs) {
+		parent = ""
+	}
+	return &HostBrowseResult{
+		Path:       abs,
+		ParentPath: parent,
+		Selectable: !store.IsRestrictedSystemDir(abs),
+		Roots:      roots,
+		Entries:    entries,
+	}, nil
 }
 
 func minInt(a, b int) int {

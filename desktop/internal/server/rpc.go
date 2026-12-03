@@ -126,7 +126,7 @@ func (s *Server) handleRPC(ctx context.Context, method string, rawParams json.Ra
 	switch method {
 	// System & Runtime
 	case "state.snapshot":
-		return s.rpcStateSnapshot(rawParams)
+		return s.rpcStateSnapshot(ctx, rawParams)
 	case "runtime.status":
 		return s.rpcRuntimeStatus()
 	case "runtime.probe":
@@ -184,7 +184,7 @@ func (s *Server) handleRPC(ctx context.Context, method string, rawParams json.Ra
 
 	// Chat & Session Controls
 	case "chat.send":
-		return s.rpcChatSend(rawParams)
+		return s.rpcChatSend(ctx, rawParams)
 	case "chat.stop":
 		return s.rpcChatStop(rawParams)
 	case "chat.compact":
@@ -250,7 +250,7 @@ func (s *Server) handleRPC(ctx context.Context, method string, rawParams json.Ra
 	case "worktree.discard":
 		return s.rpcWorktreeDiscard(rawParams)
 	case "workspace.listFiles":
-		return s.rpcWorkspaceListFiles(rawParams)
+		return s.rpcWorkspaceListFiles(ctx, rawParams)
 
 	// Settings & Desktop Native Shell
 	case "settings.update":
@@ -258,19 +258,41 @@ func (s *Server) handleRPC(ctx context.Context, method string, rawParams json.Ra
 	case "desktop.setTheme":
 		return s.rpcDesktopSetTheme(rawParams)
 	case "desktop.pickFolder":
-		return s.rpcDesktopPickFolder(rawParams)
+		return s.rpcDesktopPickFolder(ctx, rawParams)
 	case "desktop.pickFile":
-		return s.rpcDesktopPickFile(rawParams)
+		return s.rpcDesktopPickFile(ctx, rawParams)
 	case "desktop.saveAvatar":
 		return s.rpcDesktopSaveAvatar(rawParams)
 	case "desktop.openExternal":
-		return s.rpcDesktopOpenExternal(rawParams)
+		return s.rpcDesktopOpenExternal(ctx, rawParams)
 	case "desktop.openPath":
-		return s.rpcDesktopOpenPath(rawParams)
+		return s.rpcDesktopOpenPath(ctx, rawParams)
 	case "desktop.showInFolder":
-		return s.rpcDesktopShowInFolder(rawParams)
+		return s.rpcDesktopShowInFolder(ctx, rawParams)
 	case "desktop.readFilePreview":
-		return s.rpcDesktopReadFilePreview(rawParams)
+		return s.rpcDesktopReadFilePreview(ctx, rawParams)
+
+	// Remote Relay, Pairing, Assets & Directory Browsing
+	case "remote.status":
+		return s.rpcRemoteStatus(ctx)
+	case "remote.updateConfig":
+		return s.rpcRemoteUpdateConfig(ctx, rawParams)
+	case "remote.startPairing":
+		return s.rpcRemoteStartPairing(ctx, rawParams)
+	case "remote.cancelPairing":
+		return s.rpcRemoteCancelPairing(ctx)
+	case "remote.approvePairing":
+		return s.rpcRemoteApprovePairing(ctx, rawParams)
+	case "remote.rejectPairing":
+		return s.rpcRemoteRejectPairing(ctx, rawParams)
+	case "remote.listDevices":
+		return s.rpcRemoteListDevices()
+	case "remote.revokeDevice":
+		return s.rpcRemoteRevokeDevice(rawParams)
+	case "asset.getAvatar":
+		return s.rpcAssetGetAvatar(rawParams)
+	case "host.browseDir":
+		return s.rpcHostBrowseDir(rawParams)
 
 	default:
 		return nil, &RPCError{
@@ -298,21 +320,30 @@ func decodeParams(raw json.RawMessage, dst any) *RPCError {
 // System & Runtime
 // ---------------------------------------------------------------------------
 
-func (s *Server) rpcStateSnapshot(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcStateSnapshot(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
 		CaptainID  string `json:"captainId"`
 		RootJamID  string `json:"rootJamId"`
 		EventLimit int    `json:"eventLimit"`
+		OmitEvents bool   `json:"omitEvents"`
 	}
 	if err := decodeParams(rawParams, &p); err != nil {
 		return nil, err
 	}
 	limit := p.EventLimit
-	if limit <= 0 {
+	if !p.OmitEvents && limit <= 0 {
 		limit = 300
 	}
 	scope := firstNonEmptyString(p.CaptainID, p.RootJamID)
-	return s.store.SnapshotFor(scope, limit), nil
+	snap := s.store.SnapshotWithOptions(store.SnapshotOptions{
+		CaptainID:  scope,
+		EventLimit: limit,
+		OmitEvents: p.OmitEvents,
+	})
+	if isRemoteSession(ctx) {
+		snap = store.SanitizeSnapshotForRemote(snap)
+	}
+	return snap, nil
 }
 
 func (s *Server) rpcRuntimeStatus() (any, *RPCError) {
@@ -1598,6 +1629,7 @@ func (s *Server) rpcSessionDelete(rawParams json.RawMessage) (any, *RPCError) {
 
 func (s *Server) rpcModelsTestCustom(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
+		ModelConfigID    string `json:"modelConfigId"`
 		Protocol         string `json:"protocol"`
 		BaseURL          string `json:"baseUrl"`
 		APIKey           string `json:"apiKey"`
@@ -1608,13 +1640,20 @@ func (s *Server) rpcModelsTestCustom(ctx context.Context, rawParams json.RawMess
 		return nil, err
 	}
 
+	apiKey := strings.TrimSpace(p.APIKey)
+	if apiKey == "" && strings.TrimSpace(p.ModelConfigID) != "" {
+		if existing, ok := store.FindCustomModel(s.store.GetSettings(), p.ModelConfigID); ok {
+			apiKey = strings.TrimSpace(existing.APIKey)
+		}
+	}
+
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
 	latencyMs, preview, err := piagent.ProbeCustomModel(probeCtx, piagent.Config{
 		Protocol:         strings.TrimSpace(p.Protocol),
 		BaseURL:          strings.TrimSpace(p.BaseURL),
-		APIKey:           strings.TrimSpace(p.APIKey),
+		APIKey:           apiKey,
 		ModelID:          strings.TrimSpace(p.ModelID),
 		SupportsThinking: p.SupportsThinking,
 	})
@@ -1639,7 +1678,7 @@ func (s *Server) rpcModelsTestCustom(ctx context.Context, rawParams json.RawMess
 // Chat & Session Controls
 // ---------------------------------------------------------------------------
 
-func (s *Server) rpcChatSend(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcChatSend(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
 		JamID           string           `json:"jamId"`
 		Text            string           `json:"text"`
@@ -1676,7 +1715,7 @@ func (s *Server) rpcChatSend(rawParams json.RawMessage) (any, *RPCError) {
 		}
 	}
 
-	blocks, err := buildPromptBlocks(p.Text, p.Attachments)
+	blocks, err := buildPromptBlocksWithPolicy(ctx, s.store, p.Text, p.Attachments)
 	if err != nil {
 		return nil, &RPCError{Code: "INVALID_ATTACHMENT", Message: err.Error()}
 	}
@@ -3500,7 +3539,7 @@ func (s *Server) rpcWorktreeDiscard(rawParams json.RawMessage) (any, *RPCError) 
 	}, nil
 }
 
-func (s *Server) rpcWorkspaceListFiles(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcWorkspaceListFiles(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
 		Path          string `json:"path"`
 		Dir           string `json:"dir"`
@@ -3517,6 +3556,12 @@ func (s *Server) rpcWorkspaceListFiles(rawParams json.RawMessage) (any, *RPCErro
 		if jam, ok := s.store.GetJam(strings.TrimSpace(p.JamID)); ok {
 			target = jam.WorkspacePath
 		}
+	}
+	if isInsideRemoteSecretsDir(s.store, target) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "拒绝遍历远程密钥与设备凭证目录"}
+	}
+	if isRemoteSession(ctx) && !isPathAllowedForRemoteWorkspaceList(s.store, target) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "远程连接仅允许列出已注册工作区或船长 Drive 内的文件"}
 	}
 	root, files, rpcErr := listWorkspaceFiles(target, p.Query, p.Limit)
 	if rpcErr != nil {
@@ -3610,6 +3655,8 @@ func validateAndNormalizeCustomModels(in []store.CustomModelConfig) ([]store.Cus
 			Protocol:         protocol,
 			BaseURL:          baseURL,
 			APIKey:           strings.TrimSpace(raw.APIKey),
+			HasAPIKey:        false,
+			APIKeyHint:       "",
 			ModelID:          modelID,
 			ContextWindow:    ctxWin,
 			SupportsThinking: raw.SupportsThinking,
@@ -3692,15 +3739,37 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 		delete(patch, "workflowPolicy")
 	}
 
+	prev := s.store.GetSettings()
+
 	var parsedCustomModels []store.CustomModelConfig
 	hasCustomModels := false
 	if rawCM, ok := patch["customModels"]; ok {
 		hasCustomModels = true
 		trimmed := bytes.TrimSpace(rawCM)
 		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			var list []store.CustomModelConfig
-			if err := json.Unmarshal(trimmed, &list); err != nil {
+			type customModelUpdateInput struct {
+				store.CustomModelConfig
+				ClearAPIKey bool `json:"clearApiKey"`
+			}
+			var rawList []customModelUpdateInput
+			if err := json.Unmarshal(trimmed, &rawList); err != nil {
 				return nil, &RPCError{Code: "INVALID_PARAMS", Message: fmt.Sprintf("customModels 参数解析失败: %v", err)}
+			}
+			prevKeysByID := make(map[string]string, len(prev.CustomModels))
+			for _, oldCM := range prev.CustomModels {
+				prevKeysByID[strings.TrimSpace(oldCM.ID)] = oldCM.APIKey
+			}
+			list := make([]store.CustomModelConfig, len(rawList))
+			remoteCaller := isRemoteSession(ctx)
+			for i, item := range rawList {
+				cm := item.CustomModelConfig
+				if remoteCaller && strings.TrimSpace(cm.APIKey) == "" && !item.ClearAPIKey {
+					lookupID := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cm.ID), store.CustomModelPrefix))
+					if oldKey, exists := prevKeysByID[lookupID]; exists && oldKey != "" {
+						cm.APIKey = oldKey
+					}
+				}
+				list[i] = cm
 			}
 			validated, vErr := validateAndNormalizeCustomModels(list)
 			if vErr != nil {
@@ -3728,8 +3797,6 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 		}
 		delete(patch, "maxConcurrentCrew")
 	}
-
-	prev := s.store.GetSettings()
 
 	var parsedSidebarPrefs *store.SidebarViewPrefs
 	hasSidebarPrefs := false
@@ -3834,6 +3901,9 @@ func (s *Server) rpcSettingsUpdate(ctx context.Context, rawParams json.RawMessag
 		RuntimeStatus:    &rtStatus,
 		RecentWorkspaces: recent,
 	})
+	if isRemoteSession(ctx) {
+		return store.SanitizeAppSettingsForRemote(updated), nil
+	}
 	return updated, nil
 }
 
@@ -3887,7 +3957,10 @@ func resolveSafeDialogDefaultPath(raw string) string {
 	return defPath
 }
 
-func (s *Server) rpcDesktopPickFolder(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcDesktopPickFolder(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
+	if isRemoteSession(ctx) {
+		return nil, &RPCError{Code: "REMOTE_UNSUPPORTED", Message: "远程设备不支持打开电脑本机文件夹弹窗，请改用远程目录浏览"}
+	}
 	var p struct {
 		DefaultPath string `json:"defaultPath"`
 		Title       string `json:"title"`
@@ -3921,7 +3994,10 @@ func (s *Server) rpcDesktopPickFolder(rawParams json.RawMessage) (any, *RPCError
 	}, nil
 }
 
-func (s *Server) rpcDesktopPickFile(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcDesktopPickFile(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
+	if isRemoteSession(ctx) {
+		return nil, &RPCError{Code: "REMOTE_UNSUPPORTED", Message: "远程设备不支持打开电脑本机文件弹窗"}
+	}
 	var p struct {
 		DefaultPath string   `json:"defaultPath"`
 		Title       string   `json:"title"`
@@ -3987,7 +4063,10 @@ func (s *Server) rpcDesktopSaveAvatar(rawParams json.RawMessage) (any, *RPCError
 	return res, nil
 }
 
-func (s *Server) rpcDesktopOpenExternal(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcDesktopOpenExternal(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
+	if isRemoteSession(ctx) {
+		return nil, &RPCError{Code: "REMOTE_UNSUPPORTED", Message: "远程设备不支持直接在电脑端打开外部链接"}
+	}
 	var p struct {
 		URL string `json:"url"`
 	}
@@ -4006,7 +4085,10 @@ func (s *Server) rpcDesktopOpenExternal(rawParams json.RawMessage) (any, *RPCErr
 	return map[string]any{"opened": true}, nil
 }
 
-func (s *Server) rpcDesktopOpenPath(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcDesktopOpenPath(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
+	if isRemoteSession(ctx) {
+		return nil, &RPCError{Code: "REMOTE_UNSUPPORTED", Message: "远程设备不支持在电脑端直接打开本地文件"}
+	}
 	var p struct {
 		Path string `json:"path"`
 	}
@@ -4025,7 +4107,10 @@ func (s *Server) rpcDesktopOpenPath(rawParams json.RawMessage) (any, *RPCError) 
 	return map[string]any{"opened": true}, nil
 }
 
-func (s *Server) rpcDesktopShowInFolder(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcDesktopShowInFolder(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
+	if isRemoteSession(ctx) {
+		return nil, &RPCError{Code: "REMOTE_UNSUPPORTED", Message: "远程设备不支持在电脑资源管理器中定位文件"}
+	}
 	var p struct {
 		Path string `json:"path"`
 	}
@@ -4044,7 +4129,7 @@ func (s *Server) rpcDesktopShowInFolder(rawParams json.RawMessage) (any, *RPCErr
 	return map[string]any{"opened": true}, nil
 }
 
-func (s *Server) rpcDesktopReadFilePreview(rawParams json.RawMessage) (any, *RPCError) {
+func (s *Server) rpcDesktopReadFilePreview(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
 	var p struct {
 		Path     string `json:"path"`
 		URI      string `json:"uri"`
@@ -4054,7 +4139,7 @@ func (s *Server) rpcDesktopReadFilePreview(rawParams json.RawMessage) (any, *RPC
 		return nil, err
 	}
 	target := firstNonEmptyString(p.Path, p.URI)
-	res, rpcErr := readFilePreview(s.store, target, p.MaxBytes)
+	res, rpcErr := readFilePreviewForSession(ctx, s.store, target, p.MaxBytes)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}

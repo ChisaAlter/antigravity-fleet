@@ -1458,11 +1458,11 @@ const ExecutionStepsSummary: React.FC<{
   }
 
   return (
-    <div className="turn-steps-wrap">
-      <div className="capy-exec-capsule-row">
+    <div className="turn-steps-wrap capy-exec-capsule">
+      <div className="capy-exec-capsule-bar">
         <button
           type="button"
-          className={`capy-exec-capsule ${isOpen ? 'open' : ''} ${isLive ? 'is-live' : ''} ${
+          className={`capy-exec-capsule-row ${isOpen ? 'open' : ''} ${isLive ? 'live' : ''} ${
             stats.errorCount > 0 ? 'has-error' : ''
           }`}
           disabled={!canExpand}
@@ -1505,7 +1505,7 @@ const ExecutionStepsSummary: React.FC<{
             {stats.writeCount > 0 && <span className="capy-exec-stat">改 {stats.writeCount}</span>}
             {stats.cmdCount > 0 && <span className="capy-exec-stat">命令 {stats.cmdCount}</span>}
             {stats.errorCount > 0 && (
-              <span className="capy-exec-stat is-err">{stats.errorCount} 失败</span>
+              <span className="capy-exec-stat danger">{stats.errorCount} 失败</span>
             )}
             {isLive && pendingQueueCount > 0 && (
               <span className="capy-exec-stat">{pendingQueueCount} 条排队中</span>
@@ -3731,21 +3731,33 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     return map;
   }, [asks]);
 
-  const waitingCrewItems = useMemo(() => {
+  const activeWaitingCrews = useMemo(() => {
     if (!isCaptainMainView) return [];
     return crewList.filter((c) => {
       if (c.status === 'archived') return false;
       const hasAsk = (liveAsksByJamId.get(c.id)?.length ?? 0) > 0;
       const isWorking = c.status === 'working' || c.status === 'waiting';
-      const isReview =
-        c.finalState === 'ready_for_review' || (c.status === 'done' && c.unread);
-      return isWorking || hasAsk || isReview;
+      return isWorking || hasAsk;
     });
   }, [crewList, isCaptainMainView, liveAsksByJamId]);
 
+  const reviewPendingCrews = useMemo(() => {
+    if (!isCaptainMainView) return [];
+    const activeIds = new Set(activeWaitingCrews.map((c) => c.id));
+    return crewList.filter((c) => {
+      if (c.status === 'archived' || activeIds.has(c.id)) return false;
+      return c.finalState === 'ready_for_review' || (c.status === 'done' && c.unread);
+    });
+  }, [activeWaitingCrews, crewList, isCaptainMainView]);
+
+  const capsuleCrewItems = useMemo(
+    () => [...activeWaitingCrews, ...reviewPendingCrews],
+    [activeWaitingCrews, reviewPendingCrews],
+  );
+
   const workingCrewCount = useMemo(
-    () => waitingCrewItems.filter((c) => c.status === 'working').length,
-    [waitingCrewItems],
+    () => activeWaitingCrews.filter((c) => c.status === 'working').length,
+    [activeWaitingCrews],
   );
 
   // Approval queue for current pane (focused single card + queue switcher)
@@ -5330,12 +5342,12 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
               />
             )}
 
-            {/* Centered Waiting Banner in Pure Chinese when Crew is active or needs attention */}
-            {isCaptainMainView && waitingCrewItems.length > 0 && (
+            {/* Centered Waiting Banner in Pure Chinese ONLY while Crew is working or awaiting approval */}
+            {isCaptainMainView && activeWaitingCrews.length > 0 && (
               <div className="waiting-on-banner">
                 <DotMatrix3x3 small />
                 <span>等待船员</span>
-                {waitingCrewItems.slice(0, 3).map((crew, idx) => (
+                {activeWaitingCrews.slice(0, 3).map((crew, idx) => (
                   <React.Fragment key={crew.id}>
                     {idx > 0 && <span className="waiting-on-sep">、</span>}
                     <button
@@ -5349,8 +5361,8 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                     </button>
                   </React.Fragment>
                 ))}
-                {waitingCrewItems.length > 3 && (
-                  <span className="waiting-on-sep">等 {waitingCrewItems.length} 项</span>
+                {activeWaitingCrews.length > 3 && (
+                  <span className="waiting-on-sep">等 {activeWaitingCrews.length} 项</span>
                 )}
               </div>
             )}
@@ -5362,7 +5374,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       <div className="composer-area">
         <div className="composer-inner" ref={popoverContainerRef}>
           {/* Centered Floating Dock directly above Composer: [↓] + [::: N ^] */}
-          {(showScrollBottom || waitingCrewItems.length > 0) && (
+          {(showScrollBottom || capsuleCrewItems.length > 0) && (
             <div className="composer-float-dock">
               {showScrollBottom && (
                 <button
@@ -5376,7 +5388,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                 </button>
               )}
 
-              {waitingCrewItems.length > 0 && (
+              {capsuleCrewItems.length > 0 && (
                 <div className={`crew-mini-capsule-wrap ${crewCapsuleOpen ? 'open' : ''}`}>
                   <button
                     type="button"
@@ -5389,18 +5401,24 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                     title={
                       workingCrewCount > 0
                         ? `${workingCrewCount} 个船员执行中，点击展开列表`
-                        : `${waitingCrewItems.length} 个船员待关注，点击展开列表`
+                        : activeWaitingCrews.length > 0
+                          ? `${activeWaitingCrews.length} 个船员待处理，点击展开列表`
+                          : `${reviewPendingCrews.length} 个船员已完成待查看，点击展开列表`
                     }
                   >
-                    <DotMatrix3x3 small />
-                    <span className="crew-mini-count">{waitingCrewItems.length}</span>
+                    {activeWaitingCrews.length > 0 ? (
+                      <DotMatrix3x3 small />
+                    ) : (
+                      <span className="waiting-crew-dot ok" />
+                    )}
+                    <span className="crew-mini-count">{capsuleCrewItems.length}</span>
                     <IconChevUp size={12} className={`crew-mini-chev ${crewCapsuleOpen ? 'open' : ''}`} />
                   </button>
 
                   {crewCapsuleOpen && (
                     <div className="crew-mini-popover" role="dialog" aria-label="活跃船员列表">
                       <div className="crew-mini-popover-list">
-                        {waitingCrewItems.map((crew) => {
+                        {capsuleCrewItems.map((crew) => {
                           const crewWorking = crew.status === 'working';
                           const crewAskCount = liveAsksByJamId.get(crew.id)?.length ?? 0;
                           return (
@@ -5438,7 +5456,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                               ) : crewWorking ? (
                                 <LiveTimer startedAt={crew.activeRunStartedAt || crew.updatedAt} />
                               ) : (
-                                <span className="crew-mini-tag ok">待验收</span>
+                                <span className="crew-mini-tag ok">待查看</span>
                               )}
                               {crew.worktreeId && onSelectCrew && (
                                 <button
@@ -5457,6 +5475,23 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                           );
                         })}
                       </div>
+                      {reviewPendingCrews.length > 0 && (
+                        <div className="crew-mini-popover-footer">
+                          <button
+                            type="button"
+                            className="crew-mini-mark-read-btn"
+                            onClick={() => {
+                              const targets = reviewPendingCrews.filter((c) => c.unread);
+                              setCrewCapsuleOpen(false);
+                              for (const c of targets) {
+                                void bridge.markRead(c.id).catch(() => undefined);
+                              }
+                            }}
+                          >
+                            全部标为已读
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

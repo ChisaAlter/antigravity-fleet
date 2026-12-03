@@ -1,10 +1,10 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-# Antigravity Fleet
+# Whitehole
 
-> **Independent Third-Party Notice**: Antigravity Fleet is an independent, open-source third-party ACP desktop client and multi-agent workbench. It is not affiliated with, endorsed by, or sponsored by Google LLC. *Google Antigravity* is a trademark or product name of Google LLC.
+> **Independent Third-Party Notice**: Whitehole is an independent, open-source third-party multi-agent desktop workbench compatible with **Google Antigravity™ ACP** and an embedded Pi engine. It is not affiliated with, endorsed by, or sponsored by Google LLC. *Google Antigravity™* is a trademark of Google LLC.
 
-A multi-agent Captain/Crew split-pane desktop workbench powered by the official **Antigravity ACP** (`agy acp --stdio` / `antigravity.exe acp --stdio`) and an embedded **Pi** RPC engine (`@mariozechner/pi-coding-agent --mode rpc`), built with a Go + MyGo native Windows & macOS desktop shell and a single-file React / TypeScript UI.
+A multi-agent Captain/Crew split-pane desktop workbench powered by the official **Google Antigravity™ ACP** (`agy acp --stdio` / `antigravity.exe acp --stdio`) and an embedded **Pi** RPC engine (`@mariozechner/pi-coding-agent --mode rpc`), built with a Go + MyGo native Windows & macOS desktop shell and a single-file React / TypeScript UI.
 
 ## Key Features
 
@@ -19,18 +19,21 @@ A multi-agent Captain/Crew split-pane desktop workbench powered by the official 
 
 ## Compliance & Security Boundaries
 
-Antigravity Fleet is designed to stay strictly within the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) and the [official ACP documentation](https://antigravity.google/docs/ide/extensions/acp):
+Whitehole is engineered to comply strictly with the updated **2026-12-01** [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) (Section 6) and the [official ACP documentation](https://antigravity.google/docs/ide/extensions/acp):
 
 1. **Unmodified Official Runtime & Supported Interfaces Only**:
    - Discovers and launches only the unmodified official Antigravity CLI (`agy` / `antigravity.exe`) and explicitly rejects Electron desktop GUI executables (`resources.pak`, etc.);
-   - Uses only allowlisted official ACP stdio arguments (`acp --stdio`, plus optional `--sandbox` and `--disable-telemetry`) and supported ACP/MCP/prompt extensions (`mcpServers`, `_meta.antigravity.systemPrompt.append`, `auth/logout`). It never injects permission-bypass flags (`--dangerously-skip-permissions`), UA spoofing, or backend endpoint overrides;
-   - Honestly identifies itself as `agy-captain-desktop` during `initialize` without impersonating official allowlisted IDEs (per official ACP docs, Partner models are only offered to specific partner IDEs; available models are determined by the official ACP server).
+   - Uses only allowlisted official ACP stdio arguments (`acp --stdio`, plus optional `--sandbox` and `--disable-telemetry`), never injecting permission-bypass flags (`--dangerously-skip-permissions`), UA spoofing, or backend endpoint overrides;
+   - Negotiates the standard ACP `systemPrompt` capability (`mode: "append"`) during `initialize` and falls back to `_meta.antigravity.systemPrompt.append` only for older CLI builds that do not advertise standard `systemPrompt` support, alongside standard `mcpServers` and `auth/logout`;
+   - Honestly identifies itself as `whitehole-desktop` during `initialize` without impersonating official allowlisted IDEs. Built-in preset catalogs contain no hardcoded Partner models — available models are populated strictly from what the official ACP server advertises.
 2. **Zero Credential Extraction, Pooling, or Raw Model Proxying**:
    - Never reads, extracts, caches, or rotates personal Google / Antigravity OAuth tokens; sign-in and session state remain completely owned by the official CLI;
    - Never repurposes the Antigravity harness as an external raw model proxy (OpenAI/Anthropic gateway);
-   - Custom Pi RPC models are strictly isolated from Antigravity credentials and require user-supplied API keys.
-3. **Optional Privacy & Sandbox Flags + Operator Responsibility**:
-   - Official `--sandbox` and `--disable-telemetry` flags can be toggled in **Settings → 8. Antigravity ACP Runtime Diagnostics**;
+   - Custom Pi RPC models run in isolated in-memory auth storage (`AuthStorage.inMemory`) and require user-supplied API keys.
+   - Per the 2026-12-01 Section 6 clarification, running the unmodified harness through ACP, subagents, MCP servers, and supported prompt extensions is permitted, and any Antigravity-specific policy enforcement affects only Antigravity access without impacting your broader Google account.
+3. **Safe Defaults, Automation Circuit Breaker, Privacy & Operator Responsibility**:
+   - Out-of-the-box permission mode defaults to `accept-edits` (human approval still required for shell commands and out-of-workspace writes), concurrent crew capacity is capped at `12`, and consecutive auto-wake callbacks are protected by an `8`-turn circuit breaker to prevent runaway loops or rate-limit abuse;
+   - Personal Google accounts may use interaction data for model improvement by default; enable `--disable-telemetry` (plus `--sandbox`) in **Settings → Runtime & Remote Nodes** or disable data sharing in your Google account settings if privacy isolation is required;
    - In accordance with the Antigravity Terms, the user remains solely responsible for authorizing, supervising, and reviewing all actions performed by AI Agents.
 
 ## Repository Layout
@@ -81,7 +84,7 @@ npm run build:desktop
 
 ## Local Windows Installation
 
-Build and install `captain-desktop.exe` to `%LOCALAPPDATA%\Programs\Antigravity Fleet` with Desktop and Start Menu shortcuts (`反重力舰队.lnk`):
+Build and install `captain-desktop.exe` to `%LOCALAPPDATA%\Programs\Whitehole` with Desktop and Start Menu shortcuts (`白洞.lnk`):
 
 ```powershell
 npm run install:local
@@ -93,7 +96,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1 -SkipBuild
 
 ## Packaging Windows & macOS Release Archives
 
-Cross-compile and package Windows x64 (`.zip`) and macOS Apple Silicon / Intel `.app` bundles (`.tar.gz` with POSIX `+x` permissions and `AppIcon.icns`) plus `SHA256SUMS.txt` into `dist/release/`:
+Cross-compile and package Windows x64 (`.zip`) and macOS Apple Silicon / Intel `Whitehole.app` bundles (`.tar.gz` with POSIX `+x` permissions and `AppIcon.icns`) plus `SHA256SUMS.txt` into `dist/release/`:
 
 ```powershell
 npm run package:release

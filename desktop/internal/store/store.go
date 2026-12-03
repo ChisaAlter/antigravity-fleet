@@ -171,7 +171,7 @@ type Store struct {
 }
 
 // ResolveDataDir resolves the desktop data directory in priority order:
-// 1) explicit override, 2) CAPTAIN_DESKTOP_DATA_DIR, 3) %APPDATA%\AgyCaptainDesktop.
+// 1) explicit override, 2) CAPTAIN_DESKTOP_DATA_DIR, 3) %APPDATA%\WhiteholeDesktop.
 func ResolveDataDir(override string) string {
 	if p := strings.TrimSpace(override); p != "" {
 		if abs, err := filepath.Abs(p); err == nil {
@@ -186,22 +186,22 @@ func ResolveDataDir(override string) string {
 		return filepath.Clean(env)
 	}
 	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-		return filepath.Join(appData, "AgyCaptainDesktop")
+		return filepath.Join(appData, "WhiteholeDesktop")
 	}
 	if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
-		return filepath.Join(cfgDir, "AgyCaptainDesktop")
+		return filepath.Join(cfgDir, "WhiteholeDesktop")
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		switch runtime.GOOS {
 		case "darwin":
-			return filepath.Join(home, "Library", "Application Support", "AgyCaptainDesktop")
+			return filepath.Join(home, "Library", "Application Support", "WhiteholeDesktop")
 		case "linux":
-			return filepath.Join(home, ".config", "AgyCaptainDesktop")
+			return filepath.Join(home, ".config", "WhiteholeDesktop")
 		default:
-			return filepath.Join(home, "AppData", "Roaming", "AgyCaptainDesktop")
+			return filepath.Join(home, "AppData", "Roaming", "WhiteholeDesktop")
 		}
 	}
-	return filepath.Join(".", "AgyCaptainDesktop")
+	return filepath.Join(".", "WhiteholeDesktop")
 }
 
 // DefaultAntigravityModels returns the built-in Antigravity model catalog.
@@ -248,14 +248,6 @@ func DefaultAntigravityModels() []AntigravityModelInfo {
 		{ID: "gemini-3.8-flash-high", DisplayName: "Gemini 3.8 Flash (High)", Group: "Gemini 3.8", Reasoning: "high"},
 		{ID: "gemini-3.8-flash-medium", DisplayName: "Gemini 3.8 Flash (Medium)", Group: "Gemini 3.8", Reasoning: "medium"},
 		{ID: "gemini-3.8-flash-low", DisplayName: "Gemini 3.8 Flash (Low)", Group: "Gemini 3.8", Reasoning: "low"},
-		// Partner (Built into Antigravity)
-		{ID: "claude-opus-5-5-high", DisplayName: "Claude Opus 5.5 (High)", Group: "Partner", Reasoning: "high"},
-		{ID: "claude-opus-5-5-medium", DisplayName: "Claude Opus 5.5 (Medium)", Group: "Partner", Reasoning: "medium"},
-		{ID: "claude-opus-5-5-low", DisplayName: "Claude Opus 5.5 (Low)", Group: "Partner", Reasoning: "low"},
-		{ID: "claude-sonnet-5-5-high", DisplayName: "Claude Sonnet 5.5 (High)", Group: "Partner", Reasoning: "high"},
-		{ID: "claude-sonnet-5-5-medium", DisplayName: "Claude Sonnet 5.5 (Medium)", Group: "Partner", Reasoning: "medium"},
-		{ID: "claude-sonnet-5-5-low", DisplayName: "Claude Sonnet 5.5 (Low)", Group: "Partner", Reasoning: "low"},
-		{ID: "gpt-oss-120b-medium", DisplayName: "GPT-OSS 120B (Medium)", Group: "Partner", Reasoning: "medium"},
 	}
 }
 
@@ -3522,12 +3514,24 @@ func (s *Store) Snapshot() StateSnapshot {
 
 // SnapshotFor builds a StateSnapshot optionally scoped to captainID and eventLimit.
 func (s *Store) SnapshotFor(captainID string, eventLimit int) StateSnapshot {
+	return s.SnapshotWithOptions(SnapshotOptions{
+		CaptainID:  captainID,
+		EventLimit: eventLimit,
+	})
+}
+
+// SnapshotWithOptions builds a StateSnapshot with optional captain scoping and lazy event omission.
+func (s *Store) SnapshotWithOptions(opts SnapshotOptions) StateSnapshot {
 	recentWorkspaces := s.ListRecentWorkspaces()
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	filterCap := strings.TrimSpace(captainID)
+	filterCap := strings.TrimSpace(opts.CaptainID)
+	eventLimit := opts.EventLimit
+	if !opts.OmitEvents && eventLimit <= 0 {
+		eventLimit = 300
+	}
 
 	jams := make([]Jam, 0, len(s.state.Jams))
 	jamIDs := make(map[string]bool)
@@ -3574,14 +3578,24 @@ func (s *Store) SnapshotFor(captainID string, eventLimit int) StateSnapshot {
 		worktrees = append(worktrees, cloneWorktree(w))
 	}
 
-	eventsByJam := make(map[string][]EventRecord, len(jams))
-	for _, j := range jams {
-		evts, err := s.readEventsLocked(j.ID, eventLimit)
-		if err != nil || evts == nil {
-			eventsByJam[j.ID] = []EventRecord{}
-			continue
+	var eventsByJam map[string][]EventRecord
+	var eventsOmitted bool
+	var outEventLimit int
+	if opts.OmitEvents {
+		eventsByJam = map[string][]EventRecord{}
+		eventsOmitted = true
+		outEventLimit = 0
+	} else {
+		eventsByJam = make(map[string][]EventRecord, len(jams))
+		for _, j := range jams {
+			evts, err := s.readEventsLocked(j.ID, eventLimit)
+			if err != nil || evts == nil {
+				eventsByJam[j.ID] = []EventRecord{}
+				continue
+			}
+			eventsByJam[j.ID] = evts
 		}
-		eventsByJam[j.ID] = evts
+		outEventLimit = eventLimit
 	}
 
 	cards := make([]ThreadCard, 0, len(jams))
@@ -3610,6 +3624,8 @@ func (s *Store) SnapshotFor(captainID string, eventLimit int) StateSnapshot {
 		Asks:               asks,
 		Worktrees:          worktrees,
 		EventsByJam:        eventsByJam,
+		EventsOmitted:      eventsOmitted,
+		EventsLimit:        outEventLimit,
 		Settings:           cloneSettings(s.state.Settings),
 		RuntimeStatus:      rtStatus,
 		Models:             s.mergedModelsLocked(),
@@ -4110,6 +4126,37 @@ func cloneSettings(st AppSettings) AppSettings {
 	return st
 }
 
+// MaskAPIKey returns a redacted API key display hint suitable for remote clients.
+func MaskAPIKey(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return ""
+	}
+	r := []rune(trimmed)
+	if len(r) <= 8 {
+		return "****"
+	}
+	return string(r[:3]) + "***" + string(r[len(r)-4:])
+}
+
+// SanitizeAppSettingsForRemote clones AppSettings and redacts plaintext CustomModels[].APIKey values.
+func SanitizeAppSettingsForRemote(in AppSettings) AppSettings {
+	out := cloneSettings(in)
+	for i := range out.CustomModels {
+		rawKey := strings.TrimSpace(out.CustomModels[i].APIKey)
+		out.CustomModels[i].HasAPIKey = rawKey != ""
+		out.CustomModels[i].APIKeyHint = MaskAPIKey(rawKey)
+		out.CustomModels[i].APIKey = ""
+	}
+	return out
+}
+
+// SanitizeSnapshotForRemote returns a shallow-safe copy of snap with remote secrets redacted.
+func SanitizeSnapshotForRemote(snap StateSnapshot) StateSnapshot {
+	snap.Settings = SanitizeAppSettingsForRemote(snap.Settings)
+	return snap
+}
+
 func cloneCustomModels(in []CustomModelConfig) []CustomModelConfig {
 	if in == nil {
 		return nil
@@ -4131,6 +4178,8 @@ func normalizeCustomModels(raw []CustomModelConfig) []CustomModelConfig {
 		cm.Protocol = strings.ToLower(strings.TrimSpace(cm.Protocol))
 		cm.BaseURL = strings.TrimSpace(cm.BaseURL)
 		cm.APIKey = strings.TrimSpace(cm.APIKey)
+		cm.HasAPIKey = false
+		cm.APIKeyHint = ""
 		cm.ModelID = strings.TrimSpace(cm.ModelID)
 		if cm.ContextWindow < 0 {
 			cm.ContextWindow = 0

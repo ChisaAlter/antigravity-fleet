@@ -3,6 +3,7 @@ import {
   DEFAULT_COMPLEX_CREW_MODEL,
   DEFAULT_CREW_MODEL,
   DEFAULT_MAX_CREW,
+  DEFAULT_MODE,
   DEFAULT_THOUGHT_LEVEL,
   MAX_CONCURRENT_CREW_LIMIT,
   formatCustomModelId,
@@ -27,7 +28,7 @@ import {
   type WorkflowPolicy,
 } from '../../../shared/protocol';
 
-export type SettingsSectionId = 'general' | 'fleet' | 'models' | 'workflow' | 'runtime';
+export type SettingsSectionId = 'general' | 'fleet' | 'models' | 'workflow' | 'runtime' | 'remote';
 
 export interface SettingsSectionMeta {
   id: SettingsSectionId;
@@ -75,6 +76,14 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
     keywords:
       '运行环境 runtime acp 诊断 cli 路径 antigravityBinPath 登录 退出登录 探测 probe 远程节点 remote ssh host port 私钥 identityFile remoteBin remoteWorkspace',
   },
+  {
+    id: 'remote',
+    title: '手机远控与配对',
+    desc: '端到端加密中继、扫码绑定与托盘驻留',
+    keywords:
+      '手机 移动端 远控 配对 二维码 扫码 核对码 端到端加密 中继 relay 托盘 防休眠 设备解绑',
+    autoSave: true,
+  },
 ];
 
 export function matchesSettingsSection(sec: SettingsSectionMeta, query: string): boolean {
@@ -87,14 +96,14 @@ export function matchesSettingsSection(sec: SettingsSectionMeta, query: string):
 
 export const ACP_MODE_OPTIONS: Array<{ value: AcpMode; label: string; desc: string }> = [
   {
-    value: 'auto',
-    label: '全自动 (auto · 推荐默认)',
-    desc: '自动放行常规工具与命令调用，零打扰连续推进，推荐日常使用',
+    value: 'accept-edits',
+    label: '自动编辑 (accept-edits · 推荐默认)',
+    desc: '自动批准工作区内文件编辑，执行终端命令前仍询问人工审批',
   },
   {
-    value: 'accept-edits',
-    label: '自动编辑 (accept-edits)',
-    desc: '自动批准文件读写，执行终端命令前仍询问确认',
+    value: 'auto',
+    label: '全自动 (auto · 高自主)',
+    desc: '自动放行常规工具与可逆终端命令；需自行对 AI Agent 执行操作承担监督责任',
   },
   {
     value: 'default',
@@ -482,7 +491,7 @@ export function normalizeCrewDefaults(raw?: CrewDefaultsConfig | null): CrewDefa
     defaultProfile: {
       model: def?.model?.trim() || DEFAULT_CREW_MODEL,
       thoughtLevel: normalizeThoughtLevel(def?.thoughtLevel),
-      mode: (def?.mode as AcpMode) || 'auto',
+      mode: (def?.mode as AcpMode) || DEFAULT_MODE,
       executionTarget: (def?.executionTarget as CrewExecutionTarget) || 'local',
     },
     difficultyRouting: normalizeDifficultyRouting(raw?.difficultyRouting),

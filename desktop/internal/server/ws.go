@@ -10,18 +10,27 @@ import (
 
 	"github.com/coder/websocket"
 
+	"agy-captain-desktop/internal/remote"
 	"agy-captain-desktop/internal/store"
 )
 
+const (
+	wsPingInterval = 25 * time.Second
+	wsPongTimeout  = 10 * time.Second
+)
+
 type clientFrame struct {
-	Type      string          `json:"type"`
-	Token     string          `json:"token,omitempty"`
-	SinceSeq  int64           `json:"sinceSeq,omitempty"`
-	CaptainID string          `json:"captainId,omitempty"`
-	RootJamID string          `json:"rootJamId,omitempty"` // legacy subscribe scope alias
-	ID        string          `json:"id,omitempty"`
-	Method    string          `json:"method,omitempty"`
-	Params    json.RawMessage `json:"params,omitempty"`
+	Type        string          `json:"type"`
+	Token       string          `json:"token,omitempty"`
+	SinceSeq    int64           `json:"sinceSeq,omitempty"`
+	CaptainID   string          `json:"captainId,omitempty"`
+	RootJamID   string          `json:"rootJamId,omitempty"` // legacy subscribe scope alias
+	OmitEvents  bool            `json:"omitEvents,omitempty"`
+	Incremental bool            `json:"incremental,omitempty"`
+	TS          int64           `json:"ts,omitempty"`
+	ID          string          `json:"id,omitempty"`
+	Method      string          `json:"method,omitempty"`
+	Params      json.RawMessage `json:"params,omitempty"`
 }
 
 type serverFrame struct {
@@ -41,6 +50,8 @@ type serverFrame struct {
 	Text          string                  `json:"text,omitempty"`
 	Step          *store.DeltaStepPayload `json:"step,omitempty"`
 	Patch         *store.StatePatch       `json:"patch,omitempty"`
+	TS            int64                   `json:"ts,omitempty"`
+	Remote        *remote.RemoteStatus    `json:"remote,omitempty"`
 }
 
 type wsBufferedBroadcast struct {
@@ -50,7 +61,8 @@ type wsBufferedBroadcast struct {
 
 type wsClient struct {
 	srv          *Server
-	conn         *websocket.Conn
+	transport    frameTransport
+	session      SessionContext
 	connectionID string
 	sendCh       chan []byte
 	doneCh       chan struct{}
@@ -83,18 +95,59 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(maxWSMessageBytes)
 
+	connID := "ws_" + generateTokenHex(8)
 	client := &wsClient{
-		srv:          s,
-		conn:         conn,
-		connectionID: "ws_" + generateTokenHex(8),
+		srv:       s,
+		transport: &wsFrameTransport{conn: conn},
+		session: SessionContext{
+			Kind:         SessionLocal,
+			ConnectionID: connID,
+		},
+		connectionID: connID,
 		sendCh:       make(chan []byte, wsOutboundQueueCap),
 		doneCh:       make(chan struct{}),
 	}
 
+	s.serveClientSession(r.Context(), client, true)
+}
+
+// AttachRemoteSession registers a Noise-authenticated mobile connection as a first-class remote client.
+func (s *Server) AttachRemoteSession(parentCtx context.Context, device remote.PairedDevice, conn *remote.ChunkedNoiseConn) {
+	if conn == nil {
+		return
+	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		_ = conn.Close(websocket.StatusGoingAway, "server_shutdown")
+		return
+	}
+
+	connID := "rem_" + generateTokenHex(8)
+	client := &wsClient{
+		srv:       s,
+		transport: &noiseFrameTransport{conn: conn},
+		session: SessionContext{
+			Kind:         SessionRemote,
+			DeviceID:     device.DeviceID,
+			DeviceName:   device.DeviceName,
+			ConnectionID: connID,
+		},
+		connectionID:  connID,
+		sendCh:        make(chan []byte, wsOutboundQueueCap),
+		doneCh:        make(chan struct{}),
+		authenticated: true,
+	}
+
+	s.serveClientSession(parentCtx, client, false)
+}
+
+func (s *Server) serveClientSession(parentCtx context.Context, client *wsClient, requireTokenAuth bool) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		_ = conn.Close(websocket.StatusGoingAway, "server_shutdown")
+		_ = client.transport.Close(websocket.StatusGoingAway, "server_shutdown")
 		return
 	}
 	s.clients[client] = struct{}{}
@@ -105,27 +158,35 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		client.closeNow()
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
 	go client.writeLoop(ctx)
+	go client.pingLoop(ctx)
 
-	authTimer := time.AfterFunc(s.authTimeout, func() {
-		client.mu.RLock()
-		authed := client.authenticated
-		client.mu.RUnlock()
-		if !authed {
-			client.rejectUnauthorized("Authentication timeout")
-		}
-	})
-	defer authTimer.Stop()
+	var authTimer *time.Timer
+	if requireTokenAuth {
+		authTimer = time.AfterFunc(s.authTimeout, func() {
+			if !client.isAuthenticated() {
+				client.rejectUnauthorized("Authentication timeout")
+			}
+		})
+		defer authTimer.Stop()
+	} else {
+		client.sendFrame(serverFrame{
+			Type:          "auth_ok",
+			ServerVersion: s.serverVersion,
+			LatestSeq:     s.store.LatestSeq(),
+			ConnectionID:  client.connectionID,
+		})
+	}
 
 	for {
-		_, raw, err := conn.Read(ctx)
+		raw, err := client.transport.ReadFrame(ctx)
 		if err != nil {
 			return
 		}
-		s.handleWSMessage(client, authTimer, raw)
+		s.handleWSMessage(ctx, client, authTimer, raw)
 	}
 }
 
@@ -135,7 +196,7 @@ func (s *Server) removeClient(c *wsClient) {
 	s.mu.Unlock()
 }
 
-func (s *Server) handleWSMessage(c *wsClient, authTimer *time.Timer, raw []byte) {
+func (s *Server) handleWSMessage(connCtx context.Context, c *wsClient, authTimer *time.Timer, raw []byte) {
 	var frame clientFrame
 	if err := json.Unmarshal(raw, &frame); err != nil {
 		if !c.isAuthenticated() {
@@ -153,7 +214,9 @@ func (s *Server) handleWSMessage(c *wsClient, authTimer *time.Timer, raw []byte)
 			c.rejectUnauthorized("Invalid token")
 			return
 		}
-		authTimer.Stop()
+		if authTimer != nil {
+			authTimer.Stop()
+		}
 		c.setAuthenticated(true)
 		c.sendFrame(serverFrame{
 			Type:          "auth_ok",
@@ -165,6 +228,12 @@ func (s *Server) handleWSMessage(c *wsClient, authTimer *time.Timer, raw []byte)
 	}
 
 	switch frame.Type {
+	case "ping":
+		c.sendFrame(serverFrame{
+			Type: "pong",
+			TS:   frame.TS,
+		})
+
 	case "subscribe":
 		scope := strings.TrimSpace(frame.CaptainID)
 		if scope == "" {
@@ -172,11 +241,12 @@ func (s *Server) handleWSMessage(c *wsClient, authTimer *time.Timer, raw []byte)
 		}
 
 		// Begin buffering live broadcasts before taking snapshot so no events or patches
-		// emitted during SnapshotFor -> setSubscribed are lost.
+		// emitted during SnapshotWithOptions -> setSubscribed are lost.
 		c.beginSubscribe(scope)
 
 		latestSeq := s.store.LatestSeq()
 		backlogResynced := false
+		incrementalHit := false
 		if frame.SinceSeq > 0 && frame.SinceSeq <= latestSeq {
 			events := s.store.EventsSince(frame.SinceSeq, scope)
 			if len(events) > wsResyncThreshold {
@@ -191,6 +261,7 @@ func (s *Server) handleWSMessage(c *wsClient, authTimer *time.Timer, raw []byte)
 					},
 				})
 			} else {
+				incrementalHit = frame.Incremental
 				for _, ev := range events {
 					evCopy := ev
 					c.sendFrame(serverFrame{
@@ -202,9 +273,17 @@ func (s *Server) handleWSMessage(c *wsClient, authTimer *time.Timer, raw []byte)
 			}
 		}
 
-		snap := s.store.SnapshotFor(scope, 300)
+		omitEvents := frame.OmitEvents || incrementalHit
+		snap := s.store.SnapshotWithOptions(store.SnapshotOptions{
+			CaptainID:  scope,
+			EventLimit: 300,
+			OmitEvents: omitEvents,
+		})
 		for _, j := range snap.Jams {
 			s.setCachedJamCaptain(j.ID, wsScopeKeyForJam(j))
+		}
+		if c.session.Kind == SessionRemote {
+			snap = store.SanitizeSnapshotForRemote(snap)
 		}
 		c.sendFrame(serverFrame{
 			Type:     "snapshot",
@@ -244,8 +323,9 @@ func (s *Server) handleWSMessage(c *wsClient, authTimer *time.Timer, raw []byte)
 		reqID := frame.ID
 		method := frame.Method
 		params := append(json.RawMessage(nil), frame.Params...)
+		rpcCtx := WithSessionContext(connCtx, c.session)
 		go func() {
-			res, rpcErr := s.handleRPC(context.Background(), method, params)
+			res, rpcErr := s.handleRPC(rpcCtx, method, params)
 			if rpcErr != nil {
 				c.sendFrame(serverFrame{
 					Type:  "rpc_result",
@@ -287,6 +367,7 @@ func (s *Server) BroadcastDelta(jamID, runID, stream, text string, step *store.D
 }
 
 // BroadcastStatePatch pushes a state_patch ServerFrame to all authenticated & subscribed clients.
+// Remote clients always receive a redacted Settings copy so plaintext CustomModels[].APIKey never leaks.
 func (s *Server) BroadcastStatePatch(patch store.StatePatch) {
 	for _, j := range patch.Jams {
 		s.setCachedJamCaptain(j.ID, wsScopeKeyForJam(j))
@@ -299,27 +380,48 @@ func (s *Server) BroadcastStatePatch(patch store.StatePatch) {
 	}
 	s.mu.RUnlock()
 
-	var sharedPayload []byte
+	var localSharedPayload []byte
+	var remoteSharedPayload []byte
 	for _, c := range clients {
 		if !c.isInterestedInBroadcast() {
 			continue
 		}
 		capScope := c.getCaptainScope()
+		isRemote := c.session.Kind == SessionRemote
 		if capScope == "" {
-			if sharedPayload == nil {
+			if isRemote && patch.Settings != nil {
+				if remoteSharedPayload == nil {
+					remotePatch := patch
+					sanitized := store.SanitizeAppSettingsForRemote(*patch.Settings)
+					remotePatch.Settings = &sanitized
+					data, err := json.Marshal(serverFrame{Type: "state_patch", Patch: &remotePatch})
+					if err != nil {
+						continue
+					}
+					remoteSharedPayload = data
+				}
+				c.deliverBroadcast(remoteSharedPayload, 0)
+				continue
+			}
+
+			if localSharedPayload == nil {
 				data, err := json.Marshal(serverFrame{Type: "state_patch", Patch: &patch})
 				if err != nil {
 					return
 				}
-				sharedPayload = data
+				localSharedPayload = data
 			}
-			c.deliverBroadcast(sharedPayload, 0)
+			c.deliverBroadcast(localSharedPayload, 0)
 			continue
 		}
 
 		filtered := s.filterPatchForCaptain(patch, capScope)
 		if filtered == nil {
 			continue
+		}
+		if isRemote && filtered.Settings != nil {
+			sanitized := store.SanitizeAppSettingsForRemote(*filtered.Settings)
+			filtered.Settings = &sanitized
 		}
 		data, err := json.Marshal(serverFrame{Type: "state_patch", Patch: filtered})
 		if err != nil {
@@ -335,6 +437,74 @@ func (s *Server) BroadcastStatePatch(patch store.StatePatch) {
 			delete(s.jamCaptainCache, id)
 		}
 		s.captainCacheMu.Unlock()
+	}
+
+	if s.remoteMgr != nil {
+		wakeCategory := ""
+		for _, ask := range patch.Asks {
+			if ask.Status == store.AskStatusLive {
+				wakeCategory = "needs_you"
+				break
+			}
+		}
+		if wakeCategory == "" {
+			for _, j := range patch.Jams {
+				if j.Status == store.JamStatusError {
+					wakeCategory = "error"
+					break
+				}
+				if j.Status == store.JamStatusWaiting || j.FinalState == "pending_user" {
+					wakeCategory = "needs_you"
+				}
+			}
+		}
+		if wakeCategory != "" {
+			go s.remoteMgr.NotifyOfflineDevices(wakeCategory)
+		}
+	}
+}
+
+// BroadcastRemoteState pushes pairing/device/relay status updates exclusively to local desktop clients.
+func (s *Server) BroadcastRemoteState(status remote.RemoteStatus) {
+	s.mu.RLock()
+	clients := make([]*wsClient, 0, len(s.clients))
+	for c := range s.clients {
+		if c.session.Kind == SessionLocal {
+			clients = append(clients, c)
+		}
+	}
+	s.mu.RUnlock()
+
+	if len(clients) == 0 {
+		return
+	}
+	data, err := json.Marshal(serverFrame{
+		Type:   "remote_state",
+		Remote: &status,
+	})
+	if err != nil {
+		return
+	}
+	for _, c := range clients {
+		if c.isInterestedInBroadcast() {
+			c.enqueueBroadcast(data)
+		}
+	}
+}
+
+// RevokeRemoteDeviceConnections closes active sessions belonging to deviceID immediately.
+func (s *Server) RevokeRemoteDeviceConnections(deviceID string) {
+	s.mu.RLock()
+	var targets []*wsClient
+	for c := range s.clients {
+		if c.session.Kind == SessionRemote && c.session.DeviceID == deviceID {
+			targets = append(targets, c)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, c := range targets {
+		c.closeWithStatus(remote.RelayCloseForbidden, "device_revoked")
 	}
 }
 
@@ -686,8 +856,35 @@ func (c *wsClient) writeLoop(ctx context.Context) {
 				}
 				c.mu.Unlock()
 			}
+			if c.transport == nil {
+				continue
+			}
 			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := c.conn.Write(writeCtx, websocket.MessageText, msg)
+			err := c.transport.WriteFrame(writeCtx, msg)
+			cancel()
+			if err != nil {
+				c.closeNow()
+				return
+			}
+		}
+	}
+}
+
+func (c *wsClient) pingLoop(ctx context.Context) {
+	if c.transport == nil {
+		return
+	}
+	ticker := time.NewTicker(wsPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.doneCh:
+			return
+		case <-ticker.C:
+			pCtx, cancel := context.WithTimeout(ctx, wsPongTimeout)
+			err := c.transport.Ping(pCtx)
 			cancel()
 			if err != nil {
 				c.closeNow()
@@ -705,9 +902,9 @@ func (c *wsClient) rejectUnauthorized(message string) {
 			Message: message,
 		},
 	})
-	if err == nil {
+	if err == nil && c.transport != nil {
 		writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = c.conn.Write(writeCtx, websocket.MessageText, data)
+		_ = c.transport.WriteFrame(writeCtx, data)
 		cancel()
 	}
 	c.closeWithStatus(wsAuthCloseCode, "unauthorized")
@@ -724,7 +921,9 @@ func (c *wsClient) closeWithStatus(code websocket.StatusCode, reason string) {
 	close(c.doneCh)
 	c.mu.Unlock()
 
-	_ = c.conn.Close(code, reason)
+	if c.transport != nil {
+		_ = c.transport.Close(code, reason)
+	}
 }
 
 func (c *wsClient) closeNow() {
@@ -738,5 +937,7 @@ func (c *wsClient) closeNow() {
 	close(c.doneCh)
 	c.mu.Unlock()
 
-	_ = c.conn.CloseNow()
+	if c.transport != nil {
+		_ = c.transport.CloseNow()
+	}
 }

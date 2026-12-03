@@ -295,11 +295,15 @@ export const RuntimeSection: React.FC<RuntimeSectionProps> = React.memo(
             </span>
             <div>
               <div style={{ fontWeight: 600, color: 'var(--fg-primary)', marginBottom: 2 }}>
-                官方条款合规边界声明（antigravity.google/terms）
+                官方条款合规边界与隐私声明（antigravity.google/terms · 2026-12-01）
               </div>
               <div>
-                本应用为独立第三方 ACP 桌面客户端，与 Google LLC 无隶属关系。仅调用未修改的官方{' '}
-                <code>agy acp --stdio</code> 与标准 ACP/MCP/Prompt 扩展，不读取、提取、池化或代理 OAuth 凭证，也不作为原始模型代理；请根据自身场景对 AI Agent 操作与权限审批承担监督责任。
+                白洞（Whitehole）为独立第三方多智能体桌面工作台，与 Google LLC 无隶属、合作或官方背书关系，
+                <em>Google Antigravity™</em> 为 Google LLC 商标。本客户端以 <code>whitehole-desktop</code>{' '}
+                如实标识，仅通过受支持的 ACP / MCP / Prompt 扩展调用未修改的官方 <code>agy acp --stdio</code>，
+                零 OAuth 凭证读取或池化、零原始模型代理。注意：个人 Google 账号默认可能将交互数据用于改进模型，如需隐私隔离请开启上方{' '}
+                <code>--disable-telemetry</code> 或在 Google 账号侧关闭数据共享；默认采用 <code>accept-edits</code>{' '}
+                安全权限基线与自动唤醒 8 轮熔断保护，你仍需对 AI Agent 的文件与命令操作承担最终监督责任。
               </div>
             </div>
           </div>

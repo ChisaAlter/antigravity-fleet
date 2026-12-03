@@ -231,11 +231,11 @@ export function isFinalState(value: unknown): value is FinalState {
 
 export const DEFAULT_MODEL = 'gemini-4-neon-high';
 export const DEFAULT_THOUGHT_LEVEL = 'high';
-export const DEFAULT_MODE: AcpMode = 'auto';
+export const DEFAULT_MODE: AcpMode = 'accept-edits';
 export const DEFAULT_DISPATCH_MODE: DispatchMode = 'auto_async';
 export const DEFAULT_THEME: ThemePreference = 'system';
 export const DEFAULT_MAX_CREW = 3;
-export const MAX_CONCURRENT_CREW_LIMIT = 99;
+export const MAX_CONCURRENT_CREW_LIMIT = 12;
 export const DEFAULT_COMPACT_AT = 400000;
 
 export const DEFAULT_CAPTAIN_MODEL = DEFAULT_MODEL;
@@ -257,6 +257,9 @@ export interface CustomModelConfig {
   protocol: CustomModelProtocol;
   baseUrl: string;
   apiKey: string;
+  hasApiKey?: boolean;
+  apiKeyHint?: string;
+  clearApiKey?: boolean;
   modelId: string;
   contextWindow?: number;
   supportsThinking?: boolean;
@@ -785,50 +788,6 @@ export const ANTIGRAVITY_MODELS: AntigravityModelInfo[] = [
     group: 'Gemini 3.8',
     reasoning: 'low',
   },
-
-  // Partner (Built into Antigravity)
-  {
-    id: 'claude-opus-5-5-high',
-    displayName: 'Claude Opus 5.5 (High)',
-    group: 'Partner',
-    reasoning: 'high',
-  },
-  {
-    id: 'claude-opus-5-5-medium',
-    displayName: 'Claude Opus 5.5 (Medium)',
-    group: 'Partner',
-    reasoning: 'medium',
-  },
-  {
-    id: 'claude-opus-5-5-low',
-    displayName: 'Claude Opus 5.5 (Low)',
-    group: 'Partner',
-    reasoning: 'low',
-  },
-  {
-    id: 'claude-sonnet-5-5-high',
-    displayName: 'Claude Sonnet 5.5 (High)',
-    group: 'Partner',
-    reasoning: 'high',
-  },
-  {
-    id: 'claude-sonnet-5-5-medium',
-    displayName: 'Claude Sonnet 5.5 (Medium)',
-    group: 'Partner',
-    reasoning: 'medium',
-  },
-  {
-    id: 'claude-sonnet-5-5-low',
-    displayName: 'Claude Sonnet 5.5 (Low)',
-    group: 'Partner',
-    reasoning: 'low',
-  },
-  {
-    id: 'gpt-oss-120b-medium',
-    displayName: 'GPT-OSS 120B (Medium)',
-    group: 'Partner',
-    reasoning: 'medium',
-  },
 ];
 
 const ANTIGRAVITY_MODEL_MAP = new Map<string, AntigravityModelInfo>(
@@ -955,37 +914,6 @@ export const ANTIGRAVITY_MODEL_FAMILIES: AntigravityModelFamily[] = [
       high: 'gemini-3.8-flash-high',
     },
     defaultEffort: 'high',
-  },
-
-  // Partner
-  {
-    id: 'claude-opus-5-5',
-    displayName: 'Claude Opus 5.5',
-    group: 'Partner',
-    variants: {
-      low: 'claude-opus-5-5-low',
-      medium: 'claude-opus-5-5-medium',
-      high: 'claude-opus-5-5-high',
-    },
-    defaultEffort: 'high',
-  },
-  {
-    id: 'claude-sonnet-5-5',
-    displayName: 'Claude Sonnet 5.5',
-    group: 'Partner',
-    variants: {
-      low: 'claude-sonnet-5-5-low',
-      medium: 'claude-sonnet-5-5-medium',
-      high: 'claude-sonnet-5-5-high',
-    },
-    defaultEffort: 'high',
-  },
-  {
-    id: 'gpt-oss-120b-medium',
-    displayName: 'GPT-OSS 120B',
-    group: 'Partner',
-    variants: { medium: 'gpt-oss-120b-medium' },
-    defaultEffort: 'medium',
   },
 ];
 
@@ -2137,11 +2065,81 @@ export interface StateSnapshot {
   asks: PendingAsk[];
   worktrees: WorktreeRecord[];
   eventsByJam: Record<JamId, EventRecord[]>;
+  eventsOmitted?: boolean;
+  eventsLimit?: number;
   settings: AppSettings;
   runtimeStatus: RuntimeEnvironmentStatus;
   models: AntigravityModelInfo[];
   recentWorkspaces: WorkspaceOption[];
   interruptedNotices?: InterruptedNotice[];
+}
+
+export interface PairedDevice {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  noisePubB64: string;
+  pairedAt: string;
+  lastSeenAt: string;
+  pushToken?: string;
+}
+
+export interface ActivePairingInfo {
+  pairId: string;
+  pairUri: string;
+  qrDataUrl: string;
+  expiresAt: string;
+  expiresUnix: number;
+  stage: 'waiting_scan' | 'awaiting_approval' | string;
+  sas?: string;
+  pendingDeviceName?: string;
+  pendingPlatform?: string;
+  pendingDeviceId?: string;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  relayUrl: string;
+  hostId: string;
+  hostName: string;
+  hostNoisePubB64: string;
+  closeToTray: boolean;
+  keepAwakeWhileActive: boolean;
+  relayState: 'disabled' | 'connecting' | 'connected' | 'error' | 'suspended' | string;
+  relayError?: string;
+  activeConnections: number;
+  onlineDeviceIds: string[];
+  devices: PairedDevice[];
+  activePairing?: ActivePairingInfo | null;
+}
+
+export interface HostBrowseRoot {
+  label: string;
+  path: string;
+  kind: 'home' | 'project' | 'drive' | string;
+}
+
+export interface HostBrowseEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isGit: boolean;
+  selectable: boolean;
+}
+
+export interface HostBrowseResult {
+  path: string;
+  parentPath?: string;
+  selectable: boolean;
+  roots: HostBrowseRoot[];
+  entries: HostBrowseEntry[];
+}
+
+export interface AvatarAssetData {
+  avatar: string;
+  filename: string;
+  mimeType: string;
+  dataBase64: string;
 }
 
 export interface StatePatch {
@@ -2209,7 +2207,9 @@ export interface FilePreviewResult {
 export interface RpcContracts {
   // System & Runtime
   'state.snapshot': {
-    params: { captainId?: CaptainId; rootJamId?: JamId; eventLimit?: number } | undefined;
+    params:
+      | { captainId?: CaptainId; rootJamId?: JamId; eventLimit?: number; omitEvents?: boolean }
+      | undefined;
     result: StateSnapshot;
   };
   'runtime.status': {
@@ -2409,6 +2409,7 @@ export interface RpcContracts {
   // Custom Models (v6)
   'models.testCustom': {
     params: {
+      modelConfigId?: string;
       protocol: CustomModelProtocol;
       baseUrl: string;
       apiKey: string;
@@ -2656,6 +2657,54 @@ export interface RpcContracts {
     params: { path: string; maxBytes?: number };
     result: FilePreviewResult;
   };
+
+  // Remote Relay, Pairing, Assets & Directory Browsing
+  'remote.status': {
+    params: Record<string, never> | undefined;
+    result: RemoteStatus;
+  };
+  'remote.updateConfig': {
+    params: {
+      enabled?: boolean;
+      relayUrl?: string;
+      hostName?: string;
+      closeToTray?: boolean;
+      keepAwakeWhileActive?: boolean;
+    };
+    result: RemoteStatus;
+  };
+  'remote.startPairing': {
+    params: { ttlSeconds?: number } | undefined;
+    result: ActivePairingInfo;
+  };
+  'remote.cancelPairing': {
+    params: Record<string, never> | undefined;
+    result: { canceled: boolean };
+  };
+  'remote.approvePairing': {
+    params: { pairId?: string; deviceName?: string };
+    result: { approved: boolean; device: PairedDevice };
+  };
+  'remote.rejectPairing': {
+    params: { pairId?: string };
+    result: { rejected: boolean };
+  };
+  'remote.listDevices': {
+    params: Record<string, never> | undefined;
+    result: { devices: PairedDevice[]; onlineDeviceIds: string[] };
+  };
+  'remote.revokeDevice': {
+    params: { deviceId: string };
+    result: { revoked: boolean; deviceId: string };
+  };
+  'asset.getAvatar': {
+    params: { avatar: string };
+    result: AvatarAssetData;
+  };
+  'host.browseDir': {
+    params: { path?: string } | undefined;
+    result: HostBrowseResult;
+  };
 }
 
 export type RpcMethod = keyof RpcContracts;
@@ -2668,12 +2717,22 @@ export type RpcResult<M extends RpcMethod> = RpcContracts[M]['result'];
 
 export type ClientFrame<M extends RpcMethod = RpcMethod> =
   | { type: 'auth'; token: string }
-  | { type: 'subscribe'; sinceSeq: number; captainId?: CaptainId; rootJamId?: JamId }
+  | { type: 'ping'; ts?: number }
+  | {
+      type: 'subscribe';
+      sinceSeq: number;
+      captainId?: CaptainId;
+      rootJamId?: JamId;
+      omitEvents?: boolean;
+      incremental?: boolean;
+    }
   | { type: 'rpc'; id: string; method: M; params: RpcParams<M> };
 
 export type ServerFrame =
   | { type: 'auth_ok'; serverVersion: string; latestSeq: number; connectionId?: string }
   | { type: 'auth_error'; error: RpcError }
+  | { type: 'pong'; ts?: number }
+  | { type: 'remote_state'; remote: RemoteStatus }
   | { type: 'event'; seq: number; payload: EventRecord }
   | { type: 'snapshot'; snapshot: StateSnapshot }
   | {

@@ -47,6 +47,7 @@ import { Modals, type ModalState } from './components/Modals';
 import { NeedsYouInbox } from './components/NeedsYouInbox';
 import { SessionWorkspace } from './components/SessionWorkspace';
 import { SettingsView } from './components/SettingsView';
+import { RemotePairApprovalModal } from './components/settings/RemoteSection';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
 import { ToastProvider, useToast } from './components/Toast';
 import { formatAltShortcut, formatShortcut, isMacOS } from './platform';
@@ -1611,7 +1612,7 @@ const AppInner: React.FC = () => {
   }, [snapshot !== null, splitCrewLoadJamId, splitCrewJamUnread]);
 
   const stripContextTitle = useMemo(() => {
-    if (!snapshot) return '反重力舰队';
+    if (!snapshot) return '白洞';
     if (viewMode === 'settings') return '全局设置';
     if (viewMode === 'needs_you') {
       return liveAskCount > 0 ? `待你审批 (${liveAskCount})` : '待你审批';
@@ -1625,7 +1626,7 @@ const AppInner: React.FC = () => {
       }
       return activeCaptain.alias;
     }
-    return '反重力舰队';
+    return '白洞';
   }, [snapshot, viewMode, liveAskCount, activeSessionJam, activeCaptain, activeJam]);
 
   const handleReconnect = useCallback(() => bridge.forceReconnect(), []);
@@ -1843,7 +1844,7 @@ const AppInner: React.FC = () => {
           <div className="capy-strip-left no-drag">
             <span className="capy-header-brand">
               <IconBrandBadge size={17} />
-              <span>反重力舰队</span>
+              <span>白洞</span>
             </span>
           </div>
           <div className="capy-strip-spacer" />
@@ -1858,8 +1859,8 @@ const AppInner: React.FC = () => {
                 </div>
                 <div className="empty-welcome-title">
                   {store.status === 'error'
-                    ? '无法连接到反重力舰队后端'
-                    : '反重力舰队 · Antigravity Fleet 多智能体工作台'}
+                    ? '无法连接到白洞后端'
+                    : '白洞 · Whitehole 多智能体工作台'}
                 </div>
                 <div className="empty-welcome-sub">
                   {store.errorMessage || '正在通过本地安全服务连接官方 acp --stdio 运行时…'}
@@ -2271,6 +2272,7 @@ const AppInner: React.FC = () => {
             <SettingsView
               settings={settings}
               runtimeStatus={runtimeStatus}
+              remoteStatus={store.remoteStatus}
               models={allModels}
               recentWorkspaces={recentWorkspaces}
               onSetTheme={handleSetTheme}
@@ -2350,7 +2352,7 @@ const AppInner: React.FC = () => {
               <header className="capy-card-header">
                 <span className="capy-header-brand">
                   <IconBrandBadge size={17} />
-                  <span>反重力舰队</span>
+                  <span>白洞</span>
                 </span>
               </header>
 
@@ -2358,7 +2360,7 @@ const AppInner: React.FC = () => {
                 <div className="empty-welcome-emblem">
                   <IconAntigravityHelm size={52} />
                 </div>
-                <div className="empty-welcome-title">欢迎来到反重力舰队</div>
+                <div className="empty-welcome-title">欢迎来到白洞</div>
                 <div className="empty-welcome-sub">
                   创建你的第一位常驻船长，由它通过官方 ACP 调度多船员并行开发、管理任务板与 Captain Drive，并在独立 Worktree 中安全验收合并代码；也可以随时秒开轻量独立会话。
                 </div>
@@ -2571,6 +2573,8 @@ const AppInner: React.FC = () => {
           onClose={() => setLightboxImage(null)}
         />
       )}
+
+      <RemotePairApprovalModal pairing={store.remoteStatus?.activePairing ?? null} />
 
       <CommandPalette
         open={cmdPaletteOpen}

@@ -1,0 +1,17 @@
+services:
+  relay:
+    build: .
+    container_name: agy-captain-relay
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      RELAY_ADDR: ":8787"
+      RELAY_MAX_HOSTS: "4096"
+      RELAY_MAX_CONNS_PER_HOST: "16"
+      RELAY_RATE_LIMIT_PER_MIN: "120"
+      RELAY_TRUST_PROXY: "true"
+      # RELAY_METRICS_TOKEN: "change-me"
+      # RELAY_PUSH_WEBHOOK_URL: "https://push-gateway.example.com/wake"
+      # RELAY_PUSH_WEBHOOK_TOKEN: "change-me"
+      # RELAY_PUSH_TIMEOUT_MS: "3000"

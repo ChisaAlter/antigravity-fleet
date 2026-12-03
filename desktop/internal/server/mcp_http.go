@@ -1984,11 +1984,72 @@ func (s *Server) mcpToolTaskUpdate(captainID string, rawArgs json.RawMessage) mc
 		updated = commented
 	}
 
-	s.BroadcastStatePatch(store.StatePatch{
+	patch := store.StatePatch{
 		Tasks: []store.CaptainTask{updated},
-	})
+	}
+
+	var remainingOpenTasks []map[string]any
+	if updated.Status == store.TaskStatusDone || updated.Status == store.TaskStatusCanceled {
+		allTasks := s.store.ListTasks(captainID, "")
+		assigneeID := strings.TrimSpace(updated.AssigneeCrewID)
+		assigneeHasOpenTask := false
+		remainingOpenTasks = make([]map[string]any, 0)
+		for _, t := range allTasks {
+			if t.Status == store.TaskStatusDone || t.Status == store.TaskStatusCanceled {
+				continue
+			}
+			if assigneeID != "" && t.AssigneeCrewID == assigneeID {
+				assigneeHasOpenTask = true
+			}
+			remainingOpenTasks = append(remainingOpenTasks, map[string]any{
+				"id":             t.ID,
+				"code":           t.Code,
+				"title":          t.Title,
+				"status":         t.Status,
+				"assigneeCrewId": t.AssigneeCrewID,
+			})
+		}
+
+		if assigneeID != "" && !assigneeHasOpenTask {
+			if crew, ok := s.store.GetJam(assigneeID); ok &&
+				(crew.Status == store.JamStatusDone || crew.Status == store.JamStatusIdle) &&
+				crew.Unread {
+				hasActiveWorktree := false
+				if wtID := strings.TrimSpace(crew.WorktreeID); wtID != "" {
+					if wt, wtOk := s.store.GetWorktree(wtID); wtOk && wt.Status == "active" {
+						hasActiveWorktree = true
+					}
+				}
+				if !hasActiveWorktree && len(s.store.ListAsks(crew.ID, store.AskStatusLive)) == 0 {
+					if clearedCrew, clearedOk := s.store.UpdateJam(crew.ID, func(j *store.Jam) {
+						j.Unread = false
+					}); clearedOk {
+						patch.Jams = append(patch.Jams, clearedCrew)
+						if cCard, cOk := s.store.BuildThreadCard(clearedCrew.ID); cOk {
+							patch.Cards = append(patch.Cards, cCard)
+						}
+						if capCard, capOk := s.store.BuildThreadCard(captainID); capOk {
+							patch.Cards = append(patch.Cards, capCard)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	s.BroadcastStatePatch(patch)
 
 	res := map[string]any{"task": updated}
+	if updated.Status == store.TaskStatusDone || updated.Status == store.TaskStatusCanceled {
+		res["remainingOpenCount"] = len(remainingOpenTasks)
+		res["remainingOpenTasks"] = remainingOpenTasks
+		if len(remainingOpenTasks) > 0 {
+			res["hint"] = fmt.Sprintf(
+				"任务板尚有 %d 个未闭环任务（含 in_review / in_progress），请核验已被修复或覆盖的前置任务并一并调用 task_update(status=\"done\") 核销后再结项。",
+				len(remainingOpenTasks),
+			)
+		}
+	}
 	if updated.Status == store.TaskStatusDone {
 		unlocked := s.store.FindUnlockedTasksByDone(captainID, updated.ID)
 		res["unlockedTasks"] = unlocked

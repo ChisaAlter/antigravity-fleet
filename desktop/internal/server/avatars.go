@@ -286,6 +286,55 @@ func (s *Server) cleanupOrphanAvatarAsset(avatarSpec string) {
 	_ = os.Remove(target)
 }
 
+// AvatarAssetData is returned by the asset.getAvatar RPC for encrypted remote clients.
+type AvatarAssetData struct {
+	Avatar     string `json:"avatar"`
+	Filename   string `json:"filename"`
+	MimeType   string `json:"mimeType"`
+	DataBase64 string `json:"dataBase64"`
+}
+
+func (s *Server) getAvatarAssetData(rawAvatar string) (AvatarAssetData, *RPCError) {
+	trimmed := strings.TrimSpace(rawAvatar)
+	if trimmed == "" {
+		return AvatarAssetData{}, &RPCError{Code: "INVALID_PARAMS", Message: "avatar 参数不能为空"}
+	}
+	filename := trimmed
+	if strings.HasPrefix(trimmed, store.AvatarAssetPrefix) {
+		parsed, ok := store.ParseAvatarAssetFilename(trimmed)
+		if !ok {
+			return AvatarAssetData{}, &RPCError{Code: "INVALID_PARAMS", Message: "非法的本地头像资产标识"}
+		}
+		filename = parsed
+	}
+	if !isValidAvatarFilename(filename) {
+		return AvatarAssetData{}, &RPCError{Code: "INVALID_PARAMS", Message: "非法的本地头像文件名"}
+	}
+	target, info, err := resolveSafeAvatarFile(s.store, filename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return AvatarAssetData{}, &RPCError{Code: "NOT_FOUND", Message: "头像资源不存在"}
+		}
+		return AvatarAssetData{}, &RPCError{Code: "FORBIDDEN", Message: fmt.Sprintf("拒绝访问头像资源: %v", err)}
+	}
+	if info.Size() > maxAvatarAssetBytes {
+		return AvatarAssetData{}, &RPCError{Code: "PAYLOAD_TOO_LARGE", Message: "头像资源超出大小限制"}
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return AvatarAssetData{}, &RPCError{Code: "READ_ERROR", Message: fmt.Sprintf("读取头像资源失败: %v", err)}
+	}
+	if len(data) > maxAvatarAssetBytes {
+		return AvatarAssetData{}, &RPCError{Code: "PAYLOAD_TOO_LARGE", Message: "头像资源超出大小限制"}
+	}
+	return AvatarAssetData{
+		Avatar:     store.AvatarAssetPrefix + filename,
+		Filename:   filename,
+		MimeType:   avatarContentTypeForExt(filepath.Ext(filename)),
+		DataBase64: base64.StdEncoding.EncodeToString(data),
+	}, nil
+}
+
 func (s *Server) handleAvatarAsset(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, avatarRoutePrefix) {
 		http.NotFound(w, r)

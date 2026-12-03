@@ -3,6 +3,7 @@ import {
   CREW_TIER_META,
   DEFAULT_COMPLEX_CREW_MODEL,
   DEFAULT_CREW_MODEL,
+  DEFAULT_MODE,
   DEFAULT_THOUGHT_LEVEL,
   MAX_CONCURRENT_CREW_LIMIT,
   type AcpMode,
@@ -266,7 +267,7 @@ export const FleetSection: React.FC<FleetSectionProps> = React.memo(
             <span>船员默认权限模式</span>
             <select
               className="field-select"
-              value={crewDefaultProfile.mode || 'auto'}
+              value={crewDefaultProfile.mode || DEFAULT_MODE}
               onChange={(e) => onUpdateCrewDefaultProfile({ mode: e.target.value as AcpMode })}
             >
               {ACP_MODE_OPTIONS.map((opt) => (

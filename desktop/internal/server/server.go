@@ -23,6 +23,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"agy-captain-desktop/internal/remote"
 	"agy-captain-desktop/internal/store"
 )
 
@@ -53,10 +54,11 @@ type Options struct {
 	OpenExternal     OpenExternalFunc
 	OpenPath         OpenPathFunc
 	ShowItemInFolder ShowItemInFolderFunc
-	ApplyTheme       ApplyThemeFunc
-	ApplyTaskbar     ApplyTaskbarFunc
-	ServerVersion    string
-	AuthTimeout      time.Duration
+	ApplyTheme          ApplyThemeFunc
+	ApplyTaskbar        ApplyTaskbarFunc
+	OnActiveWorkChanged func(active bool)
+	ServerVersion       string
+	AuthTimeout         time.Duration
 }
 
 // RPCError matches the frontend RpcError contract in src/shared/protocol.ts.
@@ -87,14 +89,16 @@ type Server struct {
 	openExternal     OpenExternalFunc
 	openPath         OpenPathFunc
 	showItemInFolder ShowItemInFolderFunc
-	applyTheme       ApplyThemeFunc
-	applyTaskbar     ApplyTaskbarFunc
-	serverVersion    string
-	authTimeout      time.Duration
-	hasCustomFactory bool
-	dshHost          DSHHostBridge
+	applyTheme          ApplyThemeFunc
+	applyTaskbar        ApplyTaskbarFunc
+	onActiveWorkChanged func(active bool)
+	serverVersion       string
+	authTimeout         time.Duration
+	hasCustomFactory    bool
+	dshHost             DSHHostBridge
 
-	acpMgr *ACPManager
+	acpMgr    *ACPManager
+	remoteMgr *remote.Manager
 
 	mu            sync.RWMutex
 	avatarMu      sync.Mutex
@@ -149,17 +153,29 @@ func New(opts Options) (*Server, error) {
 		openExternal:     opts.OpenExternal,
 		openPath:         opts.OpenPath,
 		showItemInFolder: opts.ShowItemInFolder,
-		applyTheme:       opts.ApplyTheme,
-		applyTaskbar:     opts.ApplyTaskbar,
-		serverVersion:    version,
-		authTimeout:      authTimeout,
-		hasCustomFactory: opts.ClientFactory != nil,
-		dshHost:          opts.DSHHost,
-		clients:          make(map[*wsClient]struct{}),
-		jamCaptainCache:  make(map[string]string),
-		gitCache:         newGitProbeCache(),
-		skillsCache:      newSkillsCache(),
+		applyTheme:          opts.ApplyTheme,
+		applyTaskbar:        opts.ApplyTaskbar,
+		onActiveWorkChanged: opts.OnActiveWorkChanged,
+		serverVersion:       version,
+		authTimeout:         authTimeout,
+		hasCustomFactory:    opts.ClientFactory != nil,
+		dshHost:             opts.DSHHost,
+		clients:             make(map[*wsClient]struct{}),
+		jamCaptainCache:     make(map[string]string),
+		gitCache:            newGitProbeCache(),
+		skillsCache:         newSkillsCache(),
 	}
+
+	remoteStore, err := remote.LoadOrInit(opts.Store.DataDir())
+	if err != nil {
+		return nil, fmt.Errorf("init remote store: %w", err)
+	}
+	s.remoteMgr = remote.NewManager(remoteStore, remote.ManagerCallbacks{
+		ServerVersion:   version,
+		AttachSession:   s.AttachRemoteSession,
+		OnStateChanged:  s.BroadcastRemoteState,
+		RevokeConnClose: s.RevokeRemoteDeviceConnections,
+	})
 
 	// Pre-populate jam->captain routing cache from persisted store state so scoped WS
 	// subscribers never miss RemovedJamIDs even right after a restart.
@@ -227,6 +243,9 @@ func (s *Server) Start() error {
 	}
 	if !s.hasCustomFactory {
 		s.acpMgr.WarmPiHostIfNeeded()
+	}
+	if s.remoteMgr != nil {
+		s.remoteMgr.Start()
 	}
 
 	return nil
@@ -327,11 +346,8 @@ func (s *Server) broadcastDriveChanged(captainID, relPath string) {
 }
 
 // SyncTaskbar computes current running / attention state across all Jams and Asks
-// and forwards it to the native taskbar callback when wired.
+// and forwards it to the native taskbar callback and active-work guard when wired.
 func (s *Server) SyncTaskbar() {
-	if s.applyTaskbar == nil {
-		return
-	}
 	anyRunning := false
 	for _, j := range s.store.ListJams() {
 		if j.Status == store.JamStatusWorking {
@@ -339,8 +355,53 @@ func (s *Server) SyncTaskbar() {
 			break
 		}
 	}
-	hasLiveAsk := len(s.store.ListAsks("", store.AskStatusLive)) > 0
-	s.applyTaskbar(anyRunning, hasLiveAsk)
+	if s.applyTaskbar != nil {
+		hasLiveAsk := len(s.store.ListAsks("", store.AskStatusLive)) > 0
+		s.applyTaskbar(anyRunning, hasLiveAsk)
+	}
+	if s.onActiveWorkChanged != nil {
+		s.onActiveWorkChanged(anyRunning)
+	}
+}
+
+// RemoteStatus returns the current remote connectivity, pairing, and device whitelist state.
+func (s *Server) RemoteStatus() remote.RemoteStatus {
+	if s.remoteMgr == nil {
+		return remote.RemoteStatus{RelayState: remote.RelayStateDisabled}
+	}
+	return s.remoteMgr.Status()
+}
+
+// ShouldCloseToTray reports whether closing the main desktop window should minimize to tray.
+func (s *Server) ShouldCloseToTray() bool {
+	if s.remoteMgr == nil {
+		return false
+	}
+	cfg := s.remoteMgr.Store().Config()
+	return cfg.Enabled && cfg.CloseToTray
+}
+
+// ShouldKeepAwake reports whether remote active-work keep-awake policy is enabled.
+func (s *Server) ShouldKeepAwake() bool {
+	if s.remoteMgr == nil {
+		return false
+	}
+	cfg := s.remoteMgr.Store().Config()
+	return cfg.Enabled && cfg.KeepAwakeWhileActive
+}
+
+// NotifyHostSuspending notifies remote clients and the relay before system sleep.
+func (s *Server) NotifyHostSuspending() {
+	if s.remoteMgr != nil {
+		s.remoteMgr.NotifyHostSuspending()
+	}
+}
+
+// NotifyHostResumed immediately wakes the outbound relay loop after system sleep.
+func (s *Server) NotifyHostResumed() {
+	if s.remoteMgr != nil {
+		s.remoteMgr.NotifyHostResumed()
+	}
 }
 
 // Shutdown gracefully stops WS clients, flushes & closes all active ACP sessions,
@@ -367,6 +428,10 @@ func (s *Server) Shutdown() error {
 
 		for _, c := range clients {
 			c.closeWithStatus(websocket.StatusGoingAway, "server_shutdown")
+		}
+
+		if s.remoteMgr != nil {
+			s.remoteMgr.Shutdown()
 		}
 
 		if s.acpMgr != nil {

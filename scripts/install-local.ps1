@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\Antigravity Fleet'),
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\Whitehole'),
     [switch]$SkipBuild,
     [switch]$NoDesktopShortcut,
     [switch]$NoStartMenuShortcut
@@ -92,7 +92,7 @@ function New-AppShortcut {
     $sc.TargetPath = $ExePath
     $sc.WorkingDirectory = $WorkDir
     $sc.IconLocation = "$IconPath,0"
-    $sc.Description = 'Antigravity Fleet Desktop Workbench'
+    $sc.Description = 'Whitehole Desktop Workbench'
     $sc.Save()
 }
 
@@ -103,7 +103,7 @@ if (-not $NoDesktopShortcut) {
     if ([string]::IsNullOrWhiteSpace($desktopDir)) {
         $desktopDir = Join-Path $env:USERPROFILE 'Desktop'
     }
-    $desktopLnk = Join-Path $desktopDir '反重力舰队.lnk'
+    $desktopLnk = Join-Path $desktopDir '白洞.lnk'
     New-AppShortcut -ShortcutPath $desktopLnk -ExePath $TargetExe -WorkDir $ResolvedInstallDir -IconPath $TargetIco
     $createdShortcuts += $desktopLnk
 }
@@ -112,7 +112,7 @@ if (-not $NoStartMenuShortcut) {
     if ([string]::IsNullOrWhiteSpace($programsDir)) {
         $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
     }
-    $startLnk = Join-Path $programsDir '反重力舰队.lnk'
+    $startLnk = Join-Path $programsDir '白洞.lnk'
     New-AppShortcut -ShortcutPath $startLnk -ExePath $TargetExe -WorkDir $ResolvedInstallDir -IconPath $TargetIco
     $createdShortcuts += $startLnk
 }

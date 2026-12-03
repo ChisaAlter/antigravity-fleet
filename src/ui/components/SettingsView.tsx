@@ -23,6 +23,7 @@ import {
   type DispatchMode,
   type RemoteSSHNodeConfig,
   type RemoteSSHTestResult,
+  type RemoteStatus,
   type RuntimeEnvironmentStatus,
   type ThemePreference,
   type WorkflowPolicy,
@@ -34,6 +35,7 @@ import {
   IconClose,
   IconCloud,
   IconModel,
+  IconRadar,
   IconSearch,
   IconSettings,
   IconSparkles,
@@ -44,6 +46,7 @@ import { useToast } from './Toast';
 import { FleetSection } from './settings/FleetSection';
 import { GeneralSection } from './settings/GeneralSection';
 import { ModelsSection } from './settings/ModelsSection';
+import { RemoteSection } from './settings/RemoteSection';
 import { RuntimeSection } from './settings/RuntimeSection';
 import { WorkflowSection } from './settings/WorkflowSection';
 import {
@@ -75,6 +78,7 @@ import {
 export interface SettingsViewProps {
   settings: AppSettings | null;
   runtimeStatus: RuntimeEnvironmentStatus | null;
+  remoteStatus?: RemoteStatus | null;
   models: AntigravityModelInfo[];
   recentWorkspaces: WorkspaceOption[];
   onSetTheme: (theme: ThemePreference) => void;
@@ -87,12 +91,14 @@ const SECTION_ICONS: Record<SettingsSectionId, React.ReactNode> = {
   models: <IconModel size={14} />,
   workflow: <IconSparkles size={14} />,
   runtime: <IconCloud size={14} />,
+  remote: <IconRadar size={14} />,
 };
 
 export const SettingsView: React.FC<SettingsViewProps> = React.memo(
   ({
     settings,
     runtimeStatus,
+    remoteStatus,
     models,
     recentWorkspaces,
     onSetTheme,
@@ -108,7 +114,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       themePreference: settings?.themePreference ?? DEFAULT_THEME,
       defaultModel: settings?.defaultModel ?? DEFAULT_MODEL,
       defaultThoughtLevel: normalizeThoughtLevel(settings?.defaultThoughtLevel),
-      defaultMode: (settings?.defaultMode as AcpMode) || 'auto',
+      defaultMode: (settings?.defaultMode as AcpMode) || DEFAULT_MODE,
       dispatchMode: settings?.dispatchMode ?? DEFAULT_DISPATCH_MODE,
       autoWakeCaptain: settings?.autoWakeCaptain ?? true,
       maxConcurrentCrew: clampMaxCrew(settings?.maxConcurrentCrew ?? DEFAULT_MAX_CREW),
@@ -202,7 +208,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           : normalizeThoughtLevel(settings.defaultThoughtLevel),
         defaultMode: dirty.has('defaultMode')
           ? prev.defaultMode
-          : (settings.defaultMode as AcpMode) || 'auto',
+          : (settings.defaultMode as AcpMode) || DEFAULT_MODE,
         dispatchMode: dirty.has('dispatchMode') ? prev.dispatchMode : settings.dispatchMode,
         autoWakeCaptain: dirty.has('autoWakeCaptain')
           ? prev.autoWakeCaptain
@@ -291,6 +297,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           models: false,
           workflow: false,
           runtime: false,
+          remote: false,
         };
       }
       const maxCrewCheck = validateMaxCrewInput(maxCrewInput);
@@ -305,7 +312,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       const fleetDirty =
         draft.defaultModel !== settings.defaultModel ||
         draftThought !== savedThought ||
-        draft.defaultMode !== (settings.defaultMode || 'auto') ||
+        draft.defaultMode !== (settings.defaultMode || DEFAULT_MODE) ||
         draft.dispatchMode !== settings.dispatchMode ||
         draft.autoWakeCaptain !== settings.autoWakeCaptain ||
         !maxCrewCheck.ok ||
@@ -339,6 +346,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         models: modelsDirty,
         workflow: workflowDirty,
         runtime: runtimeDirty,
+        remote: false,
       };
     }, [
       settings,
@@ -390,7 +398,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         themePreference: settings.themePreference ?? DEFAULT_THEME,
         defaultModel: settings.defaultModel ?? DEFAULT_MODEL,
         defaultThoughtLevel: normalizeThoughtLevel(settings.defaultThoughtLevel),
-        defaultMode: (settings.defaultMode as AcpMode) || 'auto',
+        defaultMode: (settings.defaultMode as AcpMode) || DEFAULT_MODE,
         dispatchMode: settings.dispatchMode ?? DEFAULT_DISPATCH_MODE,
         autoWakeCaptain: settings.autoWakeCaptain ?? true,
         maxConcurrentCrew: resetMaxCrew,
@@ -1338,6 +1346,8 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
               onTestRemoteSsh={() => void handleTestRemoteSSH()}
             />
           );
+        case 'remote':
+          return <RemoteSection remoteStatus={remoteStatus ?? null} />;
       }
     };
 

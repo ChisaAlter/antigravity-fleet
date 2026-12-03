@@ -60,11 +60,11 @@ const (
 	DefaultCrewModel        = "gemini-4-hydrogen-high"
 	DefaultComplexCrewModel = "gemini-4-neon-high"
 	DefaultThoughtLevel     = "high"
-	DefaultMode             = "auto"
+	DefaultMode             = "accept-edits"
 	DefaultDispatchMode     = "auto_async"
 	DefaultTheme            = "system"
 	DefaultMaxCrew          = 3
-	MaxConcurrentCrewLimit  = 99
+	MaxConcurrentCrewLimit  = 12
 	DefaultCompactAt        = 400000
 
 	// Crew difficulty routing tiers.
@@ -246,6 +246,8 @@ type CustomModelConfig struct {
 	Protocol         string `json:"protocol"` // "openai" | "anthropic"
 	BaseURL          string `json:"baseUrl"`
 	APIKey           string `json:"apiKey"`
+	HasAPIKey        bool   `json:"hasApiKey,omitempty"`
+	APIKeyHint       string `json:"apiKeyHint,omitempty"`
 	ModelID          string `json:"modelId"`
 	ContextWindow    int    `json:"contextWindow,omitempty"`
 	SupportsThinking bool   `json:"supportsThinking,omitempty"`
@@ -883,6 +885,13 @@ type InterruptedNotice struct {
 	PreviousStatus string `json:"previousStatus"`
 }
 
+// SnapshotOptions controls snapshot scoping and event history hydration.
+type SnapshotOptions struct {
+	CaptainID  string
+	EventLimit int
+	OmitEvents bool
+}
+
 // StateSnapshot is the complete state payload sent to the frontend over WS/RPC.
 type StateSnapshot struct {
 	SchemaVersion      int                      `json:"schemaVersion"`
@@ -894,6 +903,8 @@ type StateSnapshot struct {
 	Asks               []PendingAsk             `json:"asks"`
 	Worktrees          []WorktreeRecord         `json:"worktrees"`
 	EventsByJam        map[string][]EventRecord `json:"eventsByJam"`
+	EventsOmitted      bool                     `json:"eventsOmitted,omitempty"`
+	EventsLimit        int                      `json:"eventsLimit,omitempty"`
 	Settings           AppSettings              `json:"settings"`
 	RuntimeStatus      RuntimeEnvironmentStatus `json:"runtimeStatus"`
 	Models             []AntigravityModelInfo   `json:"models"`

@@ -101,13 +101,14 @@ type ServerCallbacks struct {
 // NativeShell encapsulates MyGo native window lifecycle, icon, theme, taskbar,
 // shortcut, and file-drop adapters.
 type NativeShell struct {
-	mu           sync.RWMutex
-	win          *mygo.Window
-	helpers      *DesktopShellHelpers
-	consoleMode  bool
-	iconPNG      []byte
-	lastRunning  bool
-	lastAttended bool
+	mu                sync.RWMutex
+	win               *mygo.Window
+	helpers           *DesktopShellHelpers
+	consoleMode       bool
+	iconPNG           []byte
+	lastRunning       bool
+	lastAttended      bool
+	shouldHideOnClose func() bool
 }
 
 // NewNativeShell creates a NativeShell adapter ready to attach to the primary window.
@@ -162,7 +163,7 @@ func (s *NativeShell) BuildMainWindowOptions(origin, loadURL string) mygo.Window
 	}
 	return mygo.WindowOptions{
 		URL:                   loadURL,
-		Title:                 "反重力舰队 · Antigravity Fleet",
+		Title:                 "白洞 · Whitehole",
 		Width:                 1360,
 		Height:                860,
 		MinWidth:              960,
@@ -181,8 +182,15 @@ func (s *NativeShell) BuildMainWindowOptions(origin, loadURL string) mygo.Window
 	}
 }
 
+// SetCloseInterceptor configures a predicate invoked on window close; returning true hides the window to tray.
+func (s *NativeShell) SetCloseInterceptor(fn func() bool) {
+	s.mu.Lock()
+	s.shouldHideOnClose = fn
+	s.mu.Unlock()
+}
+
 // AttachWindow wires native icon injection, anti-flash ReadyToShow reveal,
-// keyboard shortcuts, file drop forwarding, and focus-triggered flash clearing.
+// keyboard shortcuts, file drop forwarding, close-to-tray, and focus-triggered flash clearing.
 func (s *NativeShell) AttachWindow(win *mygo.Window) {
 	if win == nil {
 		return
@@ -194,6 +202,16 @@ func (s *NativeShell) AttachWindow(win *mygo.Window) {
 	s.applyIcons(win)
 	BindWindowShortcuts(win)
 	BindFileDrop(win)
+
+	win.OnClose(func(e *mygo.CloseEvent) {
+		s.mu.RLock()
+		hideFn := s.shouldHideOnClose
+		s.mu.RUnlock()
+		if hideFn != nil && hideFn() {
+			e.PreventDefault()
+			win.Hide()
+		}
+	})
 
 	var showOnce sync.Once
 	reveal := func() {

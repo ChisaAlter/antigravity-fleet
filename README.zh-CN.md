@@ -1,10 +1,10 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-# 反重力舰队 (Antigravity Fleet)
+# 白洞 (Whitehole)
 
-> **独立第三方声明**：本项目为独立的开源第三方 ACP 桌面客户端与多智能体工作台，与 Google LLC 无隶属、合作或官方背书关系。Google Antigravity 为 Google LLC 的注册商标或产品名称。
+> **独立第三方与商标声明**：白洞（Whitehole）为独立的开源第三方多智能体桌面工作台，兼容 **Google Antigravity™ ACP** 与内置 Pi 引擎，与 Google LLC 无隶属、合作或官方背书关系。*Google Antigravity™* 为 Google LLC 的注册商标或产品名称。
 
-基于官方 **Antigravity ACP**（`agy acp --stdio` / `antigravity.exe acp --stdio`）与内置 **Pi**（`@mariozechner/pi-coding-agent --mode rpc`）双引擎的多智能体船长/船员分屏编排桌面工作台（Go + MyGo 原生桌面外壳 + React / TypeScript 单文件前端）。
+基于官方 **Google Antigravity™ ACP**（`agy acp --stdio` / `antigravity.exe acp --stdio`）与内置 **Pi**（`@mariozechner/pi-coding-agent --mode rpc`）双引擎的多智能体船长/船员分屏编排桌面工作台（Go + MyGo 原生桌面外壳 + React / TypeScript 单文件前端）。
 
 ## 核心特性
 
@@ -19,18 +19,20 @@
 
 ## 合规边界与安全声明
 
-本项目的架构与交互严格对齐 [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) 与 [ACP 官方集成规范](https://antigravity.google/docs/ide/extensions/acp)：
+本项目的架构与交互严格对齐 **2026-12-01** 更新版 [Google Antigravity Additional Terms of Service](https://antigravity.google/terms)（第 6 条）与 [ACP 官方集成规范](https://antigravity.google/docs/ide/extensions/acp)：
 
 1. **仅调用未修改的官方运行时与受支持接口**：
    - 桌面端仅发现并启动未修改的官方 Antigravity CLI（`agy` / `antigravity.exe`），并显式拒绝 Electron 桌面 GUI 主程序误入（如检测 `resources.pak`）；
-   - 仅使用官方白名单 ACP stdio 参数（`acp --stdio` 及可选 `--sandbox`、`--disable-telemetry`）和官方标准能力（`mcpServers`、`_meta.antigravity.systemPrompt.append`、`auth/logout`），绝不传入权限绕过（`--dangerously-skip-permissions`）、UA 伪装或后端端点覆盖参数；
-   - `initialize` 握手如实上报第三方客户端标识 `agy-captain-desktop`，不伪装官方或其它 IDE 白名单名称（根据官方 ACP 文档，Partner 模型仅向特定官方合作 IDE 开放，实际可用模型列表由官方 ACP 服务端返回决定）。
+   - 仅使用官方白名单 ACP stdio 参数（`acp --stdio` 及可选 `--sandbox`、`--disable-telemetry`），绝不传入权限绕过（`--dangerously-skip-permissions`）、UA 伪装或后端端点覆盖参数；
+   - `initialize` 握手如实上报第三方客户端标识 `whitehole-desktop`，并在协商服务端 `agentCapabilities` 后优先使用 ACP 标准 `systemPrompt`（`mode: "append"`），仅在旧版 CLI 不声明该能力时回退至 `_meta.antigravity.systemPrompt.append` 兼容扩展（内置初始目录移除硬编码 Partner 模型，实际可用模型完全由官方 ACP 服务端实时返回决定）。
 2. **零凭证提取、池化与原始模型代理**：
    - 不读取、提取、缓存或轮换用户的个人 Google / Antigravity OAuth Token；认证与会话延续完全交由官方 CLI 原生管理；
    - 不将 Antigravity harness 改装为对外暴露 OpenAI/Anthropic 协议的原始模型代理（raw model proxy）；
-   - 自定义模型通道（Pi RPC）与 Antigravity 官方运行时完全隔离，仅使用用户自行配置的外部 API Key。
-3. **可选隐私与沙盒控制 + 用户监督责任**：
-   - 可在「设置 → 8. Antigravity ACP 运行时诊断」按需开启官方 `--sandbox`（终端沙盒）与 `--disable-telemetry`（禁用遥测上报）；
+   - 自定义模型通道（Pi RPC）使用独立内存存储（`AuthStorage.inMemory`）与用户自行配置的外部 API Key，与 Antigravity 运行时物理隔离；
+   - 根据 2026-12-01 最新条款第 6 条，通过官方 ACP、子代理、MCP 服务器及受支持的提示词扩展运行未修改的官方 harness 属于明文允许范围，相关产品限制仅影响 Antigravity 访问而不连坐个人主 Google 账号。
+3. **默认安全基线、自动唤醒熔断、隐私与用户监督责任**：
+   - 开箱默认权限模式已收紧为 `accept-edits`（终端命令与越界写入仍需人工审批），并行船员上限为 `12`，且船员完工自动唤醒船长设有连续 `8` 轮自动熔断器，防止循环失控或触发服务端高频限流；
+   - 个人 Google 账号默认可能将交互数据用于改进模型，如需隐私隔离请在「设置 → 运行环境与远程节点」按需开启 `--disable-telemetry`（及 `--sandbox`），或在 Google 账号侧关闭数据共享；
    - 根据 Antigravity 条款，用户需自行对 AI Agent 执行操作、权限审批决定以及生产环境接入承担判断与监督责任。
 
 ## 目录结构
@@ -81,7 +83,7 @@ npm run build:desktop
 
 ## Windows 本机一键安装
 
-运行以下命令将编译并安装 `captain-desktop.exe` 至 `%LOCALAPPDATA%\Programs\Antigravity Fleet`，同时生成桌面与开始菜单快捷方式（`反重力舰队.lnk`）：
+运行以下命令将编译并安装 `captain-desktop.exe` 至 `%LOCALAPPDATA%\Programs\Whitehole`，同时生成桌面与开始菜单快捷方式（`白洞.lnk`）：
 
 ```powershell
 npm run install:local
@@ -93,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1 -SkipBuild
 
 ## 打包 Windows 与 macOS 发行版
 
-运行以下命令可将 Windows x64（`.zip`）、macOS Apple Silicon（`darwin-arm64` `.tar.gz`）与 macOS Intel（`darwin-amd64` `.tar.gz`）的完整桌面包（含标准 `Antigravity Fleet.app` 结构、`AppIcon.icns`、`Info.plist` 与 POSIX 可执行权限位）及 `SHA256SUMS.txt` 输出至 `dist/release/`：
+运行以下命令可将 Windows x64（`.zip`）、macOS Apple Silicon（`darwin-arm64` `.tar.gz`）与 macOS Intel（`darwin-amd64` `.tar.gz`）的完整桌面包（含标准 `Whitehole.app` 结构、`AppIcon.icns`、`Info.plist` 与 POSIX 可执行权限位）及 `SHA256SUMS.txt` 输出至 `dist/release/`：
 
 ```powershell
 npm run package:release

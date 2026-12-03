@@ -48,6 +48,7 @@ const (
 	defaultCrewIdleHibernate     = 5 * time.Minute
 	lightweightCrewIdleHibernate = 60 * time.Second
 	configSyncRetryDelay         = 120 * time.Millisecond
+	defaultMaxConsecutiveAutoWakes = 8
 )
 
 // ACPClient abstracts *acp.Client so tests can inject a mock ACP transport without
@@ -432,6 +433,7 @@ type ACPManager struct {
 	personActiveGrace             time.Duration
 	crewIdleHibernateAfter        time.Duration
 	lightweightIdleHibernateAfter time.Duration
+	maxConsecutiveAutoWakes       int
 
 	mu                   sync.Mutex
 	sessions             map[string]*jamSession
@@ -441,6 +443,7 @@ type ACPManager struct {
 	permissions          map[string]*pendingPermission
 	wakeSeen             map[string]struct{}
 	wakeBuffers          map[string]*captainWakeBuffer
+	autoWakeStreak       map[string]int
 	lastUserSendAt       map[string]time.Time
 	rehydrateNextSession map[string]bool
 	shutting             bool
@@ -462,6 +465,7 @@ func newACPManager(st *store.Store, factory ClientFactory, bus serverBus) *ACPMa
 		personActiveGrace:             defaultPersonActiveGrace,
 		crewIdleHibernateAfter:        defaultCrewIdleHibernate,
 		lightweightIdleHibernateAfter: lightweightCrewIdleHibernate,
+		maxConsecutiveAutoWakes:       defaultMaxConsecutiveAutoWakes,
 		sessions:                      make(map[string]*jamSession),
 		ensuring:                      make(map[string]*ensureCall),
 		turnCancels:                   make(map[string]*inFlightTurnCancel),
@@ -469,6 +473,7 @@ func newACPManager(st *store.Store, factory ClientFactory, bus serverBus) *ACPMa
 		permissions:                   make(map[string]*pendingPermission),
 		wakeSeen:                      make(map[string]struct{}),
 		wakeBuffers:                   make(map[string]*captainWakeBuffer),
+		autoWakeStreak:                make(map[string]int),
 		lastUserSendAt:                make(map[string]time.Time),
 		rehydrateNextSession:          make(map[string]bool),
 	}
@@ -513,6 +518,13 @@ func (m *ACPManager) getWakeDebounce(urgent bool) time.Duration {
 		return m.wakeDebounceNormal
 	}
 	return defaultWakeDebounce
+}
+
+func (m *ACPManager) getMaxConsecutiveAutoWakes() int {
+	if m != nil && m.maxConsecutiveAutoWakes > 0 {
+		return m.maxConsecutiveAutoWakes
+	}
+	return defaultMaxConsecutiveAutoWakes
 }
 
 func (m *ACPManager) getPersonActiveGrace() time.Duration {
@@ -1065,6 +1077,9 @@ func (m *ACPManager) EnqueuePrompt(jamID string, req PromptRequest) error {
 	if !req.IsAutoWake {
 		m.mu.Lock()
 		m.lastUserSendAt[jamID] = time.Now()
+		if m.autoWakeStreak != nil {
+			m.autoWakeStreak[jamID] = 0
+		}
 		m.mu.Unlock()
 	}
 
@@ -1910,6 +1925,8 @@ func (m *ACPManager) flushWakeBuffer(targetJamID string) {
 		return
 	}
 
+	limit := m.getMaxConsecutiveAutoWakes()
+
 	m.mu.Lock()
 	buf, ok := m.wakeBuffers[targetJamID]
 	if !ok || len(buf.items) == 0 {
@@ -1922,9 +1939,38 @@ func (m *ACPManager) flushWakeBuffer(targetJamID string) {
 		buf.timer.Stop()
 	}
 	delete(m.wakeBuffers, targetJamID)
+	if m.autoWakeStreak == nil {
+		m.autoWakeStreak = make(map[string]int)
+	}
+	circuitOpen := m.autoWakeStreak[targetJamID] >= limit
+	if !circuitOpen {
+		m.autoWakeStreak[targetJamID]++
+	}
 	m.mu.Unlock()
 
-	wakeText := formatBatchedWakePrompt(items)
+	if circuitOpen {
+		ev, evErr := m.store.AppendEvent(targetJamID, "notification", map[string]any{
+			"kind":    "auto_wake_circuit_open",
+			"level":   "warning",
+			"streak":  limit,
+			"message": fmt.Sprintf("连续自动唤醒船长已达安全上限（%d 轮），已暂停自动回调以防循环失控或触发服务端限流；请审阅船员结果后发送消息恢复。", limit),
+		})
+		if evErr == nil && m.bus != nil {
+			m.bus.BroadcastEvent(ev)
+		}
+		return
+	}
+
+	var openTasks []store.CaptainTask
+	if targetJam, ok := m.store.GetJam(targetJamID); ok && targetJam.Role == store.RoleCaptain {
+		for _, t := range m.store.ListTasks(targetJamID, "") {
+			if t.Status != store.TaskStatusDone && t.Status != store.TaskStatusCanceled {
+				openTasks = append(openTasks, t)
+			}
+		}
+	}
+
+	wakeText := formatBatchedWakePromptWithTasks(items, openTasks)
 	firstCrewID := ""
 	firstWakeKey := ""
 	for _, it := range items {
@@ -1946,6 +1992,10 @@ func (m *ACPManager) flushWakeBuffer(targetJamID string) {
 }
 
 func formatBatchedWakePrompt(items []wakeEventItem) string {
+	return formatBatchedWakePromptWithTasks(items, nil)
+}
+
+func formatBatchedWakePromptWithTasks(items []wakeEventItem, openTasks []store.CaptainTask) string {
 	var sb strings.Builder
 	if len(items) == 1 && items[0].kind == "crew_completed" {
 		it := items[0]
@@ -1989,7 +2039,24 @@ func formatBatchedWakePrompt(items []wakeEventItem) string {
 		}
 	}
 
+	if len(openTasks) > 0 {
+		maxShow := len(openTasks)
+		if maxShow > 8 {
+			maxShow = 8
+		}
+		parts := make([]string, 0, maxShow)
+		for _, t := range openTasks[:maxShow] {
+			parts = append(parts, fmt.Sprintf("%s[%s]: %s", t.Code, t.Status, compactSummary(t.Title, 48)))
+		}
+		extra := ""
+		if len(openTasks) > maxShow {
+			extra = fmt.Sprintf(" … 共 %d 项", len(openTasks))
+		}
+		fmt.Fprintf(&sb, "[当前任务板未闭环任务] %s%s\n", strings.Join(parts, "；"), extra)
+	}
+
 	sb.WriteString("请严格遵守船长铁律：使用 `read_crew` / `drive_read` 核验船员报告并用 `task_update` / `update_digest` 更新任务板与摘要（严禁亲自运行 `run_command` 或 `read_file` 扫仓库）；若下游依赖已解除，请用 `message_crew` 或 `dispatch_crew` 推进。\n")
+	sb.WriteString("- **任务板全部核销**：结项汇报前必须逐一调用 `task_update(status=\"done\")` 核销所有已完成及被复工修复覆盖的前置 `in_review` 任务，严禁出现正文中宣称全部完成但任务板仍滞留 `in_review`。\n")
 	sb.WriteString("- **完工船员默认保留可见**：`done` / `idle` 状态的船员不占用并发船员配额；船员完成调研、编码或审查后，**严禁自主调用 `archive_crew`**，必须保留其在侧栏可见以便用户查看完整对话、Diff 或继续追问（仅在用户明确要求归档/清理/全停时才调用 `archive_crew`）。\n")
 	sb.WriteString("- **完工汇报必须正文直出**：只要用户派发的任务/调研有船员结果回报，必须直接输出完整结构化中文回复（**严禁以 `[SILENT]` 开头**）；`[SILENT]` 仅限纯后台维护且用户无需查看任何回复的极简状态动作。")
 	return sb.String()
@@ -2078,6 +2145,9 @@ func (m *ACPManager) CancelTurn(jamID string) bool {
 func (m *ACPManager) StopJam(jamID string) bool {
 	m.mu.Lock()
 	q := m.queues[jamID]
+	if m.autoWakeStreak != nil {
+		delete(m.autoWakeStreak, jamID)
+	}
 	m.mu.Unlock()
 	if q != nil {
 		q.mu.Lock()
@@ -2426,6 +2496,9 @@ func (m *ACPManager) Shutdown() {
 			buf.timer.Stop()
 		}
 		delete(m.wakeBuffers, id)
+	}
+	if m.autoWakeStreak != nil {
+		clear(m.autoWakeStreak)
 	}
 	ensCalls := make([]*ensureCall, 0, len(m.ensuring))
 	for _, ens := range m.ensuring {
@@ -3476,7 +3549,7 @@ func (m *ACPManager) buildSessionOptions(jam store.Jam, cwd string) acp.SessionO
 
 func (m *ACPManager) buildSessionSystemPromptAppend(jam store.Jam, effectiveCwd string) string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("## Antigravity 独立会话（%s）\n", firstNonEmptyString(jam.Code, jam.ID)))
+	sb.WriteString(fmt.Sprintf("## Whitehole 独立会话（%s）\n", firstNonEmptyString(jam.Code, jam.ID)))
 	if cw := strings.TrimSpace(effectiveCwd); cw != "" {
 		sb.WriteString(fmt.Sprintf("- 工作目录：`%s`\n", cw))
 	}
@@ -3677,7 +3750,7 @@ func (m *ACPManager) buildCaptainSystemPromptAppend(jam store.Jam, capMeta store
 	policy := m.store.ResolveWorkflowPolicy(jam.ID)
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("## Antigravity Captain · 船长调度宪章（Delegation-First 铁律｜%s / %s）\n", alias, jam.Code))
+	sb.WriteString(fmt.Sprintf("## Whitehole Captain · 船长调度宪章（Delegation-First 铁律｜%s / %s）\n", alias, jam.Code))
 	sb.WriteString("你是本工作区的常驻异步总指挥（Captain），你的核心职责是**极速接单、立刻派发船员（Crew）到后台干活、数秒内回复用户并把对话框还给用户**。你通过内置 `captain` MCP 工具（工具名形如 `mcp_captain_dispatch_crew` 等）协调船员、任务板、澄清提问与船长 Drive。\n\n")
 
 	sb.WriteString("### 一、Delegation-First 绝对铁律（最高优先级）\n")
@@ -3697,7 +3770,7 @@ func (m *ACPManager) buildCaptainSystemPromptAppend(jam store.Jam, capMeta store
 	sb.WriteString("   - **完工汇报必须正文直出**：只要用户派发的任务/调研有船员结果回报，必须直接输出完整结构化中文回复（**严禁以 `[SILENT]` 开头**）；\n")
 	sb.WriteString("   - `[SILENT]` 仅限纯后台维护（更新 `NOTES.md`/`DIGEST.md`、`update_digest`、更新任务板、派发或回复下游船员）且用户无需查看任何回复的极简状态动作；只有这类纯内务回复才以 `[SILENT]` 开头，系统会自动将其折叠为静默内务记录且不点亮未读提醒。\n")
 	sb.WriteString("7. **完工船员默认保留可见（严禁自主调用 `archive_crew`）**：`done` / `idle` 状态的船员**不占用**并发船员配额；船员完成调研、编码或审查后，**严禁船长自主调用 `archive_crew`**，必须保留其在侧栏可见，方便用户随时点开完整对话、Diff 或继续追问；**仅在用户明确要求归档/清理/全停时才调用 `archive_crew`**。\n")
-	sb.WriteString("8. **任务板与 Drive 严格分工**：任务实时进度一律维护在任务板（`TSK-N`）；`NOTES.md` 仅沉淀架构决策、接口契约与环境注意项；`DIGEST.md` 通过 `update_digest` 维护当前态势摘要。\n")
+	sb.WriteString("8. **任务板与 Drive 严格分工**：任务实时进度一律维护在任务板（`TSK-N`），结项前务必将所有已完成及被复工覆盖的 `in_review` 前置任务一并调用 `task_update(status=\"done\")` 核销；`NOTES.md` 仅沉淀架构决策、接口契约与环境注意项；`DIGEST.md` 通过 `update_digest` 维护当前态势摘要。\n")
 	if driveDir != "" {
 		sb.WriteString(fmt.Sprintf("9. **船长专属 Drive 目录**：`%s`（含 `AGENTS.md`、`CREW.md`、`NOTES.md`、`DIGEST.md`、`skills/`、`reports/`）。\n", driveDir))
 	}
@@ -3752,7 +3825,7 @@ func (m *ACPManager) buildCrewSystemPromptAppend(jam store.Jam, capMeta store.Ca
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("## Antigravity Crew · 船员执行规范（%s）\n", jam.Code))
+	sb.WriteString(fmt.Sprintf("## Whitehole Crew · 船员执行规范（%s）\n", jam.Code))
 	sb.WriteString(fmt.Sprintf("- 所属船长：%s\n", capLabel))
 	if role := strings.TrimSpace(jam.CrewRole); role != "" {
 		sb.WriteString(fmt.Sprintf("- 船员角色：`%s`\n", role))
@@ -3761,7 +3834,7 @@ func (m *ACPManager) buildCrewSystemPromptAppend(jam store.Jam, capMeta store.Ca
 		sb.WriteString(fmt.Sprintf("- 关联任务ID：%s\n", jam.TaskID))
 	}
 	sb.WriteString(fmt.Sprintf("- 工作目录：`%s`\n", displayCwd))
-	sb.WriteString("- **原生反重力能力完整保留**：你保留对 `/boost`、`/swarm` 及所有 `pstack` 技能的完整原生调用能力，可按任务需要自由使用。\n")
+	sb.WriteString("- **官方 CLI 原生能力完整保留**：你保留对 `/boost`、`/swarm` 及所有 `pstack` 技能的完整原生调用能力，可按任务需要自由使用。\n")
 
 	if remoteSSH {
 		sb.WriteString("- **远程 SSH 云端执行模式（未挂载本机 loopback MCP）**：当前会话运行在远端 SSH 主机，无法访问本机 `127.0.0.1` HTTP MCP 服务，因此未挂载 `crew` MCP 工具。请直接在远端完成工作与验证，并将**完整交付结论（改动清单、核心实现摘要、实测验证命令与结果、未决风险）**清晰写在最终回复正文中，由船长与异步回调自动汇总。\n")

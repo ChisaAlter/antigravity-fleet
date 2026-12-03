@@ -1,5 +1,6 @@
-# Local development model route for hostprobe. This mirrors the user's existing
-# Desktop Harness Magpie provider shape, but contains no credential value.
+# Example local development model route overlay for hostprobe.
+# Copy this file to `magpie.patch.yml` (git-ignored) and replace the placeholder
+# model ID (`example-provider/your-model-id`) with your local gateway route.
 # hostprobe copies only the MAGPIE_GATEWAY_KEY credential reference into its
 # temporary DSH_HOME when `-inherit-credential MAGPIE_GATEWAY_KEY` is passed.
 - id: llm-pi-ai
@@ -10,7 +11,7 @@
         api: openai-completions
         apiKeyEnv: MAGPIE_GATEWAY_KEY
         models:
-          - id: https-gogo-aiqingxiang-xyz-v1/claude-opus-5-5
+          - id: example-provider/your-model-id
             contextWindow: 1000000
             reasoningEfforts:
               low: low
@@ -28,4 +29,4 @@
   name: "@deepseek-ai/dsh-agent-default-model"
   config:
     provider: magpie
-    model: https-gogo-aiqingxiang-xyz-v1/claude-opus-5-5
+    model: example-provider/your-model-id

@@ -1581,7 +1581,7 @@ export const SCENARIOS = [
       });
       await ctx.setInputValue('.capy-settings-search-input', '', 'clear settings search');
 
-      await ctx.clickSelector('button[aria-label="打开快捷命令面板"]', 'open command palette');
+      await ctx.clickSelector('button[aria-label="打开命令面板"]', 'open command palette');
       await ctx.waitFor('Boolean(document.querySelector(".cmd-palette[role=\\"dialog\\"]"))', {
         label: 'command palette dialog open',
       });
@@ -1720,7 +1720,7 @@ export const SCENARIOS = [
   },
   {
     id: 'sidebar-views-and-sort',
-    title: 'Sidebar List / Icon Grid (upper captains + lower crew) / 60px Icon Rail & sorting',
+    title: 'Sidebar List / Icon Grid (upper captains + lower crew) / full collapse & sorting',
     suites: ['full'],
     status: 'active',
     async run(ctx) {
@@ -1728,51 +1728,56 @@ export const SCENARIOS = [
       await ctx.setViewport(1280, 720);
       await applyThemeAndVerify(ctx, 'light');
 
-      // 1. List mode + sort toggle (manual -> name -> manual)
-      await ctx.clickSelector('button[aria-label="列表视图"]', 'sidebar list mode');
+      const ensureDisplayPopoverOpen = async () => {
+        const isOpen = await ctx.evaluate('Boolean(document.querySelector(".sidebar-display-popover[role=\\"dialog\\"]"))');
+        if (!isOpen) {
+          await ctx.clickSelector('button[aria-label="显示与筛选"]', 'open sidebar display popover');
+          await ctx.waitFor('Boolean(document.querySelector(".sidebar-display-popover[role=\\"dialog\\"]"))', {
+            label: 'sidebar display popover open',
+          });
+        }
+      };
+
+      // 1. List mode + sort toggle inside display popover
+      await ensureDisplayPopoverOpen();
+      await ctx.clickByText('[role="tablist"][aria-label="侧栏视图模式"] button[role="tab"]', '列表', 'sidebar list mode');
       await ctx.waitFor('document.querySelectorAll(".capy-captain-row").length >= 3', {
         label: 'at least 3 captain rows in list mode',
       });
       const orderBeforeSort = await ctx.evaluate(
         'Array.from(document.querySelectorAll(".capy-captain-row .capy-captain-name")).map((el) => el.textContent.trim())',
       );
-      await ctx.clickSelector('button[title^="排序："]', 'open sidebar sort menu');
-      await ctx.clickByText('[role="menuitemradio"]', '按名称', 'sort by name');
-      await ctx.waitFor('!document.querySelector(".sidebar-ctrl-actions [role=\\"menu\\"]")', {
-        label: 'sort menu closed',
-      });
+      await ensureDisplayPopoverOpen();
+      await ctx.clickSelector('[role="group"][aria-label="排序方式"] button[title="按名称"]', 'sort by name');
+      await ctx.waitFor(
+        'Boolean(document.querySelector("[role=\\"group\\"][aria-label=\\"排序方式\\"] button[title=\\"按名称\\"]")?.classList.contains("active"))',
+        { label: 'sort by name button active' },
+      );
       const orderByName = await ctx.evaluate(
         'Array.from(document.querySelectorAll(".capy-captain-row .capy-captain-name")).map((el) => el.textContent.trim())',
       );
       ctx.assert.equal(orderByName.length, orderBeforeSort.length);
 
       // 2. Rapid consecutive sortBy switches -> immediate Icon Grid mode switch & 450ms flicker stability check
+      await ensureDisplayPopoverOpen();
       const rapidStability = await ctx.evaluate(
         `(async () => {
-          const clickSortRapid = async (label) => {
-            const trigger = document.querySelector('button[title^="排序："]');
-            if (!trigger) throw new Error('missing sort trigger');
-            trigger.click();
-            const deadline = Date.now() + 800;
-            while (Date.now() < deadline) {
-              const item = Array.from(document.querySelectorAll('[role="menuitemradio"]')).find((el) =>
-                (el.textContent || '').includes(label),
-              );
-              if (item) {
-                item.click();
-                return;
-              }
-              await new Promise((r) => requestAnimationFrame(r));
-            }
-            throw new Error('missing sort menuitem: ' + label);
+          const clickSortRapid = (label) => {
+            const btn = document.querySelector(\`[role="group"][aria-label="排序方式"] button[title="\${label}"]\`);
+            if (!btn) throw new Error('missing sort button: ' + label);
+            btn.click();
           };
+          const findModeTab = (text) =>
+            Array.from(
+              document.querySelectorAll('[role="tablist"][aria-label="侧栏视图模式"] button[role="tab"]'),
+            ).find((el) => (el.textContent || '').includes(text));
 
-          await clickSortRapid('最近活跃');
+          clickSortRapid('最近活跃');
           await new Promise((r) => setTimeout(r, 12));
-          await clickSortRapid('手动排序');
+          clickSortRapid('手动排序');
           await new Promise((r) => setTimeout(r, 8));
 
-          const gridBtn = document.querySelector('button[aria-label="图标网格视图"]');
+          const gridBtn = findModeTab('网格');
           if (!gridBtn) throw new Error('missing grid mode button');
           gridBtn.click();
 
@@ -1781,11 +1786,16 @@ export const SCENARIOS = [
           const flickers = [];
           while (Date.now() - start < 450) {
             await new Promise((r) => requestAnimationFrame(r));
-            const curGridBtn = document.querySelector('button[aria-label="图标网格视图"]');
+            const curGridBtn = findModeTab('网格');
             const gridSelected = curGridBtn?.getAttribute('aria-selected') === 'true';
             const gridCardCount = document.querySelectorAll('.sidebar-captain-card').length;
             const listRowCount = document.querySelectorAll('.capy-captain-row').length;
-            if (gridSelected && gridCardCount >= 3 && listRowCount === 0) {
+            const manualBtnActive = Boolean(
+              document
+                .querySelector('[role="group"][aria-label="排序方式"] button[title="手动排序"]')
+                ?.classList.contains('active'),
+            );
+            if (gridSelected && gridCardCount >= 3 && listRowCount === 0 && manualBtnActive) {
               sawGridMounted = true;
             } else if (sawGridMounted) {
               flickers.push({
@@ -1793,7 +1803,7 @@ export const SCENARIOS = [
                 gridSelected,
                 gridCardCount,
                 listRowCount,
-                sortTitle: document.querySelector('button[title^="排序："]')?.getAttribute('title') || '',
+                manualBtnActive,
               });
             }
           }
@@ -1801,11 +1811,15 @@ export const SCENARIOS = [
           return {
             sawGridMounted,
             flickers,
-            finalGridSelected: document.querySelector('button[aria-label="图标网格视图"]')?.getAttribute('aria-selected') === 'true',
+            finalGridSelected: findModeTab('网格')?.getAttribute('aria-selected') === 'true',
             finalGridCardCount: document.querySelectorAll('.sidebar-captain-card').length,
             finalListRowCount: document.querySelectorAll('.capy-captain-row').length,
             finalHasCrewPanel: Boolean(document.querySelector('.sidebar-grid-crew-panel')),
-            finalSortTitle: document.querySelector('button[title^="排序："]')?.getAttribute('title') || '',
+            finalManualActive: Boolean(
+              document
+                .querySelector('[role="group"][aria-label="排序方式"] button[title="手动排序"]')
+                ?.classList.contains('active'),
+            ),
           };
         })()`,
       );
@@ -1829,10 +1843,15 @@ export const SCENARIOS = [
         `Expected grid cards & lower crew panel after settle: ${JSON.stringify(rapidStability)}`,
       );
       ctx.assert.equal(
-        rapidStability.finalSortTitle,
-        '排序：手动排序',
+        rapidStability.finalManualActive,
+        true,
         `Expected sortBy to settle on manual after rapid switches: ${JSON.stringify(rapidStability)}`,
       );
+      await ctx.pressKey('Escape', 'Escape', 0, 27);
+      await ctx.waitFor('!document.querySelector(".sidebar-display-popover")', {
+        label: 'sidebar display popover closed',
+      });
+
       // Select 核心架构师 card so lower panel lists CREW-1 and CREW-2
       await ctx.clickByText('.sidebar-captain-card', '核心架构师', 'select 核心架构师 grid card');
       await ctx.waitFor('document.querySelectorAll(".sidebar-grid-crew-panel .capy-crew-row").length >= 2', {
@@ -1840,46 +1859,36 @@ export const SCENARIOS = [
       });
       await ctx.captureScreenshot('full-sidebar-grid-light-1280x720.png', '侧栏图标网格（上下分区：大头像网格+下属船员）1280×720');
 
-      // 3. Icon Rail mode (60px) + hover card
-      await ctx.clickSelector('button[aria-label="切换极简图标轨"]', 'sidebar icon rail mode');
-      const railRect = await ctx.waitFor(
+      // 3. Full sidebar collapse & expand (ce755d2)
+      await ctx.clickSelector('button[aria-label="收起左侧栏"]', 'collapse sidebar completely');
+      const collapsedMetrics = await ctx.waitFor(
         `(() => {
-          const aside = document.querySelector('aside.capy-sidebar.is-rail');
-          if (!aside) return null;
-          const r = aside.getBoundingClientRect();
-          return r.width > 0 && r.width <= 64 ? { width: r.width, height: r.height } : null;
+          const aside = document.querySelector('aside.capy-sidebar');
+          const bodyRowClosed = document.querySelector('.capy-body-row.sidebar-closed');
+          const expandBtn = document.querySelector('button[aria-label="展开左侧栏"]');
+          return !aside && bodyRowClosed && expandBtn ? { collapsed: true } : null;
         })()`,
-        { label: '60px Icon Rail rendered' },
+        { label: 'sidebar completely collapsed' },
       );
-      const hoverPos = await ctx.evaluate(
-        `(() => {
-          const btn = document.querySelector('.sidebar-rail-avatar-btn');
-          if (!btn) return null;
-          const r = btn.getBoundingClientRect();
-          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-        })()`,
-      );
-      if (hoverPos) {
-        await ctx.cdp.send(
-          'Input.dispatchMouseEvent',
-          { type: 'mouseMoved', x: hoverPos.x, y: hoverPos.y },
-          ctx.sessionId,
-        );
-        await ctx.waitFor('Boolean(document.querySelector(".sidebar-rail-hover-card"))', {
-          label: 'Icon Rail hover card',
-        });
-      }
-      await ctx.captureScreenshot('full-sidebar-rail-1280x720.png', '侧栏 60px 极简图标轨与悬浮卡片 1280×720');
+      await ctx.captureScreenshot('full-sidebar-collapsed-1280x720.png', '侧栏完全收起态 1280×720');
 
       // Expand back to List mode for downstream scenarios
-      await ctx.clickSelector('button[aria-label="展开侧栏"]', 'expand sidebar from rail');
-      await ctx.clickSelector('button[aria-label="列表视图"]', 'restore list view');
+      await ctx.clickSelector('button[aria-label="展开左侧栏"]', 'expand sidebar');
+      await ctx.waitFor('Boolean(document.querySelector("aside.capy-sidebar"))', {
+        label: 'sidebar expanded',
+      });
+      await ensureDisplayPopoverOpen();
+      await ctx.clickByText('[role="tablist"][aria-label="侧栏视图模式"] button[role="tab"]', '列表', 'restore list view');
+      await ctx.pressKey('Escape', 'Escape', 0, 27);
+      await ctx.waitFor('!document.querySelector(".sidebar-display-popover")', {
+        label: 'sidebar display popover closed after restore',
+      });
       await ctx.waitFor('document.querySelectorAll(".capy-captain-row").length >= 3', {
         label: 'sidebar restored to list mode',
       });
 
       ctx.assertZeroErrors('sidebar-views-and-sort');
-      return { orderBeforeSort, orderByName, railRect };
+      return { orderBeforeSort, orderByName, collapsedMetrics };
     },
   },
   {
@@ -2215,7 +2224,10 @@ export const SCENARIOS = [
         })()`,
         { label: 'ShortcutsHelpModal opened via Ctrl+/' },
       );
-      ctx.assert.ok(helpContent.includes('Ctrl + 1..9'), 'ShortcutsHelpModal missing Ctrl + 1..9');
+      ctx.assert.ok(
+        helpContent.includes('Ctrl+1..9') || helpContent.includes('⌘1..9'),
+        'ShortcutsHelpModal missing Ctrl+1..9 / ⌘1..9',
+      );
       ctx.assert.ok(helpContent.includes('Shift + Enter'), 'ShortcutsHelpModal missing Shift + Enter');
       await ctx.pressKey('Escape', 'Escape', 0, 27);
       await ctx.waitFor('!document.querySelector(".modal-card")', {

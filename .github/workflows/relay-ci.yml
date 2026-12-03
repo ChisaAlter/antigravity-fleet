@@ -1,0 +1,37 @@
+name: Relay CI
+
+on:
+  push:
+    paths:
+      - "relay/**"
+      - ".github/workflows/relay-ci.yml"
+  pull_request:
+    paths:
+      - "relay/**"
+      - ".github/workflows/relay-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  test-and-docker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: relay/go.mod
+          cache-dependency-path: relay/go.sum
+
+      - name: Run go vet & go test -race
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Verify Docker image build
+        working-directory: .
+        run: docker build -t agy-captain-relay ./relay

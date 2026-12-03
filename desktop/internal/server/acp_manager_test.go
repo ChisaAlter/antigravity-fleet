@@ -2799,7 +2799,7 @@ func TestDifficultyRoutingCaptainSystemPrompt(t *testing.T) {
 		s.CrewDefaults = &store.CrewDefaultsConfig{
 			RoleProfiles: map[string]store.CrewModelProfile{
 				store.CrewRoleReviewer: {
-					Model:        "claude-opus-5-5-high",
+					Model:        "gemini-4-argon-high",
 					ThoughtLevel: "high",
 				},
 				store.CrewRoleCoder: {
@@ -2816,7 +2816,7 @@ func TestDifficultyRoutingCaptainSystemPrompt(t *testing.T) {
 		t.Fatalf("expected locked role note in captain prompt:\n%s", promptLocked)
 	}
 	coderPos := strings.Index(promptLocked, "`coder` → Gemini 4 Neon（极高思考）")
-	reviewerPos := strings.Index(promptLocked, "`reviewer` → Claude Opus 5.5（高思考）")
+	reviewerPos := strings.Index(promptLocked, "`reviewer` → Gemini 4 Argon（高思考）")
 	if coderPos < 0 || reviewerPos < 0 || coderPos >= reviewerPos {
 		t.Fatalf("expected deterministic coder before reviewer locked role order, got coderPos=%d reviewerPos=%d\n%s", coderPos, reviewerPos, promptLocked)
 	}
@@ -3731,11 +3731,7 @@ func TestWorktreeReviewStateMachineAndFailureRecovery(t *testing.T) {
 		if err := srv.acpMgr.RunPrompt(coder.ID, "先执行编码任务"); err != nil {
 			t.Fatalf("RunPrompt coder failed: %v", err)
 		}
-		inRev2Prompt := make(chan struct{})
-		var rev2Once sync.Once
 		// Setup factory dynamically isn't needed since rev2 also gets idx > 0 and uses default onPrompt above; wait for Running state.
-		_ = rev2Once
-		_ = inRev2Prompt
 		rev2Res, _ := callRPC(t, conn, "rev-arch-2", "worktree.review", map[string]any{
 			"worktreeId": wt.ID,
 			"reviewKind": "interrogate",
@@ -3886,4 +3882,175 @@ func TestWorktreeReviewStateMachineAndFailureRecovery(t *testing.T) {
 			t.Fatalf("expected Shutdown step-6 sweep to reset WorktreeReviewRunning->none, got %+v", gotWt)
 		}
 	})
+}
+
+func TestAutoWakeCircuitBreakerAndHumanReset(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.DispatchMode = "auto_async"
+		s.AutoWakeCaptain = true
+	})
+
+	capJam, _, _ := st.CreateCaptain(store.CreateCaptainParams{Alias: "熔断测试船长", DefaultWorkspacePath: wsDir})
+	crew1, _, _ := st.CreateCrew(store.CreateCrewParams{CaptainID: capJam.ID, Title: "船员1", WorkspacePath: wsDir})
+	crew2, _, _ := st.CreateCrew(store.CreateCrewParams{CaptainID: capJam.ID, Title: "船员2", WorkspacePath: wsDir})
+	crew3, _, _ := st.CreateCrew(store.CreateCrewParams{CaptainID: capJam.ID, Title: "船员3", WorkspacePath: wsDir})
+	crew4, _, _ := st.CreateCrew(store.CreateCrewParams{CaptainID: capJam.ID, Title: "船员4", WorkspacePath: wsDir})
+
+	var mu sync.Mutex
+	var wakePrompts []string
+	var humanPrompts []string
+
+	factory := &richMockFactory{
+		setup: func(idx int, c *richMockACPClient) {
+			c.onPrompt = func(ctx context.Context, mc *richMockACPClient, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+				txt := firstPromptText(blocks)
+				if strings.Contains(txt, "[船员完工异步回调") {
+					mu.Lock()
+					wakePrompts = append(wakePrompts, txt)
+					mu.Unlock()
+					mc.opts.OnUpdate(sessionID, acp.SessionUpdate{
+						SessionUpdate: "agent_message_chunk",
+						Content:       json.RawMessage(`{"type":"text","text":"收到船员回调"}`),
+					})
+					return &acp.PromptResult{StopReason: "end_turn"}, nil
+				}
+				if strings.Contains(txt, "人工介入继续") {
+					mu.Lock()
+					humanPrompts = append(humanPrompts, txt)
+					mu.Unlock()
+					mc.opts.OnUpdate(sessionID, acp.SessionUpdate{
+						SessionUpdate: "agent_message_chunk",
+						Content:       json.RawMessage(`{"type":"text","text":"人工回合已处理"}`),
+					})
+					return &acp.PromptResult{StopReason: "end_turn"}, nil
+				}
+				mc.opts.OnUpdate(sessionID, acp.SessionUpdate{
+					SessionUpdate: "agent_message_chunk",
+					Content:       json.RawMessage(`{"type":"text","text":"船员完成"}`),
+				})
+				return &acp.PromptResult{StopReason: "end_turn"}, nil
+			}
+		},
+	}
+
+	bus := newFakeACPBus()
+	mgr := newACPManager(st, factory, bus)
+	mgr.wakeDebounceNormal = 30 * time.Millisecond
+	mgr.wakeDebounceUrgent = 20 * time.Millisecond
+	mgr.personActiveGrace = 0
+	mgr.maxConsecutiveAutoWakes = 2
+	defer mgr.Shutdown()
+
+	// 1st and 2nd crew completions should auto-wake Captain normally.
+	if err := mgr.RunPrompt(crew1.ID, "任务1"); err != nil {
+		t.Fatalf("crew1 RunPrompt: %v", err)
+	}
+	waitUntil(t, 4*time.Second, "1st auto-wake delivered", func() bool {
+		mu.Lock()
+		n := len(wakePrompts)
+		mu.Unlock()
+		j, _ := st.GetJam(capJam.ID)
+		return n == 1 && j.Status == store.JamStatusIdle
+	})
+
+	if err := mgr.RunPrompt(crew2.ID, "任务2"); err != nil {
+		t.Fatalf("crew2 RunPrompt: %v", err)
+	}
+	waitUntil(t, 4*time.Second, "2nd auto-wake delivered", func() bool {
+		mu.Lock()
+		n := len(wakePrompts)
+		mu.Unlock()
+		j, _ := st.GetJam(capJam.ID)
+		return n == 2 && j.Status == store.JamStatusIdle
+	})
+
+	// 3rd consecutive auto-wake exceeds maxConsecutiveAutoWakes=2 -> MUST trip circuit breaker!
+	if err := mgr.RunPrompt(crew3.ID, "任务3"); err != nil {
+		t.Fatalf("crew3 RunPrompt: %v", err)
+	}
+	waitUntil(t, 4*time.Second, "auto_wake_circuit_open notification emitted", func() bool {
+		for _, ev := range st.ListEvents(capJam.ID, 50) {
+			if ev.Type == "notification" {
+				raw, _ := json.Marshal(ev.Payload)
+				if strings.Contains(string(raw), `"kind":"auto_wake_circuit_open"`) {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	afterTripCount := len(wakePrompts)
+	mu.Unlock()
+	if afterTripCount != 2 {
+		t.Fatalf("expected circuit breaker to block 3rd auto-wake (stay at 2), got %d", afterTripCount)
+	}
+
+	// Sending a human (non-IsAutoWake) prompt resets the consecutive streak.
+	if err := mgr.EnqueuePrompt(capJam.ID, PromptRequest{
+		Text:       "人工介入继续",
+		Delivery:   "queue",
+		IsAutoWake: false,
+	}); err != nil {
+		t.Fatalf("EnqueuePrompt human message: %v", err)
+	}
+	waitUntil(t, 4*time.Second, "human prompt processed", func() bool {
+		mu.Lock()
+		n := len(humanPrompts)
+		mu.Unlock()
+		j, _ := st.GetJam(capJam.ID)
+		return n == 1 && j.Status == store.JamStatusIdle
+	})
+
+	// 4th crew completion after human reset should auto-wake Captain again!
+	if err := mgr.RunPrompt(crew4.ID, "任务4"); err != nil {
+		t.Fatalf("crew4 RunPrompt: %v", err)
+	}
+	waitUntil(t, 4*time.Second, "auto-wake resumed after human reset", func() bool {
+		mu.Lock()
+		n := len(wakePrompts)
+		mu.Unlock()
+		j, _ := st.GetJam(capJam.ID)
+		return n == 3 && j.Status == store.JamStatusIdle
+	})
+}
+
+func TestWakePromptIncludesOpenReviewTasks(t *testing.T) {
+	items := []wakeEventItem{{
+		kind:      "crew_completed",
+		crewJamID: "crew_1",
+		crewCode:  "CREW-1",
+		title:     "复工船员",
+		outcome:   "completed",
+		summary:   "修复完成",
+	}}
+	withoutOpen := formatBatchedWakePromptWithTasks(items, nil)
+	if strings.Contains(withoutOpen, "[当前任务板未闭环任务]") {
+		t.Fatalf("did not expect open tasks banner when none open:\n%s", withoutOpen)
+	}
+
+	openTasks := []store.CaptainTask{
+		{Code: "TSK-1", Status: store.TaskStatusInReview, Title: "初始实现与测试"},
+		{Code: "TSK-3", Status: store.TaskStatusInProgress, Title: "复工修复"},
+	}
+	withOpen := formatBatchedWakePromptWithTasks(items, openTasks)
+	for _, want := range []string{
+		"[当前任务板未闭环任务]",
+		"TSK-1[in_review]: 初始实现与测试",
+		"TSK-3[in_progress]: 复工修复",
+		"任务板全部核销",
+		`task_update(status="done")`,
+	} {
+		if !strings.Contains(withOpen, want) {
+			t.Fatalf("expected wake prompt to contain %q:\n%s", want, withOpen)
+		}
+	}
 }

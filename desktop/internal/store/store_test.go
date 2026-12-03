@@ -27,7 +27,7 @@ func TestResolveDataDir(t *testing.T) {
 	}
 
 	t.Setenv("CAPTAIN_DESKTOP_DATA_DIR", "")
-	appExpected := filepath.Join(os.Getenv("APPDATA"), "AgyCaptainDesktop")
+	appExpected := filepath.Join(os.Getenv("APPDATA"), "WhiteholeDesktop")
 	if got := ResolveDataDir(""); got != appExpected {
 		t.Fatalf("expected APPDATA dir %q, got %q", appExpected, got)
 	}
@@ -44,11 +44,11 @@ func TestV3CleanInitNoBakOnMissingCorruptAndLegacySchema(t *testing.T) {
 		if snap.SchemaVersion != SchemaVersion {
 			t.Fatalf("expected schemaVersion %d, got %d", SchemaVersion, snap.SchemaVersion)
 		}
-		if DefaultMode != "auto" {
-			t.Fatalf("expected DefaultMode to be %q, got %q", "auto", DefaultMode)
+		if DefaultMode != "accept-edits" {
+			t.Fatalf("expected DefaultMode to be %q, got %q", "accept-edits", DefaultMode)
 		}
 		if snap.Settings.DefaultModel != DefaultModel ||
-			snap.Settings.DefaultMode != "auto" ||
+			snap.Settings.DefaultMode != "accept-edits" ||
 			snap.Settings.DispatchMode != DefaultDispatchMode ||
 			!snap.Settings.AutoWakeCaptain ||
 			snap.Settings.MaxConcurrentCrew != DefaultMaxCrew ||
@@ -71,7 +71,7 @@ func TestV3CleanInitNoBakOnMissingCorruptAndLegacySchema(t *testing.T) {
 			`"asks":[]`,
 			`"worktrees":[]`,
 			`"knownProjects":[]`,
-			`"defaultMode":"auto"`,
+			`"defaultMode":"accept-edits"`,
 			`"dispatchMode":"auto_async"`,
 			`"autoWakeCaptain":true`,
 			`"maxConcurrentCrew":3`,
@@ -81,7 +81,7 @@ func TestV3CleanInitNoBakOnMissingCorruptAndLegacySchema(t *testing.T) {
 			}
 		}
 
-		// Clearing DefaultMode via UpdateSettings falls back to DefaultMode ("auto").
+		// Clearing DefaultMode via UpdateSettings falls back to DefaultMode ("accept-edits").
 		healedSettings, err := st.UpdateSettings(func(s *AppSettings) {
 			s.DefaultMode = "   "
 		})
@@ -92,7 +92,7 @@ func TestV3CleanInitNoBakOnMissingCorruptAndLegacySchema(t *testing.T) {
 			t.Fatalf("expected cleared DefaultMode to fall back to %q, got %q", DefaultMode, healedSettings.DefaultMode)
 		}
 
-		// New captain and crew without explicit AcpMode inherit DefaultMode ("auto").
+		// New captain and crew without explicit AcpMode inherit DefaultMode ("accept-edits").
 		capJam, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "默认全自动船长"})
 		if err != nil {
 			t.Fatalf("CreateCaptain default mode failed: %v", err)
@@ -1809,9 +1809,9 @@ func TestV6CustomModelsRuntimePiAndMaxConcurrentCrew(t *testing.T) {
 		t.Fatalf("New failed: %v", err)
 	}
 
-	// UpdateSettings with CustomModels and MaxConcurrentCrew = 16 (above legacy 5).
+	// UpdateSettings with CustomModels and MaxConcurrentCrew = 12 (above legacy 5).
 	updated, err := st.UpdateSettings(func(s *AppSettings) {
-		s.MaxConcurrentCrew = 16
+		s.MaxConcurrentCrew = 12
 		s.CustomModels = []CustomModelConfig{
 			{
 				ID:               "ds-v3",
@@ -1857,8 +1857,8 @@ func TestV6CustomModelsRuntimePiAndMaxConcurrentCrew(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateSettings failed: %v", err)
 	}
-	if updated.MaxConcurrentCrew != 16 {
-		t.Fatalf("MaxConcurrentCrew = %d, want 16", updated.MaxConcurrentCrew)
+	if updated.MaxConcurrentCrew != 12 {
+		t.Fatalf("MaxConcurrentCrew = %d, want 12", updated.MaxConcurrentCrew)
 	}
 	if len(updated.CustomModels) != 3 {
 		t.Fatalf("len(CustomModels) = %d, want 3: %+v", len(updated.CustomModels), updated.CustomModels)
@@ -1896,17 +1896,17 @@ func TestV6CustomModelsRuntimePiAndMaxConcurrentCrew(t *testing.T) {
 		t.Fatalf("expected FindCustomModel for bare prefix to return false")
 	}
 
-	// MaxConcurrentCrew boundary clamping: <=0 -> DefaultMaxCrew (3), >99 -> MaxConcurrentCrewLimit (99).
+	// MaxConcurrentCrew boundary clamping: <=0 -> DefaultMaxCrew (3), >12 -> MaxConcurrentCrewLimit (12).
 	clampedHigh, err := st.UpdateSettings(func(s *AppSettings) { s.MaxConcurrentCrew = 250 })
 	if err != nil || clampedHigh.MaxConcurrentCrew != MaxConcurrentCrewLimit {
-		t.Fatalf("expected MaxConcurrentCrew > 99 clamped to %d, got %d (err=%v)", MaxConcurrentCrewLimit, clampedHigh.MaxConcurrentCrew, err)
+		t.Fatalf("expected MaxConcurrentCrew > 12 clamped to %d, got %d (err=%v)", MaxConcurrentCrewLimit, clampedHigh.MaxConcurrentCrew, err)
 	}
 	clampedLow, err := st.UpdateSettings(func(s *AppSettings) { s.MaxConcurrentCrew = 0 })
 	if err != nil || clampedLow.MaxConcurrentCrew != DefaultMaxCrew {
 		t.Fatalf("expected MaxConcurrentCrew <= 0 defaulted to %d, got %d (err=%v)", DefaultMaxCrew, clampedLow.MaxConcurrentCrew, err)
 	}
-	if _, err := st.UpdateSettings(func(s *AppSettings) { s.MaxConcurrentCrew = 16 }); err != nil {
-		t.Fatalf("restore MaxConcurrentCrew=16 failed: %v", err)
+	if _, err := st.UpdateSettings(func(s *AppSettings) { s.MaxConcurrentCrew = 12 }); err != nil {
+		t.Fatalf("restore MaxConcurrentCrew=12 failed: %v", err)
 	}
 
 	// RuntimeEnvironmentStatus Pi fields persistence.
@@ -1926,8 +1926,8 @@ func TestV6CustomModelsRuntimePiAndMaxConcurrentCrew(t *testing.T) {
 		t.Fatalf("reopen Store failed: %v", err)
 	}
 	reloadedSettings := st2.GetSettings()
-	if reloadedSettings.MaxConcurrentCrew != 16 {
-		t.Fatalf("reloaded MaxConcurrentCrew = %d, want 16", reloadedSettings.MaxConcurrentCrew)
+	if reloadedSettings.MaxConcurrentCrew != 12 {
+		t.Fatalf("reloaded MaxConcurrentCrew = %d, want 12", reloadedSettings.MaxConcurrentCrew)
 	}
 	if cm, ok := FindCustomModel(reloadedSettings, "custom:ds-v3"); !ok || cm.APIKey != "sk-test-1" || cm.ContextWindow != 128000 {
 		t.Fatalf("reloaded CustomModel mismatch: ok=%v cm=%+v", ok, cm)
@@ -2622,5 +2622,86 @@ func TestWorktreeReviewHealAndDeleteJamCleanup(t *testing.T) {
 	wtPassedHealed, ok := reopened.GetWorktree("wt_passed")
 	if !ok || wtPassedHealed.ReviewStatus != WorktreeReviewPassed || wtPassedHealed.ReviewCrewID != reviewer2.ID {
 		t.Fatalf("expected wt_passed intact after healOnStartupLocked, got %+v (ok=%v)", wtPassedHealed, ok)
+	}
+}
+
+func TestDefaultAntigravityModelsExcludeHardcodedPartnerModels(t *testing.T) {
+	models := DefaultAntigravityModels()
+	if len(models) == 0 {
+		t.Fatalf("expected non-empty default official model list")
+	}
+	for _, m := range models {
+		lowID := strings.ToLower(strings.TrimSpace(m.ID))
+		if strings.EqualFold(strings.TrimSpace(m.Group), "Partner") ||
+			strings.HasPrefix(lowID, "claude-") ||
+			strings.HasPrefix(lowID, "gpt-oss-") {
+			t.Fatalf("unexpected hardcoded Partner model in DefaultAntigravityModels: %+v", m)
+		}
+	}
+}
+
+func TestRemoteSanitizationAndSnapshotOmitEvents(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	jam, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "测试船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	if _, err := st.AppendEvent(jam.ID, "message", map[string]any{"text": "hello"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	_, err = st.UpdateSettings(func(s *AppSettings) {
+		s.CustomModels = []CustomModelConfig{
+			{
+				ID:       "cm_1",
+				Name:     "DeepSeek",
+				Protocol: CustomProtocolOpenAI,
+				BaseURL:  "https://api.deepseek.com/v1",
+				APIKey:   "sk-1234567890abcdef",
+				ModelID:  "deepseek-chat",
+				Enabled:  true,
+			},
+			{
+				ID:       "cm_2",
+				Name:     "ShortKey",
+				Protocol: CustomProtocolAnthropic,
+				BaseURL:  "https://api.example.com",
+				APIKey:   "short",
+				ModelID:  "custom",
+				Enabled:  true,
+			},
+		}
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	omitted := st.SnapshotWithOptions(SnapshotOptions{OmitEvents: true})
+	if !omitted.EventsOmitted || omitted.EventsLimit != 0 || len(omitted.EventsByJam) != 0 {
+		t.Fatalf("expected EventsOmitted=true with empty eventsByJam, got omitted=%v limit=%d len=%d",
+			omitted.EventsOmitted, omitted.EventsLimit, len(omitted.EventsByJam))
+	}
+
+	full := st.SnapshotFor("", 300)
+	if full.EventsOmitted || full.EventsLimit != 300 || len(full.EventsByJam[jam.ID]) != 1 {
+		t.Fatalf("expected full snapshot with 1 event, got omitted=%v limit=%d len=%d",
+			full.EventsOmitted, full.EventsLimit, len(full.EventsByJam[jam.ID]))
+	}
+	if full.Settings.CustomModels[0].APIKey != "sk-1234567890abcdef" {
+		t.Fatalf("local full snapshot should preserve APIKey")
+	}
+
+	sanitized := SanitizeSnapshotForRemote(full)
+	if sanitized.Settings.CustomModels[0].APIKey != "" || !sanitized.Settings.CustomModels[0].HasAPIKey || sanitized.Settings.CustomModels[0].APIKeyHint != "sk-***cdef" {
+		t.Fatalf("unexpected sanitized cm_1: %+v", sanitized.Settings.CustomModels[0])
+	}
+	if sanitized.Settings.CustomModels[1].APIKey != "" || !sanitized.Settings.CustomModels[1].HasAPIKey || sanitized.Settings.CustomModels[1].APIKeyHint != "****" {
+		t.Fatalf("unexpected sanitized cm_2: %+v", sanitized.Settings.CustomModels[1])
+	}
+	// Original store settings must remain intact.
+	if st.GetSettings().CustomModels[0].APIKey != "sk-1234567890abcdef" {
+		t.Fatalf("SanitizeSnapshotForRemote mutated underlying store settings")
 	}
 }

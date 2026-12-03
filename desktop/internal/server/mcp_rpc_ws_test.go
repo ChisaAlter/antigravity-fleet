@@ -1267,7 +1267,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 					"executionTarget": "lightweight",
 				},
 				"reviewer": map[string]any{
-					"model":           "claude-sonnet-5-5-high",
+					"model":           "gemini-4-carbon-high",
 					"thoughtLevel":    "high",
 					"mode":            "plan",
 					"executionTarget": "local",
@@ -1308,7 +1308,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 		"crewOverrides": map[string]any{
 			"roleProfiles": map[string]any{
 				"reviewer": map[string]any{
-					"model":        "claude-opus-5-5-high",
+					"model":        "gemini-4-argon-high",
 					"thoughtLevel": "max", // verify normalized to xhigh
 				},
 			},
@@ -1339,14 +1339,14 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 		t.Fatalf("captain.updateConfig partial failed: %+v", capCfgRes2.Error)
 	}
 	capAfterPartial, _ := st.GetCaptain(capJam.ID)
-	if capAfterPartial.CrewOverrides == nil || capAfterPartial.CrewOverrides.RoleProfiles["reviewer"].Model != "claude-opus-5-5-high" {
+	if capAfterPartial.CrewOverrides == nil || capAfterPartial.CrewOverrides.RoleProfiles["reviewer"].Model != "gemini-4-argon-high" {
 		t.Fatalf("partial captain.updateConfig unexpectedly dropped crewOverrides: %+v", capAfterPartial.CrewOverrides)
 	}
 
 	// Dispatch 4 crews in one batch via MCP dispatch_crew:
 	// 1. coder -> global coder profile + auto worktree=true
 	// 2. explorer -> global explorer profile + lightweight + auto worktree=false + skills=["blast-radius"]
-	// 3. reviewer -> captain override model (claude-opus-5-5-high, xhigh) + auto worktree=false + skills=["thermos"]
+	// 3. reviewer -> captain override model (gemini-4-argon-high, xhigh) + auto worktree=false + skills=["thermos"]
 	// 4. remote_ssh coder with explicit useWorktree=true -> explicit model wins AND remote_ssh forces worktree=false!
 	dRes, isErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
 		"tasks": []map[string]any{
@@ -1357,7 +1357,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 				"title":           "云端编译任务",
 				"brief":           "在云端节点运行全量编译",
 				"role":            "coder",
-				"model":           "gpt-oss-120b-medium",
+				"model":           "gemini-4-hydrogen-medium",
 				"thoughtLevel":    "low",
 				"executionTarget": "remote_ssh",
 				"useWorktree":     true,
@@ -1397,7 +1397,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 	}
 
 	// Assertions for reviewer (Captain override > Global)
-	if reviewerJam.CrewRole != store.CrewRoleReviewer || reviewerJam.Model != "claude-opus-5-5-high" || reviewerJam.AcpThoughtLevel != "xhigh" || reviewerJam.AcpMode != "plan" {
+	if reviewerJam.CrewRole != store.CrewRoleReviewer || reviewerJam.Model != "gemini-4-argon-high" || reviewerJam.AcpThoughtLevel != "xhigh" || reviewerJam.AcpMode != "plan" {
 		t.Fatalf("unexpected reviewer profile (Captain override should win): %+v", reviewerJam)
 	}
 	if reviewerJam.WorktreeID != "" {
@@ -1408,11 +1408,26 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 	}
 
 	// Assertions for remote_ssh single-call override (forces no local worktree even with useWorktree=true)
-	if remoteJam.Model != "gpt-oss-120b-medium" || remoteJam.AcpThoughtLevel != "low" || remoteJam.ExecutionTarget != store.ExecTargetRemoteSSH {
+	if remoteJam.Model != "gemini-4-hydrogen-medium" || remoteJam.AcpThoughtLevel != "low" || remoteJam.ExecutionTarget != store.ExecTargetRemoteSSH {
 		t.Fatalf("unexpected remote_ssh single override: %+v", remoteJam)
 	}
 	if remoteJam.WorktreeID != "" {
 		t.Fatalf("remote_ssh MUST force useWorktree=false, got worktreeId=%s", remoteJam.WorktreeID)
+	}
+
+	// Unadvertised partner models must be rejected by dispatch_crew unless discovered via ACP.
+	rejectedRes, rejectedIsErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
+		"tasks": []map[string]any{
+			{
+				"title": "未发现合作伙伴模型校验",
+				"brief": "验证默认目录拒绝未由官方宿主广播的模型",
+				"role":  "coder",
+				"model": "gpt-oss-120b-medium",
+			},
+		},
+	})
+	if !rejectedIsErr {
+		t.Fatalf("expected unadvertised partner model to be rejected by dispatch_crew, got: %v", rejectedRes)
 	}
 
 	// Verify confirm mode preserves Role/ThoughtLevel/Mode/ExecutionTarget/Skills through DispatchConfirmTask -> ask.respond
@@ -1570,7 +1585,7 @@ func TestV5WorktreeReviewVerdictStrictGateAndRemoteSSHValidation(t *testing.T) {
 		"crewOverrides": map[string]any{
 			"roleProfiles": map[string]any{
 				"reviewer": map[string]any{
-					"model":        "claude-opus-5-5-high",
+					"model":        "gemini-4-argon-high",
 					"thoughtLevel": "high",
 				},
 			},
@@ -1626,7 +1641,7 @@ func TestV5WorktreeReviewVerdictStrictGateAndRemoteSSHValidation(t *testing.T) {
 	if reviewerJam.CrewRole != store.CrewRoleReviewer || reviewerJam.WorktreeID != "" || reviewerJam.WorkspacePath != wt1.WtPath || reviewerJam.ReviewTargetWorktreeID != wt1.ID {
 		t.Fatalf("unexpected independent reviewer jam: %+v", reviewerJam)
 	}
-	if reviewerJam.Model != "claude-opus-5-5-high" || len(reviewerJam.AssignedSkills) != 1 || reviewerJam.AssignedSkills[0] != "thermos" {
+	if reviewerJam.Model != "gemini-4-argon-high" || len(reviewerJam.AssignedSkills) != 1 || reviewerJam.AssignedSkills[0] != "thermos" {
 		t.Fatalf("unexpected reviewer model/skills: model=%q skills=%+v", reviewerJam.Model, reviewerJam.AssignedSkills)
 	}
 
@@ -2828,5 +2843,158 @@ func TestCrewMCPWorktreeDiffAndGitInspect(t *testing.T) {
 		if !rejected {
 			t.Fatalf("case %s MUST be rejected with error, got success: %+v", tc.name, res)
 		}
+	}
+}
+
+func TestTaskUpdateDoneReturnsRemainingOpenAndClearsCrewUnread(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.AutoWakeCaptain = false
+	})
+
+	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "任务核销测试船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	crew1, _, err := st.CreateCrew(store.CreateCrewParams{CaptainID: capJam.ID, Title: "复工船员"})
+	if err != nil {
+		t.Fatalf("CreateCrew: %v", err)
+	}
+	_, _ = st.UpdateJam(crew1.ID, func(j *store.Jam) {
+		j.Status = store.JamStatusDone
+		j.Unread = true
+	})
+
+	task1, err := st.CreateTask(store.CreateTaskParams{
+		CaptainID:      capJam.ID,
+		Title:          "首轮实现",
+		AssigneeCrewID: crew1.ID,
+		Status:         store.TaskStatusInReview,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask 1: %v", err)
+	}
+	task2, err := st.CreateTask(store.CreateTaskParams{
+		CaptainID:      capJam.ID,
+		Title:          "二轮修复",
+		AssigneeCrewID: crew1.ID,
+		Status:         store.TaskStatusInProgress,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask 2: %v", err)
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: &mockClientFactory{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	conn := subscribeWS(t, srv)
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+	// 1. Closing task2 while task1 stays in_review returns remainingOpenTasks and keeps crew1.Unread=true.
+	res1, isErr := callMCPTool(t, srv, capJam.ID, "task_update", map[string]any{
+		"taskId": task2.Code,
+		"status": "done",
+	})
+	if isErr {
+		t.Fatalf("task_update task2 done failed: %v", res1)
+	}
+	if got := int(res1["remainingOpenCount"].(float64)); got != 1 {
+		t.Fatalf("expected remainingOpenCount=1, got %d (%+v)", got, res1)
+	}
+	openList := res1["remainingOpenTasks"].([]any)
+	if len(openList) != 1 || openList[0].(map[string]any)["code"] != task1.Code {
+		t.Fatalf("expected remainingOpenTasks to contain %s, got %+v", task1.Code, openList)
+	}
+	if hint, _ := res1["hint"].(string); !strings.Contains(hint, "task_update") {
+		t.Fatalf("expected task_update hint when open tasks remain, got %q", hint)
+	}
+	if curCrew, _ := st.GetJam(crew1.ID); !curCrew.Unread {
+		t.Fatalf("expected crew1.Unread=true while %s is still open", task1.Code)
+	}
+
+	// 2. Active worktree protects crew1.Unread from auto-clearing.
+	wt := store.WorktreeRecord{
+		ID:        "wt_active_guard",
+		JamID:     crew1.ID,
+		CaptainID: capJam.ID,
+		RepoRoot:  t.TempDir(),
+		WtPath:    t.TempDir(),
+		Branch:    "crew/guard",
+		Status:    "active",
+		CreatedAt: nowISO(),
+	}
+	if err := st.SaveWorktree(wt); err != nil {
+		t.Fatalf("SaveWorktree: %v", err)
+	}
+	_, _ = st.UpdateJam(crew1.ID, func(j *store.Jam) {
+		j.WorktreeID = wt.ID
+	})
+	if resWt, wtErr := callMCPTool(t, srv, capJam.ID, "task_update", map[string]any{"taskId": task1.Code, "status": "done"}); wtErr {
+		t.Fatalf("task_update with active worktree failed: %v", resWt)
+	}
+	if curCrew, _ := st.GetJam(crew1.ID); !curCrew.Unread {
+		t.Fatalf("expected crew1.Unread=true while active worktree exists")
+	}
+
+	// 3. Reopen task1, settle worktree, and attach live ask: Unread must still remain true.
+	wt.Status = "merged"
+	_ = st.SaveWorktree(wt)
+	liveAsk, err := st.UpsertAsk(store.PendingAsk{
+		JamID:     crew1.ID,
+		CaptainID: capJam.ID,
+		Kind:      store.AskKindPermission,
+		Title:     "审批阻塞测试",
+		Status:    store.AskStatusLive,
+	})
+	if err != nil {
+		t.Fatalf("UpsertAsk: %v", err)
+	}
+	_, _ = callMCPTool(t, srv, capJam.ID, "task_update", map[string]any{"taskId": task1.Code, "status": "in_review"})
+	if resAsk, askErr := callMCPTool(t, srv, capJam.ID, "task_update", map[string]any{"taskId": task1.Code, "status": "done"}); askErr {
+		t.Fatalf("task_update with live ask failed: %v", resAsk)
+	}
+	if curCrew, _ := st.GetJam(crew1.ID); !curCrew.Unread {
+		t.Fatalf("expected crew1.Unread=true while live ask exists")
+	}
+
+	// 4. Dismiss ask, reopen and close final open task1: crew1.Unread clears and broadcasts via StatePatch.
+	if _, err := st.DismissAsk(liveAsk.ID, "done"); err != nil {
+		t.Fatalf("DismissAsk: %v", err)
+	}
+	_, _ = callMCPTool(t, srv, capJam.ID, "task_update", map[string]any{"taskId": task1.Code, "status": "in_review"})
+	finalRes, finalErr := callMCPTool(t, srv, capJam.ID, "task_update", map[string]any{"taskId": task1.Code, "status": "done"})
+	if finalErr {
+		t.Fatalf("final task_update done failed: %v", finalRes)
+	}
+	if got := int(finalRes["remainingOpenCount"].(float64)); got != 0 {
+		t.Fatalf("expected remainingOpenCount=0, got %d (%+v)", got, finalRes)
+	}
+	if curCrew, _ := st.GetJam(crew1.ID); curCrew.Unread {
+		t.Fatalf("expected crew1.Unread=false after all tasks closed and no active worktree/ask")
+	}
+
+	sawClearedUnreadPatch := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !sawClearedUnreadPatch {
+		f := readFrame(t, conn, 2*time.Second)
+		if f.Type == "state_patch" && f.Patch != nil {
+			for _, j := range f.Patch.Jams {
+				if j.ID == crew1.ID && !j.Unread {
+					sawClearedUnreadPatch = true
+				}
+			}
+		}
+	}
+	if !sawClearedUnreadPatch {
+		t.Fatalf("expected state_patch broadcasting crew1 Unread=false")
 	}
 }

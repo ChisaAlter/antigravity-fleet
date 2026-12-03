@@ -1633,3 +1633,141 @@ func TestValidateAntigravityBinaryRejectsMacOSElectronApp(t *testing.T) {
 		t.Fatalf("expected ValidateAntigravityBinary to reject Electron .app binary %s", macOSBin)
 	}
 }
+
+func TestInitializeClientInfoAndStandardSystemPromptNegotiation(t *testing.T) {
+	runCase := func(t *testing.T, agentCaps map[string]any, expectStandard bool) {
+		t.Helper()
+		serverReader, clientWriter, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe c->s: %v", err)
+		}
+		clientReader, serverWriter, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe s->c: %v", err)
+		}
+
+		client := NewClient(ClientOptions{})
+		if err := client.StartWithIO(clientWriter, clientReader, nil); err != nil {
+			t.Fatalf("StartWithIO: %v", err)
+		}
+		defer func() {
+			_ = serverWriter.Close()
+			_ = serverReader.Close()
+			_ = client.Close()
+		}()
+
+		var callsMu sync.Mutex
+		var initParams map[string]any
+		var newParams map[string]any
+
+		go func() {
+			br := bufio.NewReader(serverReader)
+			for {
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) == 0 {
+					continue
+				}
+				var msg RPCMessage
+				if err := json.Unmarshal(trimmed, &msg); err != nil || msg.Method == "" {
+					continue
+				}
+				var p map[string]any
+				_ = json.Unmarshal(msg.Params, &p)
+
+				var resBytes []byte
+				switch msg.Method {
+				case "initialize":
+					callsMu.Lock()
+					initParams = p
+					callsMu.Unlock()
+					resBytes, _ = json.Marshal(InitializeResult{
+						ProtocolVersion:   ProtocolVersion,
+						AgentInfo:         AgentInfo{Name: "mock-agy", Version: "1.6.0"},
+						AgentCapabilities: agentCaps,
+					})
+				case "session/new":
+					callsMu.Lock()
+					newParams = p
+					callsMu.Unlock()
+					resBytes = []byte(`{"sessionId":"sess-negotiated"}`)
+				default:
+					resBytes = []byte(`{}`)
+				}
+				respBytes, _ := json.Marshal(RPCMessage{
+					JSONRPC: "2.0",
+					ID:      msg.ID,
+					Result:  resBytes,
+				})
+				_, _ = serverWriter.Write(append(respBytes, '\n'))
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize failed: %v", err)
+		}
+		if _, err := client.NewSessionWithOptions(ctx, SessionOptions{
+			Cwd:                t.TempDir(),
+			SystemPromptAppend: "Whitehole standing instructions",
+		}); err != nil {
+			t.Fatalf("NewSessionWithOptions failed: %v", err)
+		}
+
+		callsMu.Lock()
+		defer callsMu.Unlock()
+
+		ci, _ := initParams["clientInfo"].(map[string]any)
+		if ci["name"] != "whitehole-desktop" {
+			t.Fatalf("expected clientInfo.name == %q, got %#v", "whitehole-desktop", ci)
+		}
+
+		if expectStandard {
+			sp, ok := newParams["systemPrompt"].(map[string]any)
+			if !ok {
+				t.Fatalf("expected standard top-level systemPrompt in session/new, got %#v", newParams)
+			}
+			if sp["mode"] != "append" {
+				t.Fatalf("expected systemPrompt.mode == %q, got %#v", "append", sp)
+			}
+			content, _ := sp["content"].([]any)
+			if len(content) != 1 {
+				t.Fatalf("expected 1 content block in systemPrompt, got %#v", sp["content"])
+			}
+			blk, _ := content[0].(map[string]any)
+			if blk["type"] != "text" || blk["text"] != "Whitehole standing instructions" {
+				t.Fatalf("unexpected systemPrompt content block: %#v", blk)
+			}
+			if _, hasMeta := newParams["_meta"]; hasMeta {
+				t.Fatalf("did not expect _meta.antigravity.systemPrompt when standard capability negotiated: %#v", newParams["_meta"])
+			}
+		} else {
+			if _, hasStd := newParams["systemPrompt"]; hasStd {
+				t.Fatalf("did not expect standard systemPrompt when capability absent: %#v", newParams["systemPrompt"])
+			}
+			meta, _ := newParams["_meta"].(map[string]any)
+			agMeta, _ := meta["antigravity"].(map[string]any)
+			spMeta, _ := agMeta["systemPrompt"].(map[string]any)
+			if spMeta["append"] != "Whitehole standing instructions" {
+				t.Fatalf("expected fallback _meta.antigravity.systemPrompt.append, got %#v", newParams)
+			}
+		}
+	}
+
+	t.Run("negotiates_standard_sessionCapabilities_systemPrompt", func(t *testing.T) {
+		runCase(t, map[string]any{
+			"sessionCapabilities": map[string]any{
+				"systemPrompt": true,
+			},
+		}, true)
+	})
+
+	t.Run("falls_back_to_meta_when_capability_absent", func(t *testing.T) {
+		runCase(t, map[string]any{}, false)
+	})
+}

@@ -27,6 +27,7 @@ import type {
   NativeShortcutEvent,
   PstackStatus,
   RemoteSSHTestResult,
+  RemoteStatus,
   RepoDiff,
   RepoInfo,
   RpcMethod,
@@ -100,6 +101,7 @@ export interface BridgeStoreState {
   driveVersion: number;
   lastDriveChanged: DriveChangedInfo | null;
   eventsHasMore: Record<JamId, boolean>;
+  remoteStatus: RemoteStatus | null;
 }
 
 type Listener = () => void;
@@ -400,6 +402,7 @@ class CaptainBridge {
     driveVersion: 0,
     lastDriveChanged: null,
     eventsHasMore: {},
+    remoteStatus: null,
   };
 
   constructor() {
@@ -955,12 +958,22 @@ class CaptainBridge {
     const incomingEvents = incoming.eventsByJam ?? {};
     const mergedEventsByJam: Record<JamId, EventRecord[]> = {};
 
-    this.hydratedEventJams.clear();
-    for (const [jamId, evList] of Object.entries(incomingEvents)) {
-      const list = evList ?? [];
-      mergedEventsByJam[jamId] = mergeEventLists([], list);
-      if (list.length < 300) {
-        this.hydratedEventJams.add(jamId);
+    if (!incoming.eventsOmitted) {
+      this.hydratedEventJams.clear();
+      const eventCap =
+        incoming.eventsLimit && incoming.eventsLimit > 0 ? incoming.eventsLimit : 300;
+      for (const [jamId, evList] of Object.entries(incomingEvents)) {
+        const list = evList ?? [];
+        mergedEventsByJam[jamId] = mergeEventLists([], list);
+        if (list.length < eventCap) {
+          this.hydratedEventJams.add(jamId);
+        }
+      }
+    } else {
+      for (const jamId of Array.from(this.hydratedEventJams)) {
+        if (!incomingJamIds.has(jamId)) {
+          this.hydratedEventJams.delete(jamId);
+        }
       }
     }
 
@@ -1086,6 +1099,19 @@ class CaptainBridge {
       case 'snapshot': {
         const snapFrame = frame as Extract<ServerFrame, { type: 'snapshot' }>;
         this.applySnapshot(snapFrame.snapshot);
+        if (this.state.remoteStatus === null) {
+          void this.getRemoteStatus().catch(() => undefined);
+        }
+        break;
+      }
+      case 'pong': {
+        break;
+      }
+      case 'remote_state': {
+        const rsFrame = frame as Extract<ServerFrame, { type: 'remote_state' }>;
+        if (rsFrame.remote) {
+          this.setState({ remoteStatus: rsFrame.remote });
+        }
         break;
       }
       case 'resync_required': {
@@ -1981,6 +2007,55 @@ class CaptainBridge {
       path,
       ...(maxBytes !== undefined ? { maxBytes } : {}),
     });
+  }
+
+  public async getRemoteStatus(): Promise<RemoteStatus> {
+    const res = await this.rpc('remote.status', undefined);
+    this.setState({ remoteStatus: res });
+    return res;
+  }
+
+  public async updateRemoteConfig(
+    params: RpcParams<'remote.updateConfig'>,
+  ): Promise<RemoteStatus> {
+    const res = await this.rpc('remote.updateConfig', params);
+    this.setState({ remoteStatus: res });
+    return res;
+  }
+
+  public async startRemotePairing(ttlSeconds?: number): Promise<RpcResult<'remote.startPairing'>> {
+    const res = await this.rpc(
+      'remote.startPairing',
+      ttlSeconds !== undefined ? { ttlSeconds } : undefined,
+    );
+    void this.getRemoteStatus().catch(() => undefined);
+    return res;
+  }
+
+  public async cancelRemotePairing(): Promise<RpcResult<'remote.cancelPairing'>> {
+    const res = await this.rpc('remote.cancelPairing', undefined);
+    void this.getRemoteStatus().catch(() => undefined);
+    return res;
+  }
+
+  public async approveRemotePairing(
+    params: RpcParams<'remote.approvePairing'>,
+  ): Promise<RpcResult<'remote.approvePairing'>> {
+    const res = await this.rpc('remote.approvePairing', params);
+    void this.getRemoteStatus().catch(() => undefined);
+    return res;
+  }
+
+  public async rejectRemotePairing(pairId?: string): Promise<RpcResult<'remote.rejectPairing'>> {
+    const res = await this.rpc('remote.rejectPairing', { pairId });
+    void this.getRemoteStatus().catch(() => undefined);
+    return res;
+  }
+
+  public async revokeRemoteDevice(deviceId: string): Promise<RpcResult<'remote.revokeDevice'>> {
+    const res = await this.rpc('remote.revokeDevice', { deviceId });
+    void this.getRemoteStatus().catch(() => undefined);
+    return res;
   }
 
   public async openExternalLink(url: string): Promise<void> {

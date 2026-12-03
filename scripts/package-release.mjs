@@ -260,11 +260,11 @@ function buildInfoPlist(version) {
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Antigravity Fleet</string>
+  <string>Whitehole</string>
   <key>CFBundleDisplayName</key>
-  <string>Antigravity Fleet</string>
+  <string>Whitehole</string>
   <key>CFBundleIdentifier</key>
-  <string>com.chisaalter.antigravity-fleet</string>
+  <string>com.chisaalter.whitehole-desktop</string>
   <key>CFBundleExecutable</key>
   <string>captain-desktop</string>
   <key>CFBundleIconFile</key>
@@ -540,7 +540,7 @@ function main() {
   const pkgInfoBuf = Buffer.from('APPL????', 'ascii');
 
   fs.mkdirSync(outDir, { recursive: true });
-  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-fleet-pkg-'));
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'whitehole-desktop-pkg-'));
   const producedFiles = [];
 
   try {
@@ -556,9 +556,9 @@ function main() {
           desktopDir,
           goEnv,
         });
-        const archiveName = `antigravity-fleet-v${version}-windows-amd64.zip`;
+        const archiveName = `whitehole-desktop-v${version}-windows-amd64.zip`;
         const archivePath = path.join(outDir, archiveName);
-        const prefix = 'antigravity-fleet-windows-amd64';
+        const prefix = 'whitehole-desktop-windows-amd64';
         writeZipArchive(archivePath, [
           { name: `${prefix}/captain-desktop.exe`, data: fs.readFileSync(binPath), mode: 0o755 },
           { name: `${prefix}/app.ico`, data: appIco, mode: 0o644 },
@@ -581,9 +581,9 @@ function main() {
         desktopDir,
         goEnv,
       });
-      const archiveName = `antigravity-fleet-v${version}-${target}.tar.gz`;
+      const archiveName = `whitehole-desktop-v${version}-${target}.tar.gz`;
       const archivePath = path.join(outDir, archiveName);
-      const appRoot = 'Antigravity Fleet.app';
+      const appRoot = 'Whitehole.app';
       writeTarGzArchive(archivePath, [
         { type: 'dir', name: `${appRoot}/`, mode: 0o755 },
         { type: 'dir', name: `${appRoot}/Contents/`, mode: 0o755 },

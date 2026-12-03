@@ -1,8 +1,8 @@
 {
-  "name": "antigravity-fleet",
+  "name": "whitehole-desktop",
   "version": "0.1.0",
   "private": true,
-  "description": "反重力舰队 (Antigravity Fleet) — 基于 Antigravity ACP 与内置 Pi 的多智能体船长/船员分屏编排工作台",
+  "description": "白洞 (Whitehole) — 兼容 Google Antigravity™ ACP 与内置 Pi 的多智能体船长/船员分屏编排桌面工作台",
   "type": "module",
   "scripts": {
     "check": "tsc -p tsconfig.ui.json --noEmit",

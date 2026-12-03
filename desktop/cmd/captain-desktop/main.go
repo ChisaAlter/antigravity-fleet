@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -65,13 +64,7 @@ func main() {
 		return
 	}
 
-	// Keep underlying Windows AppID ("Antigravity Captain") for single-instance lock and WebView2 state compatibility;
-	// on macOS/Linux use "Antigravity Fleet" so the system menu bar reflects the product name.
-	if runtime.GOOS == "windows" {
-		mygo.App.SetName("Antigravity Captain")
-	} else {
-		mygo.App.SetName("Antigravity Fleet")
-	}
+	mygo.App.SetName("Whitehole")
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
@@ -87,7 +80,15 @@ func main() {
 
 	hostRuntime := newDesktopHost(dataDir)
 	cb := shell.Callbacks()
-	srv, err := server.New(server.Options{
+	lifecycle := NewDesktopLifecycleController()
+	var srv *server.Server
+	shell.SetCloseInterceptor(func() bool {
+		if srv == nil {
+			return false
+		}
+		return lifecycle.ShouldHideOnClose(srv.ShouldCloseToTray())
+	})
+	srv, err = server.New(server.Options{
 		Store:            st,
 		Host:             "127.0.0.1",
 		Port:             *port,
@@ -101,6 +102,9 @@ func main() {
 		ShowItemInFolder: cb.ShowItemInFolder,
 		ApplyTheme:       cb.ApplyTheme,
 		ApplyTaskbar:     cb.ApplyTaskbar,
+		OnActiveWorkChanged: func(active bool) {
+			lifecycle.HandleActiveWorkChanged(srv, active)
+		},
 	})
 	if err != nil {
 		log.Fatalf("初始化桌面端服务端失败: %v", err)
@@ -118,12 +122,14 @@ func main() {
 	// OnBeforeQuit runs synchronously on the main UI thread before windows close.
 	// Hide the window immediately and never block the Win32 message pump here.
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		lifecycle.BeginQuit()
 		shell.HideForQuit()
 	})
 	// OnQuit runs after all windows have closed and the native event loop has exited.
 	// Perform bounded synchronous teardown here so ACP children and ports are cleanly
 	// released before the process exits without freezing the UI during close.
 	mygo.App.OnQuit(func() {
+		lifecycle.Cleanup()
 		shutdownServer()
 		shutdownHost()
 	})
@@ -136,6 +142,8 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
+		lifecycle.InitTray(shell, srv)
+		lifecycle.InitPower(srv)
 		origin := fmt.Sprintf("http://127.0.0.1:%d", srv.Port())
 		loadURL := fmt.Sprintf("%s/?port=%d&token=%s", origin, srv.Port(), srv.Token())
 		w := mygo.NewWindow(shell.BuildMainWindowOptions(origin, loadURL))

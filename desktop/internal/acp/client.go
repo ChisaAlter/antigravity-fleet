@@ -67,10 +67,11 @@ type Client struct {
 	stderr       io.ReadCloser
 	started      bool
 	loopsStarted bool
-	closed       bool
-	closeOnce    sync.Once
-	exitErr      error
-	doneCh       chan struct{}
+	closed                  bool
+	closeOnce               sync.Once
+	exitErr                 error
+	doneCh                  chan struct{}
+	supportsStdSystemPrompt bool
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
@@ -660,7 +661,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 		ProtocolVersion:    ProtocolVersion,
 		ClientCapabilities: map[string]any{},
 		ClientInfo: ClientInfo{
-			Name:    "agy-captain-desktop",
+			Name:    "whitehole-desktop",
 			Version: "0.1.0",
 		},
 	}
@@ -668,10 +669,52 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	if err := c.call(ctx, "initialize", params, &res); err != nil {
 		return nil, err
 	}
+	stdSupported := supportsStandardSystemPrompt(res.AgentCapabilities)
+	c.mu.Lock()
+	c.supportsStdSystemPrompt = stdSupported
+	c.mu.Unlock()
 	return &res, nil
 }
 
-func buildSessionParams(sessionID string, opts SessionOptions) map[string]any {
+func supportsStandardSystemPrompt(caps map[string]any) bool {
+	if len(caps) == 0 {
+		return false
+	}
+	if sessCaps, ok := caps["sessionCapabilities"].(map[string]any); ok {
+		if sp, exists := sessCaps["systemPrompt"]; exists && isCapabilityEnabled(sp) {
+			return true
+		}
+	}
+	if sp, exists := caps["systemPrompt"]; exists && isCapabilityEnabled(sp) {
+		return true
+	}
+	return false
+}
+
+func isCapabilityEnabled(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case map[string]any:
+		if enabled, ok := val["enabled"].(bool); ok && !enabled {
+			return false
+		}
+		if appendAllowed, ok := val["append"].(bool); ok && !appendAllowed {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) usesStandardSystemPrompt() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.supportsStdSystemPrompt
+}
+
+func buildSessionParams(sessionID string, opts SessionOptions, useStandardSystemPrompt bool) map[string]any {
 	mcpServers := opts.MCPServers
 	if mcpServers == nil {
 		mcpServers = []MCPServerConfig{}
@@ -695,12 +738,21 @@ func buildSessionParams(sessionID string, opts SessionOptions) map[string]any {
 		}
 	}
 	if appendPrompt := strings.TrimSpace(opts.SystemPromptAppend); appendPrompt != "" {
-		params["_meta"] = map[string]any{
-			"antigravity": map[string]any{
-				"systemPrompt": map[string]any{
-					"append": opts.SystemPromptAppend,
+		if useStandardSystemPrompt {
+			params["systemPrompt"] = map[string]any{
+				"mode": "append",
+				"content": []ContentBlock{
+					{Type: "text", Text: opts.SystemPromptAppend},
 				},
-			},
+			}
+		} else {
+			params["_meta"] = map[string]any{
+				"antigravity": map[string]any{
+					"systemPrompt": map[string]any{
+						"append": opts.SystemPromptAppend,
+					},
+				},
+			}
 		}
 	}
 	return params
@@ -712,9 +764,9 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (*SessionNewResult,
 }
 
 // NewSessionWithOptions starts a new ACP session with full options (cwd, additionalDirectories,
-// mcpServers, and _meta.antigravity.systemPrompt.append).
+// mcpServers, and standard ACP systemPrompt or _meta.antigravity.systemPrompt.append fallback).
 func (c *Client) NewSessionWithOptions(ctx context.Context, opts SessionOptions) (*SessionNewResult, error) {
-	params := buildSessionParams("", opts)
+	params := buildSessionParams("", opts, c.usesStandardSystemPrompt())
 	var res SessionNewResult
 	if err := c.call(ctx, "session/new", params, &res); err != nil {
 		return nil, err
@@ -734,7 +786,7 @@ func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd string) (*Ses
 // ResumeSessionWithOptions resumes an existing ACP session with full options.
 // It tries session/resume first and falls back to session/load if unsupported (-32601).
 func (c *Client) ResumeSessionWithOptions(ctx context.Context, sessionID string, opts SessionOptions) (*SessionNewResult, error) {
-	params := buildSessionParams(sessionID, opts)
+	params := buildSessionParams(sessionID, opts, c.usesStandardSystemPrompt())
 	var res SessionNewResult
 	err := c.call(ctx, "session/resume", params, &res)
 	if err != nil {
@@ -755,7 +807,7 @@ func (c *Client) ResumeSessionWithOptions(ctx context.Context, sessionID string,
 
 // LoadSessionWithOptions explicitly calls session/load to load and replay an existing ACP session.
 func (c *Client) LoadSessionWithOptions(ctx context.Context, sessionID string, opts SessionOptions) (*SessionNewResult, error) {
-	params := buildSessionParams(sessionID, opts)
+	params := buildSessionParams(sessionID, opts, c.usesStandardSystemPrompt())
 	var res SessionNewResult
 	if err := c.call(ctx, "session/load", params, &res); err != nil {
 		return nil, err
