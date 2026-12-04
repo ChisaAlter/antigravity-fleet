@@ -18,6 +18,7 @@ import {
   openuiChatPromptOptions,
 } from '@openuidev/react-ui/genui-lib';
 import { bridge } from '../bridge';
+import { copyTextSafe, isSafeHttpUrl, useDocumentDarkMode } from '../utils/dom';
 import { IconAlertCircle, IconCheck, IconCode, IconCopy, IconRefresh } from './Icons';
 
 // ============================================================================
@@ -56,49 +57,6 @@ export interface OpenUiBlockProps {
   onStateUpdate?: (state: Record<string, unknown>) => void;
   onError?: (errors: OpenUIError[]) => void;
   className?: string;
-}
-
-const SAFE_HTTP_URL_RE = /^https?:\/\/\S+$/i;
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/g;
-
-export function isSafeHttpUrl(rawUrl: unknown): rawUrl is string {
-  if (typeof rawUrl !== 'string') return false;
-  const cleaned = rawUrl.replace(CONTROL_CHAR_RE, '').trim();
-  if (!SAFE_HTTP_URL_RE.test(cleaned)) return false;
-  try {
-    const parsed = new URL(cleaned);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function copyTextSafe(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard
-      .writeText(text)
-      .then(() => true)
-      .catch(() => fallbackCopyText(text));
-  }
-  return Promise.resolve(fallbackCopyText(text));
-}
-
-function fallbackCopyText(text: string): boolean {
-  if (typeof document === 'undefined') return false;
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 function unwrapFormFieldEntry(entry: unknown): unknown {
@@ -210,46 +168,46 @@ const CAPY_FONT_UI =
 const CAPY_FONT_CODE =
   '"Geist Mono", "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
-const CAPY_OPENUI_LIGHT_THEME: Theme = createTheme({
-  background: '#f2f2f5',
-  foreground: '#ffffff',
-  popoverBackground: '#ffffff',
-  invertedBackground: '#18181b',
-  infoBackground: 'rgba(59, 91, 219, 0.085)',
-  successBackground: 'rgba(34, 160, 75, 0.1)',
-  alertBackground: 'rgba(217, 146, 0, 0.11)',
-  dangerBackground: 'rgba(220, 53, 69, 0.09)',
-  purpleBackground: 'rgba(121, 80, 242, 0.09)',
-  textNeutralPrimary: '#18181b',
-  textNeutralSecondary: '#63636e',
-  textNeutralTertiary: '#94949f',
-  textNeutralLink: '#3b5bdb',
-  textBrand: '#3b5bdb',
-  textAccentPrimary: '#ffffff',
-  textSuccessPrimary: '#22a04b',
-  textAlertPrimary: '#c27803',
-  textDangerPrimary: '#dc3545',
-  textInfoPrimary: '#3b5bdb',
-  textPurplePrimary: '#7950f2',
-  interactiveAccentDefault: '#3b5bdb',
-  interactiveAccentHover: '#3451c7',
-  interactiveAccentPressed: '#3451c7',
-  interactiveAccentDisabled: 'rgba(59, 91, 219, 0.36)',
-  interactiveDestructiveAccentDefault: '#dc3545',
-  borderDefault: '#e6e6eb',
-  borderInteractive: '#d7d7de',
-  borderInteractiveEmphasis: '#94949f',
-  borderInteractiveSelected: '#3b5bdb',
-  borderAccent: 'rgba(59, 91, 219, 0.22)',
-  borderAccentEmphasis: 'rgba(59, 91, 219, 0.36)',
-  borderInfo: 'rgba(59, 91, 219, 0.22)',
-  borderInfoEmphasis: '#3b5bdb',
-  borderAlert: 'rgba(194, 120, 3, 0.25)',
-  borderAlertEmphasis: '#c27803',
-  borderSuccess: 'rgba(34, 160, 75, 0.24)',
-  borderSuccessEmphasis: '#22a04b',
-  borderDanger: 'rgba(220, 53, 69, 0.26)',
-  borderDangerEmphasis: '#dc3545',
+const CAPY_OPENUI_SHARED_THEME: Theme = createTheme({
+  background: 'var(--bg-secondary)',
+  foreground: 'var(--card)',
+  popoverBackground: 'var(--popover)',
+  invertedBackground: 'var(--fg)',
+  infoBackground: 'var(--primary-soft)',
+  successBackground: 'var(--success-soft)',
+  alertBackground: 'var(--warning-soft)',
+  dangerBackground: 'var(--destructive-soft)',
+  purpleBackground: 'var(--important-soft)',
+  textNeutralPrimary: 'var(--fg)',
+  textNeutralSecondary: 'var(--muted-foreground-1)',
+  textNeutralTertiary: 'var(--muted-foreground-2)',
+  textNeutralLink: 'var(--text-link)',
+  textBrand: 'var(--primary-ink)',
+  textAccentPrimary: 'var(--primary-text)',
+  textSuccessPrimary: 'var(--success)',
+  textAlertPrimary: 'var(--warning-fg)',
+  textDangerPrimary: 'var(--destructive)',
+  textInfoPrimary: 'var(--primary-ink)',
+  textPurplePrimary: 'var(--important)',
+  interactiveAccentDefault: 'var(--primary)',
+  interactiveAccentHover: 'var(--primary-hover)',
+  interactiveAccentPressed: 'var(--primary-hover)',
+  interactiveAccentDisabled: 'var(--primary-border)',
+  interactiveDestructiveAccentDefault: 'var(--destructive)',
+  borderDefault: 'var(--border-1)',
+  borderInteractive: 'var(--border-2)',
+  borderInteractiveEmphasis: 'var(--muted-foreground-2)',
+  borderInteractiveSelected: 'var(--primary)',
+  borderAccent: 'var(--primary-border-subtle)',
+  borderAccentEmphasis: 'var(--primary-border)',
+  borderInfo: 'var(--primary-border-subtle)',
+  borderInfoEmphasis: 'var(--primary)',
+  borderAlert: 'var(--warning-border)',
+  borderAlertEmphasis: 'var(--warning-fg)',
+  borderSuccess: 'var(--success-border)',
+  borderSuccessEmphasis: 'var(--success)',
+  borderDanger: 'var(--danger-border)',
+  borderDangerEmphasis: 'var(--destructive)',
   fontBody: CAPY_FONT_UI,
   fontHeading: CAPY_FONT_UI,
   fontLabel: CAPY_FONT_UI,
@@ -257,96 +215,15 @@ const CAPY_OPENUI_LIGHT_THEME: Theme = createTheme({
   fontCode: CAPY_FONT_CODE,
   textLabelXs: `400 12px/1.25 ${CAPY_FONT_UI}`,
   defaultChartPalette: [
-    '#748ffc',
-    '#4c6ef5',
-    '#3b5bdb',
-    '#22a04b',
-    '#7950f2',
-    '#c27803',
-    '#0ca678',
+    'var(--chart-1)',
+    'var(--chart-2)',
+    'var(--chart-3)',
+    'var(--chart-4)',
+    'var(--chart-5)',
+    'var(--chart-6)',
+    'var(--chart-7)',
   ],
 });
-
-const CAPY_OPENUI_DARK_THEME: Theme = createTheme({
-  background: '#26262b',
-  foreground: '#26262a',
-  popoverBackground: '#26262a',
-  invertedBackground: '#ececef',
-  infoBackground: 'rgba(92, 124, 250, 0.14)',
-  successBackground: 'rgba(64, 192, 87, 0.14)',
-  alertBackground: 'rgba(250, 176, 5, 0.14)',
-  dangerBackground: 'rgba(255, 107, 107, 0.14)',
-  purpleBackground: 'rgba(151, 117, 250, 0.14)',
-  textNeutralPrimary: '#ececef',
-  textNeutralSecondary: '#a1a1aa',
-  textNeutralTertiary: '#71717a',
-  textNeutralLink: '#5c7cfa',
-  textBrand: '#5c7cfa',
-  textAccentPrimary: '#ffffff',
-  textSuccessPrimary: '#40c057',
-  textAlertPrimary: '#fab005',
-  textDangerPrimary: '#ff6b6b',
-  textInfoPrimary: '#5c7cfa',
-  textPurplePrimary: '#9775fa',
-  interactiveAccentDefault: '#5c7cfa',
-  interactiveAccentHover: '#748ffc',
-  interactiveAccentPressed: '#748ffc',
-  interactiveAccentDisabled: 'rgba(92, 124, 250, 0.44)',
-  interactiveDestructiveAccentDefault: '#ff6b6b',
-  borderDefault: '#2e2e34',
-  borderInteractive: '#3c3c44',
-  borderInteractiveEmphasis: '#71717a',
-  borderInteractiveSelected: '#5c7cfa',
-  borderAccent: 'rgba(92, 124, 250, 0.28)',
-  borderAccentEmphasis: 'rgba(92, 124, 250, 0.44)',
-  borderInfo: 'rgba(92, 124, 250, 0.28)',
-  borderInfoEmphasis: '#5c7cfa',
-  borderAlert: 'rgba(250, 176, 5, 0.3)',
-  borderAlertEmphasis: '#fab005',
-  borderSuccess: 'rgba(64, 192, 87, 0.3)',
-  borderSuccessEmphasis: '#40c057',
-  borderDanger: 'rgba(255, 107, 107, 0.32)',
-  borderDangerEmphasis: '#ff6b6b',
-  fontBody: CAPY_FONT_UI,
-  fontHeading: CAPY_FONT_UI,
-  fontLabel: CAPY_FONT_UI,
-  fontNumbers: CAPY_FONT_UI,
-  fontCode: CAPY_FONT_CODE,
-  textLabelXs: `400 12px/1.25 ${CAPY_FONT_UI}`,
-  defaultChartPalette: [
-    '#91a7ff',
-    '#748ffc',
-    '#5c7cfa',
-    '#40c057',
-    '#9775fa',
-    '#fab005',
-    '#20c997',
-  ],
-});
-
-function readDocumentIsDark(): boolean {
-  if (typeof document === 'undefined') return false;
-  const el = document.documentElement;
-  return el.getAttribute('data-theme') === 'dark' || el.classList.contains('dark');
-}
-
-function useDocumentDarkMode(): boolean {
-  const [isDark, setIsDark] = useState<boolean>(() => readDocumentIsDark());
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const sync = () => setIsDark(readDocumentIsDark());
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'class'],
-    });
-    return () => observer.disconnect();
-  }, []);
-
-  return isDark;
-}
 
 // ============================================================================
 // React ErrorBoundary + Graceful Fallback Card
@@ -568,8 +445,8 @@ export const OpenUiBlock: React.FC<OpenUiBlockProps> = ({
       <OpenUiErrorBoundary rawCode={response}>
         <ThemeProvider
           mode={isDark ? 'dark' : 'light'}
-          lightTheme={CAPY_OPENUI_LIGHT_THEME}
-          darkTheme={CAPY_OPENUI_DARK_THEME}
+          lightTheme={CAPY_OPENUI_SHARED_THEME}
+          darkTheme={CAPY_OPENUI_SHARED_THEME}
           cssSelector={`.${scopeClass}`}
         >
           <Renderer
@@ -588,48 +465,3 @@ export const OpenUiBlock: React.FC<OpenUiBlockProps> = ({
     </div>
   );
 };
-
-// ============================================================================
-// Prompt Extraction Helpers for Wave 2 Prompt Engineering
-// ============================================================================
-
-export interface OpenUiPromptSummary {
-  rootComponent: string;
-  groupCount: number;
-  componentCount: number;
-  groups: Array<{
-    name: string;
-    components: string[];
-    notes: string[];
-  }>;
-  actionSteps: string[];
-  defaultPromptLength: number;
-  inlinePromptLength: number;
-}
-
-export function buildOpenUiSystemPrompt(options?: PromptOptions): string {
-  return openuiChatLibrary.prompt({
-    ...openuiChatPromptOptions,
-    ...options,
-  });
-}
-
-export function extractOpenUiPromptSummary(): OpenUiPromptSummary {
-  const defaultPrompt = buildOpenUiSystemPrompt();
-  const inlinePrompt = buildOpenUiSystemPrompt({ inlineMode: true });
-  const groups = (openuiChatLibrary.componentGroups ?? []).map((group) => ({
-    name: group.name,
-    components: [...group.components],
-    notes: [...(group.notes ?? [])],
-  }));
-
-  return {
-    rootComponent: openuiChatLibrary.root ?? 'Card',
-    groupCount: groups.length,
-    componentCount: Object.keys(openuiChatLibrary.components).length,
-    groups,
-    actionSteps: ['@ToAssistant(message, context?)', '@OpenUrl(url)', 'Action([...])'],
-    defaultPromptLength: defaultPrompt.length,
-    inlinePromptLength: inlinePrompt.length,
-  };
-}

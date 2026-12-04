@@ -1,62 +1,73 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  extractConfigOption,
   type AcpMode,
   type AntigravityModelInfo,
   type AppSettings,
-  type EventRecord,
   type Jam,
   type JamId,
   type PendingAsk,
   type RepoInfo,
+  type WorkspaceOption,
   type WorktreeRecord,
 } from '../../shared/protocol';
-import { bridge, type BridgeStatus, type StreamDelta } from '../bridge';
+import { bridge, useJamEvents, type BridgeStatus } from '../bridge';
+import { pathBasename } from '../utils/paths';
 import {
   EmbeddedGitDiffView,
-  TabContextMenu,
-  reorderPinnedTabIds,
-  type TabContextMenuState,
+  HeaderCostPill,
 } from './CaptainWorkspace';
 import { ChatPane } from './ChatPane';
+import { AnchoredPortalMenu, OverflowFadeText } from './chrome/AnchoredPortalMenu';
+import { PaneAddMenu, type PanePickerItem } from './chrome/PaneAddMenu';
+import { formatTokensCompact } from './chat/TranscriptChrome';
+import {
+  PERMISSION_MODE_OPTIONS,
+  resolveEffectiveAcpMode,
+} from './chat/PermissionModePicker';
 import type { GenUiHostAction } from './GenerativeUI';
 import {
   DotMatrix3x3,
+  formatRelativeTime,
   IconArchive,
   IconCheck,
-  IconChevDown,
+  IconCheckSquare,
   IconClose,
   IconDiff,
   IconEdit,
+  IconExpand,
+  IconExternalLink,
+  IconFile,
   IconFolder,
   IconHelm,
   IconMoreH,
-  IconPlus,
+  IconOverview,
+  IconRightPanel,
+  IconSparkles,
+  IconTaskStatus,
   IconThread,
   IconTrash,
+  resolveThreadVisualStatus,
 } from './Icons';
 import { useToast } from './Toast';
 
+export type SessionRightTab = 'overview' | 'tasks' | 'drive' | 'artifacts';
+type SecondarySessionTab = Exclude<SessionRightTab, 'overview'>;
+
 export interface SessionWorkspaceProps {
   sessionJam: Jam;
-  allSessions: Jam[];
-  pinnedSessionTabIds: JamId[];
-  events: EventRecord[];
-  delta?: StreamDelta;
   asks: PendingAsk[];
   worktrees: WorktreeRecord[];
+  recentWorkspaces?: WorkspaceOption[];
   settings: AppSettings | null;
   models: AntigravityModelInfo[];
   bridgeStatus: BridgeStatus;
   subView: 'chat' | 'diff';
+  isCompactViewport?: boolean;
+  rightPanelOpen?: boolean;
+  onToggleRightPanel?: () => void;
   noticeMsg?: string | null;
   onDismissNotice?: () => void;
   onSubViewChange: (view: 'chat' | 'diff') => void;
-  onSelectSession: (sessionJamId: JamId) => void;
-  onCreateSession: () => void;
-  onPinSessionTab: (sessionJamId: JamId) => void;
-  onUnpinSessionTab: (sessionJamId: JamId) => void;
-  onReorderPinnedSessionTabs?: (nextOrder: JamId[]) => void;
   onPromoteToCaptain: (sessionJam: Jam) => void;
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
@@ -65,21 +76,7 @@ export interface SessionWorkspaceProps {
   onPreviewImage?: (src: string, alt?: string) => void;
 }
 
-const MODE_MENU_OPTIONS: Array<{ value: AcpMode; label: string; desc: string }> = [
-  { value: 'auto', label: '全自动', desc: '自动放行常规工具调用' },
-  { value: 'accept-edits', label: '自动编辑', desc: '自动读写文件，命令确认' },
-  { value: 'default', label: '默认询问', desc: '敏感读写与命令均询问' },
-  { value: 'plan', label: '规划只读', desc: '仅阅读分析，不改文件' },
-];
-
-const MAX_VISIBLE_SESSION_TABS = 6;
-
-function pathBasename(pathStr?: string | null): string {
-  if (!pathStr) return '';
-  const clean = pathStr.replace(/[\\/]+$/, '');
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : clean;
-}
+const MODE_MENU_OPTIONS = PERMISSION_MODE_OPTIONS;
 
 function getSessionTabTitle(jam: Jam): string {
   const title = (jam.title ?? '').trim();
@@ -87,57 +84,21 @@ function getSessionTabTitle(jam: Jam): string {
   return jam.code || '新会话';
 }
 
-function parseSidebarSessionDrag(dt: DataTransfer | null): JamId | null {
-  if (!dt) return null;
-  const rawCustom = dt.getData('application/x-agy-sidebar-session');
-  if (rawCustom) {
-    const trimmed = rawCustom.trim();
-    if (trimmed.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(trimmed) as { jamId?: string; sessionId?: string; id?: string };
-        const id = (parsed.jamId || parsed.sessionId || parsed.id || '').trim();
-        if (id) return id;
-      } catch {
-        // fallback below
-      }
-    } else if (trimmed) {
-      return trimmed;
-    }
-  }
-  const rawText = dt.getData('text/plain');
-  if (rawText && rawText.startsWith('agy-session:')) {
-    const id = rawText.slice('agy-session:'.length).trim();
-    if (id) return id;
-  }
-  return null;
-}
-
-function hasSidebarSessionDrag(dt: DataTransfer | null): boolean {
-  if (!dt) return false;
-  const types = Array.from(dt.types ?? []);
-  if (types.includes('application/x-agy-session-tab')) return false;
-  return types.includes('application/x-agy-sidebar-session') || types.includes('text/plain');
-}
-
 const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
   sessionJam,
-  allSessions,
-  pinnedSessionTabIds,
-  events,
   asks,
   worktrees,
+  recentWorkspaces,
   settings,
   models,
   bridgeStatus,
   subView,
+  isCompactViewport = false,
+  rightPanelOpen,
+  onToggleRightPanel,
   noticeMsg,
   onDismissNotice,
   onSubViewChange,
-  onSelectSession,
-  onCreateSession,
-  onPinSessionTab,
-  onUnpinSessionTab,
-  onReorderPinnedSessionTabs,
   onPromoteToCaptain,
   onOpenNeedsYou,
   onOpenSettings,
@@ -146,63 +107,67 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
   onPreviewImage,
 }) => {
   const { showToast } = useToast();
+  const events = useJamEvents(sessionJam.id);
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [renamingSession, setRenamingSession] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
   const [menuBusy, setMenuBusy] = useState(false);
-  const [isTabDragOver, setIsTabDragOver] = useState(false);
-  const [draggingSessionId, setDraggingSessionId] = useState<JamId | null>(null);
-  const [dropTarget, setDropTarget] = useState<{ tabId: JamId; pos: 'before' | 'after' } | null>(null);
-  const [tabMenu, setTabMenu] = useState<TabContextMenuState | null>(null);
+  const [localRightOpen, setLocalRightOpen] = useState(false);
+  const [rightTab, setRightTab] = useState<SessionRightTab>('overview');
+  const [openRightTabs, setOpenRightTabs] = useState<SecondarySessionTab[]>([]);
+  const [overviewClosed, setOverviewClosed] = useState(false);
+  const [isRightExpanded, setIsRightExpanded] = useState(false);
+  const [rightPaneWidth, setRightPaneWidth] = useState<number>(520);
+  const [hasCustomRightPaneWidth, setHasCustomRightPaneWidth] = useState(false);
+  const [resizingRightPane, setResizingRightPane] = useState(false);
+  const splitRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
-  const overflowMenuRef = useRef<HTMLDivElement>(null);
+
+  const rightOpen = rightPanelOpen !== undefined ? rightPanelOpen : localRightOpen;
+  const setRightOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      if (onToggleRightPanel) {
+        const resolved = typeof next === 'function' ? next(rightOpen) : next;
+        if (resolved !== rightOpen) onToggleRightPanel();
+      } else {
+        setLocalRightOpen(next);
+      }
+    },
+    [onToggleRightPanel, rightOpen],
+  );
+  const toggleRightPanel = useCallback(() => setRightOpen((v) => !v), [setRightOpen]);
 
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
 
   useEffect(() => {
     setMoreMenuOpen(false);
-    setOverflowMenuOpen(false);
     setConfirmDelete(false);
     setRenamingSession(false);
     setDiffFilesCount(null);
-    setTabMenu(null);
+    setOverviewClosed(false);
+    setRightTab('overview');
+    setIsRightExpanded(false);
   }, [sessionJam.id]);
 
-  // Close header menus on outside click or capture-phase Escape
   useEffect(() => {
-    if (!moreMenuOpen && !overflowMenuOpen) return;
-    const handleMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
-        setMoreMenuOpen(false);
-        setConfirmDelete(false);
-      }
-      if (overflowMenuOpen && overflowMenuRef.current && !overflowMenuRef.current.contains(target)) {
-        setOverflowMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setMoreMenuOpen(false);
-        setOverflowMenuOpen(false);
-        setConfirmDelete(false);
+    if (!rightOpen || isCompactViewport) {
+      setIsRightExpanded(false);
+    }
+  }, [isCompactViewport, rightOpen]);
+
+  useEffect(() => {
+    const handleToggleRightExpand = () => {
+      if (!isCompactViewport) {
+        setIsRightExpanded((v) => !v);
       }
     };
-    document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [moreMenuOpen, overflowMenuOpen]);
+    window.addEventListener('captain-toggle-right-expand', handleToggleRightExpand);
+    return () => window.removeEventListener('captain-toggle-right-expand', handleToggleRightExpand);
+  }, [isCompactViewport]);
 
   const activeWorktree = useMemo(() => {
     if (sessionJam.worktreeId) {
@@ -221,76 +186,6 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
     }
     return map;
   }, [asks]);
-
-  const pinnedIdSet = useMemo(() => new Set<JamId>(pinnedSessionTabIds), [pinnedSessionTabIds]);
-
-  // Build displayed tabs: pinned session tabs + ensure active sessionJam is always visible.
-  const headerSessionTabs = useMemo(() => {
-    const byId = new Map<JamId, Jam>(allSessions.map((s) => [s.id, s]));
-    byId.set(sessionJam.id, sessionJam);
-    const ordered: Jam[] = [];
-    const seen = new Set<JamId>();
-
-    if (!pinnedIdSet.has(sessionJam.id)) {
-      ordered.push(sessionJam);
-      seen.add(sessionJam.id);
-    }
-    for (const id of pinnedSessionTabIds) {
-      if (seen.has(id)) continue;
-      const found = byId.get(id);
-      if (found) {
-        ordered.push(found);
-        seen.add(id);
-      }
-    }
-    if (ordered.length === 0) {
-      ordered.push(sessionJam);
-    }
-    return ordered;
-  }, [allSessions, sessionJam, pinnedSessionTabIds, pinnedIdSet]);
-
-  const { visibleTabs, overflowTabs } = useMemo(() => {
-    if (headerSessionTabs.length <= MAX_VISIBLE_SESSION_TABS) {
-      return { visibleTabs: headerSessionTabs, overflowTabs: [] as Jam[] };
-    }
-    const baseVisible = headerSessionTabs.slice(0, MAX_VISIBLE_SESSION_TABS);
-    const baseOverflow = headerSessionTabs.slice(MAX_VISIBLE_SESSION_TABS);
-    if (!baseVisible.some((s) => s.id === sessionJam.id)) {
-      const idxInOverflow = baseOverflow.findIndex((s) => s.id === sessionJam.id);
-      if (idxInOverflow >= 0) {
-        const bumped = baseVisible[baseVisible.length - 1];
-        const nextVisible = [...baseVisible.slice(0, -1), baseOverflow[idxInOverflow]];
-        const nextOverflow = [
-          bumped,
-          ...baseOverflow.slice(0, idxInOverflow),
-          ...baseOverflow.slice(idxInOverflow + 1),
-        ];
-        return { visibleTabs: nextVisible, overflowTabs: nextOverflow };
-      }
-    }
-    return { visibleTabs: baseVisible, overflowTabs: baseOverflow };
-  }, [headerSessionTabs, sessionJam.id]);
-
-  const handleTabBarDragOver = (e: React.DragEvent) => {
-    if (!hasSidebarSessionDrag(e.dataTransfer)) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
-    if (!isTabDragOver) setIsTabDragOver(true);
-  };
-
-  const handleTabBarDragLeave = (e: React.DragEvent) => {
-    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-    setIsTabDragOver(false);
-  };
-
-  const handleTabBarDrop = (e: React.DragEvent) => {
-    setIsTabDragOver(false);
-    const sessionId = parseSidebarSessionDrag(e.dataTransfer);
-    if (!sessionId) return;
-    e.preventDefault();
-    e.stopPropagation();
-    onPinSessionTab(sessionId);
-  };
 
   // Probe Git repo status when a local directory is bound
   useEffect(() => {
@@ -331,16 +226,7 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
     }
   }, [subView, canShowDiffTab, onSubViewChange]);
 
-  const modeConfigOpt = useMemo(
-    () => extractConfigOption(sessionJam.configOptions, 'mode'),
-    [sessionJam.configOptions],
-  );
-  const currentMode: AcpMode = (
-    sessionJam.acpMode ||
-    modeConfigOpt?.currentValue ||
-    settings?.defaultMode ||
-    'auto'
-  ) as AcpMode;
+  const currentMode = resolveEffectiveAcpMode(sessionJam, settings) as AcpMode;
 
   const handleSelectMode = async (nextMode: AcpMode) => {
     setMoreMenuOpen(false);
@@ -408,15 +294,6 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
     setMenuBusy(true);
     try {
       await bridge.archiveSession(sessionJam.id);
-      if (pinnedIdSet.has(sessionJam.id)) {
-        onUnpinSessionTab(sessionJam.id);
-      }
-      const fallback = allSessions.find(
-        (s) => s.id !== sessionJam.id && s.status !== 'archived' && !s.settledAt,
-      );
-      if (fallback) {
-        onSelectSession(fallback.id);
-      }
       showToast({ tone: 'success', message: `已归档会话「${getSessionTabTitle(sessionJam)}」` });
     } catch (err) {
       showToast({
@@ -434,15 +311,6 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
     setMenuBusy(true);
     try {
       await bridge.deleteSession(sessionJam.id);
-      if (pinnedIdSet.has(sessionJam.id)) {
-        onUnpinSessionTab(sessionJam.id);
-      }
-      const fallback = allSessions.find(
-        (s) => s.id !== sessionJam.id && s.status !== 'archived' && !s.settledAt,
-      );
-      if (fallback) {
-        onSelectSession(fallback.id);
-      }
       showToast({ tone: 'info', message: `已删除会话「${getSessionTabTitle(sessionJam)}」` });
     } catch (err) {
       showToast({
@@ -458,299 +326,225 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
     setDiffFilesCount(count);
   }, []);
 
-  const handleCloseOtherSessionTabs = useCallback(
-    (keepId: JamId) => {
-      const next = pinnedSessionTabIds.filter((id) => id === keepId);
-      if (onReorderPinnedSessionTabs) {
-        onReorderPinnedSessionTabs(next);
+  const sessionTitle = getSessionTabTitle(sessionJam);
+  const sessionHasAsk = (liveAsksByJamId.get(sessionJam.id) ?? 0) > 0;
+  const liveSessionAsks = useMemo(
+    () => asks.filter((a) => a.status === 'live' && a.jamId === sessionJam.id),
+    [asks, sessionJam.id],
+  );
+  const sessionVisual = resolveThreadVisualStatus({
+    status: sessionJam.status,
+    needsYou: sessionHasAsk || sessionJam.finalState === 'pending_user',
+    unread: Boolean(sessionJam.unread),
+  });
+
+  const openRightTab = useCallback(
+    (tab: SessionRightTab) => {
+      if (tab === 'overview') {
+        setOverviewClosed(false);
       } else {
-        for (const id of pinnedSessionTabIds) {
-          if (id !== keepId) onUnpinSessionTab(id);
-        }
+        setOpenRightTabs((prev) => (prev.includes(tab) ? prev : [...prev, tab]));
       }
+      setRightTab(tab);
+      setRightOpen(true);
     },
-    [onReorderPinnedSessionTabs, onUnpinSessionTab, pinnedSessionTabIds],
+    [setRightOpen],
   );
 
-  const handleCloseRightSessionTabs = useCallback(
-    (anchorId: JamId) => {
-      const idx = headerSessionTabs.findIndex((s) => s.id === anchorId);
-      if (idx < 0) return;
-      const keepVisible = new Set(headerSessionTabs.slice(0, idx + 1).map((s) => s.id));
-      const next = pinnedSessionTabIds.filter((id) => keepVisible.has(id));
-      if (onReorderPinnedSessionTabs) {
-        onReorderPinnedSessionTabs(next);
-      } else {
-        for (const id of pinnedSessionTabIds) {
-          if (!keepVisible.has(id)) onUnpinSessionTab(id);
+  const closeRightTab = useCallback(
+    (tab: SecondarySessionTab) => {
+      const remaining = openRightTabs.filter((t) => t !== tab);
+      setOpenRightTabs(remaining);
+      if (rightTab === tab) {
+        if (!overviewClosed) {
+          setRightTab('overview');
+        } else if (remaining.length > 0) {
+          setRightTab(remaining[0]);
+        } else {
+          setRightOpen(false);
         }
       }
     },
-    [headerSessionTabs, onReorderPinnedSessionTabs, onUnpinSessionTab, pinnedSessionTabIds],
+    [openRightTabs, overviewClosed, rightTab, setRightOpen],
+  );
+
+  const closeOverviewTab = useCallback(() => {
+    if (openRightTabs.length > 0) {
+      setOverviewClosed(true);
+      setRightTab(openRightTabs[0]);
+    } else {
+      setRightOpen(false);
+    }
+  }, [openRightTabs, setRightOpen]);
+
+  const sessionPaneSurfaces = useMemo<PanePickerItem[]>(
+    () => [
+      {
+        id: 'overview',
+        label: '概览',
+        icon: <IconOverview size={14} />,
+        checked: rightOpen && !overviewClosed && rightTab === 'overview',
+        keywords: ['overview', 'digest', '概览'],
+        onSelect: () => openRightTab('overview'),
+      },
+      {
+        id: 'tasks',
+        label: '议题',
+        icon: <IconCheckSquare size={14} />,
+        checked: rightOpen && rightTab === 'tasks',
+        keywords: ['tasks', 'issues', '任务', '议题'],
+        onSelect: () => openRightTab('tasks'),
+      },
+      {
+        id: 'drive',
+        label: '云盘',
+        icon: <IconFile size={14} />,
+        checked: rightOpen && rightTab === 'drive',
+        keywords: ['drive', 'files', 'workspace', '文件', '云盘'],
+        onSelect: () => openRightTab('drive'),
+      },
+      {
+        id: 'artifacts',
+        label: '产物',
+        icon: <IconSparkles size={14} />,
+        checked: rightOpen && rightTab === 'artifacts',
+        keywords: ['artifacts', 'genui', '产物'],
+        onSelect: () => openRightTab('artifacts'),
+      },
+    ],
+    [openRightTab, overviewClosed, rightOpen, rightTab],
+  );
+
+  const hasInlineSidePane = Boolean(rightOpen && !isCompactViewport);
+
+  const handleRightPaneResizeStart = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    const container = splitRef.current;
+    if (!container) return;
+    setResizingRightPane(true);
+    setHasCustomRightPaneWidth(true);
+    const updateWidth = (clientX: number) => {
+      const rect = container.getBoundingClientRect();
+      const maxWidth = Math.max(320, rect.width - 320);
+      const nextWidth = Math.round(Math.min(maxWidth, Math.max(320, rect.right - clientX)));
+      setRightPaneWidth(nextWidth);
+    };
+    updateWidth(e.clientX);
+    const onMove = (moveEvent: PointerEvent) => updateWidth(moveEvent.clientX);
+    const onUp = () => {
+      setResizingRightPane(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
+
+  const handleRightPaneResizeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const container = splitRef.current;
+      if (!container) return;
+      e.preventDefault();
+      const rect = container.getBoundingClientRect();
+      const stepPct = e.shiftKey ? 0.1 : 0.02;
+      const delta = Math.max(8, Math.round(rect.width * stepPct));
+      const signed = e.key === 'ArrowLeft' ? delta : -delta;
+      const maxWidth = Math.max(320, rect.width - 320);
+      setHasCustomRightPaneWidth(true);
+      setRightPaneWidth((prev) => Math.round(Math.min(maxWidth, Math.max(320, prev + signed))));
+    },
+    [],
   );
 
   return (
-    <div className="capy-workspace-split">
-      {/* Independent Floating Main Rounded White Card (No Right Bridge Panel for Capy-clean Session Focus) */}
+    <div
+      ref={splitRef}
+      className={`capy-workspace-split ${hasInlineSidePane ? 'has-split-pane' : ''} ${
+        hasInlineSidePane && isRightExpanded ? 'is-right-expanded' : ''
+      }`}
+      style={
+        hasInlineSidePane && !isRightExpanded && hasCustomRightPaneWidth
+          ? ({ '--right-panel-width': `${rightPaneWidth}px` } as React.CSSProperties)
+          : undefined
+      }
+    >
+      {/* Unified Panel Main Tile */}
       <section className="capy-main-card">
         {/* 44px Capy-style Internal Pane Tab Header */}
-        <header
-          className={`capy-card-header ${isTabDragOver ? 'is-tab-drag-over' : ''}`}
-          onDragOver={handleTabBarDragOver}
-          onDragLeave={handleTabBarDragLeave}
-          onDrop={handleTabBarDrop}
-        >
+        <header className="capy-card-header">
           <nav
-            className={`capy-pane-tabs ${isTabDragOver ? 'is-drag-over' : ''}`}
+            className="capy-pane-tabs pane-tab-scroller"
             role="tablist"
-            aria-label="独立会话标签"
+            aria-label="独立会话窗格"
           >
-            {visibleTabs.map((tabSession) => {
-              const isActive = tabSession.id === sessionJam.id;
-              const isWorking = tabSession.status === 'working';
-              const hasAsk = (liveAsksByJamId.get(tabSession.id) ?? 0) > 0;
-              const title = getSessionTabTitle(tabSession);
-              const isPinned = pinnedIdSet.has(tabSession.id);
-              const showClose = isPinned && (headerSessionTabs.length > 1 || !isActive);
-              const canDragReorder = Boolean(onReorderPinnedSessionTabs && isPinned);
-              const isDropBefore = dropTarget?.tabId === tabSession.id && dropTarget.pos === 'before';
-              const isDropAfter = dropTarget?.tabId === tabSession.id && dropTarget.pos === 'after';
-
-              if (renamingSession && isActive) {
-                return (
-                  <div key={tabSession.id} className="capy-pane-tab is-session active">
-                    <IconThread size={12.5} className="capy-pane-tab-icon" />
-                    <input
-                      className="capy-inline-rename-input"
-                      autoFocus
-                      value={renameDraft}
-                      onChange={(e) => setRenameDraft(e.target.value)}
-                      onBlur={() => void commitInlineRename()}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          void commitInlineRename();
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setRenamingSession(false);
-                        }
-                      }}
-                    />
-                  </div>
-                );
-              }
-
-              return (
-                <button
-                  key={tabSession.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  draggable={canDragReorder}
-                  className={`capy-pane-tab is-session ${isActive ? 'active' : ''} ${draggingSessionId === tabSession.id ? 'is-dragging' : ''} ${isDropBefore ? 'is-drop-before' : ''} ${isDropAfter ? 'is-drop-after' : ''}`}
-                  title={
-                    tabSession.workspacePath
-                      ? `${title} · ${tabSession.workspacePath}`
-                      : title
-                  }
-                  onClick={() => {
-                    if (!isActive) {
-                      onSelectSession(tabSession.id);
-                    } else if (subView === 'diff') {
-                      onSubViewChange('chat');
-                    }
-                  }}
-                  onMouseDown={(e) => {
-                    if (e.button === 1) e.preventDefault();
-                  }}
-                  onAuxClick={(e) => {
-                    if (e.button === 1 && showClose) {
+            {renamingSession ? (
+              <div className="capy-pane-tab is-session active">
+                <IconThread size={14} className="capy-pane-tab-icon" />
+                <input
+                  className="capy-inline-rename-input"
+                  autoFocus
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={() => void commitInlineRename()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void commitInlineRename();
+                    } else if (e.key === 'Escape') {
                       e.preventDefault();
                       e.stopPropagation();
-                      onUnpinSessionTab(tabSession.id);
+                      setRenamingSession(false);
                     }
                   }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const fullIdx = headerSessionTabs.findIndex((s) => s.id === tabSession.id);
-                    const hasPinnedRight =
-                      fullIdx >= 0 &&
-                      headerSessionTabs.slice(fullIdx + 1).some((s) => pinnedIdSet.has(s.id));
-                    const hasPinnedOthers = pinnedSessionTabIds.some((id) => id !== tabSession.id);
-                    setTabMenu({
-                      x: e.clientX,
-                      y: e.clientY,
-                      tabId: tabSession.id,
-                      label: title,
-                      isActive,
-                      canCloseOne: showClose,
-                      hasOthers: hasPinnedOthers,
-                      hasRight: hasPinnedRight,
-                    });
-                  }}
-                  onDragStart={(e) => {
-                    if (!canDragReorder) return;
-                    e.dataTransfer.effectAllowed = 'move';
-                    e.dataTransfer.setData('application/x-agy-session-tab', tabSession.id);
-                    setDraggingSessionId(tabSession.id);
-                  }}
-                  onDragOver={(e) => {
-                    if (!canDragReorder) return;
-                    const types = Array.from(e.dataTransfer?.types ?? []);
-                    if (!draggingSessionId && !types.includes('application/x-agy-session-tab')) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect = 'move';
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const pos: 'before' | 'after' =
-                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
-                    if (dropTarget?.tabId !== tabSession.id || dropTarget.pos !== pos) {
-                      setDropTarget({ tabId: tabSession.id, pos });
-                    }
-                  }}
-                  onDrop={(e) => {
-                    if (!canDragReorder || !onReorderPinnedSessionTabs) return;
-                    const sourceId =
-                      e.dataTransfer.getData('application/x-agy-session-tab') || draggingSessionId;
-                    if (!sourceId) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const pos: 'before' | 'after' =
-                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
-                    const nextOrder = reorderPinnedTabIds(
-                      pinnedSessionTabIds,
-                      sourceId,
-                      tabSession.id,
-                      pos,
-                    );
-                    if (nextOrder !== pinnedSessionTabIds) {
-                      onReorderPinnedSessionTabs(nextOrder);
-                    }
-                    setDraggingSessionId(null);
-                    setDropTarget(null);
-                  }}
-                  onDragEnd={() => {
-                    setDraggingSessionId(null);
-                    setDropTarget(null);
-                  }}
-                >
-                  {isWorking ? (
-                    <DotMatrix3x3 small />
-                  ) : (
-                    <IconThread size={12.5} className="capy-pane-tab-icon" />
-                  )}
-                  <span className="capy-pane-tab-label mask-fade-r">{title}</span>
-                  {hasAsk && <span className="capy-tab-alert-dot" aria-label="待审批" />}
-                  {showClose && (
-                    <span
-                      role="button"
-                      tabIndex={-1}
-                      className="capy-pane-tab-close"
-                      title="从顶部移除标签（不删除会话）"
-                      aria-label={`关闭 ${title} 标签`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUnpinSessionTab(tabSession.id);
-                      }}
-                    >
-                      <IconClose size={10} />
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-
-            {overflowTabs.length > 0 && (
-              <div className="capy-more-menu-anchor" ref={overflowMenuRef}>
-                <button
-                  type="button"
-                  className={`capy-pane-tab is-session ${overflowMenuOpen ? 'active' : ''}`}
-                  title={`查看其余 ${overflowTabs.length} 个已固定会话`}
-                  aria-expanded={overflowMenuOpen}
-                  aria-label={`其余 ${overflowTabs.length} 个会话`}
-                  onClick={() => {
-                    setOverflowMenuOpen((v) => !v);
-                    setMoreMenuOpen(false);
-                  }}
-                >
-                  <span className="capy-pane-tab-code">+{overflowTabs.length}</span>
-                  <IconChevDown size={11} />
-                </button>
-
-                {overflowMenuOpen && (
-                  <div
-                    className="popover-menu capy-header-menu"
-                    role="menu"
-                    style={{ left: 0, right: 'auto' }}
-                  >
-                    <div className="capy-menu-section-label">
-                      更多固定会话（{overflowTabs.length}）
-                    </div>
-                    {overflowTabs.map((tabSession) => {
-                      const isWorking = tabSession.status === 'working';
-                      const hasAsk = (liveAsksByJamId.get(tabSession.id) ?? 0) > 0;
-                      const title = getSessionTabTitle(tabSession);
-                      return (
-                        <button
-                          key={tabSession.id}
-                          type="button"
-                          role="menuitem"
-                          className="capy-menu-item"
-                          onClick={() => {
-                            setOverflowMenuOpen(false);
-                            onSelectSession(tabSession.id);
-                          }}
-                        >
-                          {isWorking ? <DotMatrix3x3 small /> : <IconThread size={12.5} />}
-                          <span
-                            className="mask-fade-r"
-                            style={{ flex: 1, minWidth: 0, textAlign: 'left' }}
-                          >
-                            {title}
-                          </span>
-                          {hasAsk && <span className="capy-tab-alert-dot" aria-label="待审批" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                />
               </div>
+            ) : (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={true}
+                className="capy-pane-tab is-session active is-solo"
+                title={
+                  sessionJam.workspacePath
+                    ? `${sessionTitle} · ${sessionJam.workspacePath}`
+                    : sessionTitle
+                }
+                onClick={() => {
+                  if (subView === 'diff') {
+                    onSubViewChange('chat');
+                  }
+                }}
+                onDoubleClick={startInlineRename}
+              >
+                {sessionVisual.dotGrid ? (
+                  <DotMatrix3x3
+                    state={sessionVisual.dotGrid}
+                    tone={sessionVisual.dotGrid === 'failed' ? 'danger' : 'muted'}
+                  />
+                ) : (
+                  <IconThread size={14} className="capy-pane-tab-icon" />
+                )}
+                <OverflowFadeText className={`capy-pane-tab-label ${sessionVisual.emphasizeTitle ? 'is-unread' : ''}`}>
+                  {sessionTitle}
+                </OverflowFadeText>
+                {sessionVisual.showAttentionDot && <span className="unread-blue-dot" aria-label="待你处理" />}
+              </button>
             )}
-
-            <button
-              type="button"
-              className="capy-pane-add-btn"
-              title="新建独立会话"
-              aria-label="新建独立会话"
-              onClick={onCreateSession}
-            >
-              <IconPlus size={13.5} />
-            </button>
           </nav>
+
+          <PaneAddMenu
+            title={sessionTitle}
+            triggerTitle="打开右侧面板标签"
+            triggerLabel="打开工作区视图"
+            surfaces={sessionPaneSurfaces}
+          />
 
           {/* Right Quiet Action Cluster */}
           <div className="capy-card-actions">
-            {canShowDiffTab && (
-              <button
-                type="button"
-                className={`capy-diff-toggle-btn ${subView === 'diff' ? 'active' : ''}`}
-                title={subView === 'diff' ? '返回对话视图' : '查看 Git 变更 Diff'}
-                onClick={() => {
-                  const next = subView === 'diff' ? 'chat' : 'diff';
-                  onSubViewChange(next);
-                  setGitRefreshTick((n) => n + 1);
-                }}
-              >
-                <IconDiff size={13.5} />
-                <span>{subView === 'diff' ? '对话' : '变更'}</span>
-                {subView !== 'diff' && displayedChangeCount > 0 && (
-                  <span className="capy-view-count">{displayedChangeCount}</span>
-                )}
-              </button>
-            )}
+            <HeaderCostPill jam={sessionJam} />
 
             {/* Quiet ... More Menu */}
             <div className="capy-more-menu-anchor" ref={moreMenuRef}>
@@ -763,15 +557,44 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
                 disabled={menuBusy}
                 onClick={() => {
                   setMoreMenuOpen((v) => !v);
-                  setOverflowMenuOpen(false);
                   setConfirmDelete(false);
                 }}
               >
-                <IconMoreH size={15} />
+                <IconMoreH size={14} />
               </button>
 
-              {moreMenuOpen && (
-                <div className="popover-menu capy-header-menu" role="menu">
+              <AnchoredPortalMenu
+                open={moreMenuOpen}
+                anchorRef={moreMenuRef}
+                align="right"
+                ariaLabel="会话更多操作"
+                onClose={() => {
+                  setMoreMenuOpen(false);
+                  setConfirmDelete(false);
+                }}
+              >
+                  {canShowDiffTab && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="capy-menu-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onSubViewChange(subView === 'diff' ? 'chat' : 'diff');
+                          setGitRefreshTick((n) => n + 1);
+                        }}
+                      >
+                        <IconDiff size={13} />
+                        <span>
+                          {subView === 'diff'
+                            ? '返回对话视图'
+                            : `打开代码变更 Diff${displayedChangeCount > 0 ? ` (${displayedChangeCount})` : ''}`}
+                        </span>
+                      </button>
+                      <div className="capy-menu-divider" />
+                    </>
+                  )}
                   <div className="capy-menu-section-label">权限模式</div>
                   {MODE_MENU_OPTIONS.map((opt) => {
                     const active = currentMode === opt.value;
@@ -824,11 +647,11 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
                       }}
                     >
                       <span>{boundWorkspacePath ? '更换项目目录…' : '绑定项目目录…'}</span>
-                      <span className="capy-menu-item-desc mask-fade-r">
+                      <OverflowFadeText className="capy-menu-item-desc">
                         {boundWorkspacePath
                           ? pathBasename(boundWorkspacePath) || boundWorkspacePath
                           : '尚未绑定本地代码目录'}
-                      </span>
+                      </OverflowFadeText>
                     </div>
                   </button>
 
@@ -912,9 +735,32 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
                       <span>删除会话</span>
                     </button>
                   )}
-                </div>
-              )}
+              </AnchoredPortalMenu>
             </div>
+
+            {hasInlineSidePane && !isRightExpanded && (
+              <button
+                type="button"
+                className="capy-header-icon-btn"
+                title="最大化左侧主窗格"
+                aria-label="最大化左侧主窗格"
+                onClick={toggleRightPanel}
+              >
+                <IconExpand size={14} />
+              </button>
+            )}
+
+            {!rightOpen && (
+              <button
+                type="button"
+                className="capy-header-icon-btn capy-bridge-toggle"
+                title="展开右侧面板"
+                aria-label="展开右侧面板"
+                onClick={toggleRightPanel}
+              >
+                <IconRightPanel size={14} />
+              </button>
+            )}
           </div>
         </header>
 
@@ -955,6 +801,7 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
               events={events}
               asks={asks}
               worktree={activeWorktree}
+              recentWorkspaces={recentWorkspaces}
               settings={settings}
               models={models}
               bridgeStatus={bridgeStatus}
@@ -971,14 +818,256 @@ const SessionWorkspaceInner: React.FC<SessionWorkspaceProps> = ({
         </div>
       </section>
 
-      <TabContextMenu
-        menu={tabMenu}
-        onClose={() => setTabMenu(null)}
-        onActivate={onSelectSession}
-        onCloseOne={onUnpinSessionTab}
-        onCloseOthers={handleCloseOtherSessionTabs}
-        onCloseRight={handleCloseRightSessionTabs}
-      />
+      {rightOpen && isCompactViewport && (
+        <div
+          className="capy-drawer-backdrop"
+          onClick={toggleRightPanel}
+          aria-hidden="true"
+        />
+      )}
+
+      {hasInlineSidePane && !isRightExpanded && (
+        <button
+          type="button"
+          className={`capy-pane-resizer ${resizingRightPane ? 'is-dragging' : ''}`}
+          aria-label="调整右侧分屏宽度"
+          onPointerDown={handleRightPaneResizeStart}
+          onKeyDown={handleRightPaneResizeKeyDown}
+          onDoubleClick={() => {
+            const rect = splitRef.current?.getBoundingClientRect();
+            if (rect) {
+              const half = Math.round(Math.max(320, Math.min(rect.width - 320, rect.width * 0.5)));
+              setHasCustomRightPaneWidth(true);
+              setRightPaneWidth(half);
+            } else {
+              setHasCustomRightPaneWidth(false);
+              setRightPaneWidth(520);
+            }
+          }}
+        />
+      )}
+
+      {rightOpen && (
+        <aside
+          className={`capy-side-card bridge-panel ${isCompactViewport ? 'is-drawer' : ''}`}
+          aria-label="右侧面板"
+        >
+          <header className="capy-side-header">
+            <div className="capy-side-header-left">
+              <div className="pane-tab-scroller" role="tablist" aria-label="右侧面板">
+                {!overviewClosed && (
+                  <div
+                    role="tab"
+                    tabIndex={rightTab === 'overview' ? 0 : -1}
+                    aria-selected={rightTab === 'overview'}
+                    title="概览"
+                    className={`capy-side-tab capy-pane-tab is-closable ${
+                      rightTab === 'overview' ? 'active' : ''
+                    }`}
+                    onClick={() => openRightTab('overview')}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openRightTab('overview');
+                      }
+                    }}
+                  >
+                    <IconOverview size={14} className="capy-pane-tab-icon" />
+                    <span className="capy-pane-tab-label">概览</span>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="capy-pane-tab-close"
+                      title="关闭概览"
+                      aria-label="关闭概览"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeOverviewTab();
+                      }}
+                    >
+                      <IconClose size={14} />
+                    </button>
+                  </div>
+                )}
+
+                {openRightTabs.map((tabKey) => {
+                  const meta =
+                    tabKey === 'tasks'
+                      ? { label: '议题', icon: <IconCheckSquare size={14} /> }
+                      : tabKey === 'drive'
+                        ? { label: '云盘', icon: <IconFile size={14} /> }
+                        : { label: '产物', icon: <IconSparkles size={14} /> };
+                  const active = rightTab === tabKey;
+                  return (
+                    <div
+                      key={tabKey}
+                      role="tab"
+                      tabIndex={active ? 0 : -1}
+                      aria-selected={active}
+                      className={`capy-side-tab capy-pane-tab is-closable ${active ? 'active' : ''}`}
+                      onClick={() => openRightTab(tabKey)}
+                    >
+                      {meta.icon}
+                      <span className="capy-pane-tab-label">{meta.label}</span>
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        className="capy-pane-tab-close"
+                        title={`关闭${meta.label}标签`}
+                        aria-label={`关闭 ${meta.label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeRightTab(tabKey);
+                        }}
+                      >
+                        <IconClose size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <PaneAddMenu
+                title={sessionTitle}
+                triggerTitle="打开标签页"
+                triggerLabel="打开右侧面板标签页"
+                surfaces={sessionPaneSurfaces}
+              />
+            </div>
+
+            <div className="capy-card-actions">
+              {!isCompactViewport && (
+                <button
+                  type="button"
+                  className="capy-header-icon-btn"
+                  title={isRightExpanded ? '还原分屏' : '展开右侧窗格'}
+                  aria-label={isRightExpanded ? '还原分屏' : '展开右侧窗格'}
+                  onClick={() => setIsRightExpanded((v) => !v)}
+                >
+                  <IconExpand size={14} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="capy-header-icon-btn is-active"
+                title="收起右侧面板"
+                aria-label="收起右侧面板"
+                onClick={toggleRightPanel}
+              >
+                <IconRightPanel size={14} />
+              </button>
+            </div>
+          </header>
+
+          <div className="capy-side-body">
+            {rightTab === 'overview' ? (
+              <div className="capy-rp-overview-stack">
+                {liveSessionAsks.length > 0 && (
+                  <section className="capy-rp-section">
+                    <div className="capy-rp-section-bar">
+                      <span className="capy-rp-section-title">需要你</span>
+                      <span className="capy-rp-section-count">{liveSessionAsks.length}</span>
+                    </div>
+                    <div className="capy-rp-list">
+                      {liveSessionAsks.map((ask) => (
+                        <button
+                          key={ask.id}
+                          type="button"
+                          className="capy-rp-row capy-rp-task-row is-clickable"
+                          onClick={() => onSubViewChange('chat')}
+                        >
+                          <div className="capy-rp-row-top">
+                            <IconTaskStatus status="ask" size={14} className="capy-rp-row-icon" />
+                            <OverflowFadeText className="capy-rp-row-title is-strong">
+                              {ask.title || '需要你确认'}
+                            </OverflowFadeText>
+                          </div>
+                          <div className="capy-rp-row-meta">
+                            <span>{sessionJam.code}</span>
+                            <span className="capy-rp-row-time">{formatRelativeTime(ask.createdAt)}</span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                <section className="capy-rp-section">
+                  <div className="capy-rp-section-bar">
+                    <span className="capy-rp-section-title">会话信息</span>
+                  </div>
+                  <div className="capy-rp-list">
+                    <div className="capy-rp-row">
+                      <div className="capy-rp-row-top">
+                        <IconFolder size={14} className="capy-rp-row-icon" />
+                        <OverflowFadeText className="capy-rp-row-title">
+                          {boundWorkspacePath ? pathBasename(boundWorkspacePath) || boundWorkspacePath : '未绑定项目目录'}
+                        </OverflowFadeText>
+                      </div>
+                      <div className="capy-rp-row-meta">
+                        <span>{repoInfo?.branch || (sessionJam.model || '默认模型')}</span>
+                        {sessionJam.contextLedger?.totalTokens ? (
+                          <span className="capy-rp-row-time">
+                            {formatTokensCompact(sessionJam.contextLedger.totalTokens)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                    {canShowDiffTab && (
+                      <button
+                        type="button"
+                        className="capy-rp-row is-clickable"
+                        onClick={() => {
+                          onSubViewChange('diff');
+                          setGitRefreshTick((n) => n + 1);
+                        }}
+                      >
+                        <div className="capy-rp-row-top">
+                          <IconDiff size={14} className="capy-rp-row-icon" />
+                          <OverflowFadeText className="capy-rp-row-title">
+                            查看代码变更 ({displayedChangeCount})
+                          </OverflowFadeText>
+                        </div>
+                      </button>
+                    )}
+                  </div>
+                </section>
+              </div>
+            ) : rightTab === 'tasks' ? (
+              <div className="capy-rp-empty" style={{ padding: 16 }}>
+                独立会话不含多船员任务板；如需调度船员与任务管理，可在右上角菜单选择「升级为船长…」。
+              </div>
+            ) : rightTab === 'drive' ? (
+              <div className="capy-rp-list" style={{ padding: 8 }}>
+                {boundWorkspacePath ? (
+                  <button
+                    type="button"
+                    className="capy-rp-row is-clickable"
+                    onClick={() => void bridge.showInFolder(boundWorkspacePath)}
+                  >
+                    <div className="capy-rp-row-top">
+                      <IconFolder size={14} className="capy-rp-row-icon" />
+                      <OverflowFadeText className="capy-rp-row-title">
+                        {boundWorkspacePath}
+                      </OverflowFadeText>
+                      <IconExternalLink size={13} />
+                    </div>
+                    <div className="capy-rp-row-meta">
+                      <span>在系统文件管理器中打开</span>
+                    </div>
+                  </button>
+                ) : (
+                  <div className="capy-rp-empty">尚未绑定本地项目目录</div>
+                )}
+              </div>
+            ) : (
+              <div className="capy-rp-empty" style={{ padding: 16 }}>
+                当前独立会话暂无独立产物，交互结果直接内嵌在对话流中展示。
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
     </div>
   );
 };

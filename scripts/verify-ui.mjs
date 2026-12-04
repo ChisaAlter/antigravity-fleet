@@ -1209,31 +1209,53 @@ function createPageContext({ cdp, sessionId, screenshotDir, endpoint, opts, rest
 }
 
 async function applyThemeAndVerify(ctx, targetTheme) {
-  const expectedAriaSnippet = targetTheme === 'light' ? '浅色' : '深色';
-  const dockSelector = 'button.capy-dock-btn[aria-label^="外观："]';
+  const expectedText = targetTheme === 'light' ? '浅色' : '深色';
 
-  const hasDockButton = await ctx.evaluate(`Boolean(document.querySelector(${JSON.stringify(dockSelector)}))`);
-  if (hasDockButton) {
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const state = await ctx.evaluate(
-        `(() => {
-          const btn = document.querySelector(${JSON.stringify(dockSelector)});
-          return {
-            dataTheme: document.documentElement.dataset.theme || '',
-            label: btn ? (btn.getAttribute('aria-label') || '') : '',
-          };
-        })()`,
-      );
-      if (state.dataTheme === targetTheme && state.label.includes(`外观：${expectedAriaSnippet}`)) {
-        break;
+  const currentTheme = await ctx.evaluate('document.documentElement.dataset.theme || ""');
+  if (currentTheme !== targetTheme) {
+    const inSettings = await ctx.evaluate('Boolean(document.querySelector(".capy-settings-page"))');
+    if (inSettings) {
+      const hasThemeGrid = await ctx.evaluate('Boolean(document.querySelector(".capy-theme-card"))');
+      if (!hasThemeGrid) {
+        await ctx.clickByText('.capy-settings-nav-item', '常规与外观', 'navigate to general settings for theme');
+        await ctx.waitFor('Boolean(document.querySelector(".capy-theme-card"))', {
+          label: 'general settings theme cards visible',
+        });
       }
-      await ctx.clickSelector(dockSelector, `theme toggle -> ${targetTheme}`);
-      await new Promise((r) => setTimeout(r, 150));
+      const cardSelector = targetTheme === 'light' ? '.capy-theme-card:has(.is-light)' : '.capy-theme-card:has(.is-dark)';
+      await ctx.clickSelector(cardSelector, `settings theme card ${targetTheme}`);
+    } else {
+      const wasCollapsed = await ctx.evaluate(
+        'Boolean(document.querySelector(".capy-sidebar-slot.is-collapsed"))',
+      );
+      if (wasCollapsed) {
+        await ctx.clickSelector('button[aria-label="展开左侧栏"]', 'expand sidebar to switch theme');
+        await ctx.waitFor(
+          '!document.querySelector(".capy-sidebar-slot.is-collapsed")',
+          { label: 'sidebar expanded before opening user menu' },
+        );
+      }
+      await ctx.clickSelector('button.capy-sidebar-user-btn[aria-label="账户与设置菜单"]', 'open sidebar user menu');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-user-menu[role=\\"menu\\"]"))', {
+        label: 'sidebar user menu open',
+      });
+      await ctx.clickByText('.capy-user-menu [role="menuitem"]', '外观', 'open theme submenu');
+      await ctx.waitFor(
+        `Array.from(document.querySelectorAll(".capy-user-menu [role=\\"menuitem\\"]")).some((el) => (el.textContent || "").includes("跟随系统"))`,
+        { label: `theme submenu with light/dark/system items visible (${expectedText})` },
+      );
+      await ctx.clickByText('.capy-user-menu [role="menuitem"]', expectedText, `select theme ${targetTheme}`);
+      await ctx.waitFor('!document.querySelector(".capy-user-menu")', {
+        label: 'user menu closed after theme selection',
+      });
+      if (wasCollapsed) {
+        await ctx.clickSelector('button[aria-label="收起左侧栏"]', 'restore collapsed sidebar');
+        await ctx.waitFor(
+          'Boolean(document.querySelector(".capy-sidebar-slot.is-collapsed"))',
+          { label: 'sidebar collapsed restored after theme toggle' },
+        );
+      }
     }
-  } else {
-    await ctx.clickSelector('button[aria-label="打开设置"]', 'open settings for theme');
-    const cardSelector = targetTheme === 'light' ? '.capy-theme-card:has(.is-light)' : '.capy-theme-card:has(.is-dark)';
-    await ctx.clickSelector(cardSelector, `settings theme card ${targetTheme}`);
   }
 
   await ctx.waitFor(
@@ -1453,6 +1475,51 @@ async function ensureRichWorkspaceSeeded(ctx) {
       events.map((e) => JSON.stringify(e)).join('\n') + '\n',
       'utf8',
     );
+    const cap2Id = ctx.state.extraCaptainIds[0];
+    const cap2SessionsFile = path.join(sessionsDir, `${cap2Id}.jsonl`);
+    const cap2Events = [];
+    for (let i = 1; i <= 6; i += 1) {
+      cap2Events.push({
+        seq: nextSeq++,
+        id: `evt_minimap_u_${i}`,
+        jamId: cap2Id,
+        ts: now,
+        type: 'message',
+        payload: {
+          actor: { type: 'user', label: '你' },
+          text: `验证 Minimap 与排版密度第 ${i} 轮提问`,
+        },
+      });
+      cap2Events.push({
+        seq: nextSeq++,
+        id: `evt_minimap_a_${i}`,
+        jamId: cap2Id,
+        ts: now,
+        type: 'assistant',
+        payload: {
+          turnId: `turn_minimap_${i}`,
+          model: 'gemini-4-neon-high',
+          durationMs: 420 + i * 35,
+          blocks: [
+            {
+              type: 'text',
+              text: [
+                `第 ${i} 轮分析摘要：核对 \`src/ui/styles.css\` 与 [README.md](file:///C:/AI/agy-captain/README.md) 的中性行内文件引用。`,
+                '',
+                `- 条目 ${i}.1：验证列表紧凑行距与行内 \`code\` 高度一致性。`,
+                `- 条目 ${i}.2：验证长会话右侧空白与悬停微缩刻度表现。`,
+              ].join('\n'),
+            },
+          ],
+        },
+      });
+    }
+    fs.writeFileSync(
+      cap2SessionsFile,
+      cap2Events.map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8',
+    );
+
     st.latestSeq = nextSeq - 1;
     fs.writeFileSync(statePath, JSON.stringify(st, null, 2), 'utf8');
   });
@@ -1488,13 +1555,31 @@ export const SCENARIOS = [
           const root = document.getElementById('root');
           const shell = document.querySelector('.app-shell');
           const sidebar = document.querySelector('.capy-sidebar');
-          const themeBtn = document.querySelector('button.capy-dock-btn[aria-label^="外观："]');
-          if (!root || root.innerHTML.length === 0 || !shell || !sidebar || !themeBtn) return null;
+          const sidebarFooter = document.querySelector('footer.capy-sidebar-footer');
+          const userBtn = document.querySelector('button.capy-sidebar-user-btn[aria-label="账户与设置菜单"]');
+          const navBtns = document.querySelectorAll('nav.capy-sidebar-nav .capy-sidebar-nav-btn');
+          const winTab = document.querySelector('.capy-win-tab:not(.is-pinned)');
+          if (!root || root.innerHTML.length === 0 || !shell || !sidebar || !sidebarFooter || !userBtn || !winTab) return null;
+          let hasBackdropFilter = false;
+          for (const el of document.querySelectorAll('*')) {
+            const cs = getComputedStyle(el);
+            const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+            if (bf && bf !== 'none') {
+              hasBackdropFilter = true;
+              break;
+            }
+          }
           return {
             title: document.title,
             dataTheme: document.documentElement.dataset.theme || '',
             shellRect: shell.getBoundingClientRect().toJSON(),
             sidebarRect: sidebar.getBoundingClientRect().toJSON(),
+            sidebarFooterHeight: Math.round(sidebarFooter.getBoundingClientRect().height),
+            sidebarNavCount: navBtns.length,
+            dockBadgeCount: document.querySelectorAll('.capy-dock-badge').length,
+            winTabWidth: Math.round(winTab.getBoundingClientRect().width),
+            winTabCount: document.querySelectorAll('.capy-win-tab').length,
+            hasBackdropFilter,
             overflowX: document.documentElement.scrollWidth - window.innerWidth,
           };
         })()`,
@@ -1504,6 +1589,11 @@ export const SCENARIOS = [
       ctx.assert.ok(hydrated.dataTheme === 'light' || hydrated.dataTheme === 'dark', 'Initial data-theme must resolve to light or dark');
       ctx.assert.ok(hydrated.shellRect.width > 0 && hydrated.shellRect.height > 0, 'App shell must have positive dimensions');
       ctx.assert.ok(hydrated.sidebarRect.width > 0 && hydrated.sidebarRect.height > 0, 'Sidebar must render visibly at 1280x720');
+      ctx.assert.equal(hydrated.sidebarFooterHeight, 49, `Expected 49px sidebar footer, got ${hydrated.sidebarFooterHeight}px`);
+      ctx.assert.equal(hydrated.sidebarNavCount, 6, `Expected 6 sidebar footer nav icons, got ${hydrated.sidebarNavCount}`);
+      ctx.assert.equal(hydrated.dockBadgeCount, 0, 'Legacy .capy-dock-badge must be deleted');
+      ctx.assert.ok(hydrated.winTabWidth >= 220 && hydrated.winTabWidth <= 228, `Expected single 224px window tab on boot, got ${hydrated.winTabWidth}px (count=${hydrated.winTabCount})`);
+      ctx.assert.equal(hydrated.hasBackdropFilter, false, 'Expected zero backdrop-filter on hydrated shell');
       ctx.assert.ok(hydrated.overflowX <= 1, `Unexpected horizontal overflow at 1280x720: ${hydrated.overflowX}px`);
       ctx.assertZeroErrors('boot-and-hydration');
       return hydrated;
@@ -1565,32 +1655,143 @@ export const SCENARIOS = [
   },
   {
     id: 'settings-and-command-palette',
-    title: 'Settings view navigation, search filter & Command Palette open/Escape dismiss',
+    title: 'Settings CSS parity (22px/14px/-mx-4/28px/white toggle thumb), search filter & Command Palette footer',
     suites: ['full'],
     status: 'active',
     async run(ctx) {
       await ctx.setViewport(1280, 720);
       await applyThemeAndVerify(ctx, 'light');
-      await ctx.clickSelector('button[aria-label="打开设置"]', 'open settings');
+      await ctx.clickSelector('button.capy-sidebar-user-btn[aria-label="账户与设置菜单"]', 'open user menu for settings');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-user-menu[role=\\"menu\\"]"))', {
+        label: 'user menu open for settings navigation',
+      });
+      await ctx.evaluate(`(() => {
+        const items = Array.from(document.querySelectorAll('.capy-user-menu [role="menuitem"]'));
+        const target = items.find((el) => (el.textContent || '').trim().startsWith('设置'));
+        if (!target) throw new Error('Settings item not found in .capy-user-menu');
+        target.click();
+      })()`);
       await ctx.waitFor('Boolean(document.querySelector(".capy-theme-grid"))', {
         label: 'settings theme grid',
       });
+
+      const settingsLayout = await ctx.evaluate(`(() => {
+        const title = document.querySelector('h1.capy-settings-title');
+        const groupTitle = document.querySelector('h2.capy-settings-group-title');
+        const bleed = document.querySelector('.capy-settings-group-bleed');
+        const input = document.querySelector('.capy-settings-page .field-input');
+        const pickBtn = document.querySelector('.capy-settings-page .btn-pick-folder');
+        const searchWrap = document.querySelector('.settings-sidebar-search-wrap');
+        const page = document.querySelector('.capy-settings-page');
+        const themeCards = Array.from(document.querySelectorAll('.capy-settings-group .capy-theme-card'));
+        const titleCs = title ? getComputedStyle(title) : null;
+        const groupCs = groupTitle ? getComputedStyle(groupTitle) : null;
+        const bleedCs = bleed ? getComputedStyle(bleed) : null;
+        const panelBg = page ? getComputedStyle(page).backgroundColor : '';
+        const themeCardBgs = themeCards.map((el) => getComputedStyle(el).backgroundColor);
+        return {
+          titleFontSize: titleCs?.fontSize || '',
+          groupTitleFontSize: groupCs?.fontSize || '',
+          bleedMarginLeft: bleedCs?.marginLeft || '',
+          bleedMarginRight: bleedCs?.marginRight || '',
+          controlHeight: input ? Math.round(input.getBoundingClientRect().height) : 0,
+          pickBtnHeight: pickBtn ? Math.round(pickBtn.getBoundingClientRect().height) : 0,
+          searchWrapHeight: searchWrap ? Math.round(searchWrap.getBoundingClientRect().height) : 0,
+          panelBg,
+          themeCardBgs,
+          nestedPanelCount: themeCardBgs.filter((bg) => bg === panelBg && bg !== 'rgba(0, 0, 0, 0)').length,
+        };
+      })()`);
+      ctx.assert.equal(settingsLayout.titleFontSize, '22px', `Expected Settings h1 22px, got ${settingsLayout.titleFontSize}`);
+      ctx.assert.equal(settingsLayout.groupTitleFontSize, '14px', `Expected Settings h2 14px, got ${settingsLayout.groupTitleFontSize}`);
+      ctx.assert.equal(settingsLayout.bleedMarginLeft, '-16px', `Expected .capy-settings-group-bleed -16px margin, got ${settingsLayout.bleedMarginLeft}`);
+      ctx.assert.equal(settingsLayout.controlHeight, 28, `Expected 28px .field-input height in Settings, got ${settingsLayout.controlHeight}px`);
+      ctx.assert.equal(settingsLayout.pickBtnHeight, 28, `Expected 28px .btn-pick-folder height in Settings, got ${settingsLayout.pickBtnHeight}px`);
+      ctx.assert.equal(settingsLayout.searchWrapHeight, 28, `Expected 28px .settings-sidebar-search-wrap height, got ${settingsLayout.searchWrapHeight}px`);
+      ctx.assert.equal(settingsLayout.nestedPanelCount, 0, `Settings .capy-theme-card must not nest gray var(--panel) inside white var(--card): ${JSON.stringify(settingsLayout.themeCardBgs)}`);
+
       await ctx.setInputValue('.capy-settings-search-input', '外观', 'settings search input');
       await ctx.waitFor('Boolean(document.querySelector(".capy-settings-search-results"))', {
         label: 'settings search results',
       });
       await ctx.setInputValue('.capy-settings-search-input', '', 'clear settings search');
 
-      await ctx.clickSelector('button[aria-label="打开命令面板"]', 'open command palette');
-      await ctx.waitFor('Boolean(document.querySelector(".cmd-palette[role=\\"dialog\\"]"))', {
-        label: 'command palette dialog open',
+      // Switch to dark theme and verify Settings toggle switch thumb renders crisp white in dark mode
+      await applyThemeAndVerify(ctx, 'dark');
+      await ctx.clickByText('.capy-settings-nav-item', '工程工作流', 'switch to workflow section with toggle switches');
+      const darkToggleThumb = await ctx.waitFor(
+        `(() => {
+          const toggle = document.querySelector('.capy-settings-page input.toggle-switch');
+          if (!toggle) return null;
+          const afterCs = getComputedStyle(toggle, '::after');
+          const canvas = document.createElement('canvas');
+          canvas.width = 1;
+          canvas.height = 1;
+          const probe = canvas.getContext('2d');
+          let rgb = null;
+          if (probe) {
+            probe.clearRect(0, 0, 1, 1);
+            probe.fillStyle = afterCs.backgroundColor;
+            probe.fillRect(0, 0, 1, 1);
+            const px = probe.getImageData(0, 0, 1, 1).data;
+            rgb = [px[0], px[1], px[2]];
+          }
+          return { rawBg: afterCs.backgroundColor, rgb, height: Math.round(toggle.getBoundingClientRect().height) };
+        })()`,
+        { label: 'dark mode settings toggle switch thumb' },
+      );
+      ctx.assert.ok(
+        darkToggleThumb.rgb &&
+          Math.min(...darkToggleThumb.rgb) >= 245 &&
+          Math.max(...darkToggleThumb.rgb) - Math.min(...darkToggleThumb.rgb) <= 4,
+        `Expected white toggle thumb in dark mode Settings, got ${darkToggleThumb.rawBg} -> ${JSON.stringify(darkToggleThumb.rgb)}`,
+      );
+      ctx.assert.equal(darkToggleThumb.height, 16, `Expected 16px toggle-switch height, got ${darkToggleThumb.height}px`);
+      await ctx.captureScreenshot('full-settings-dark-1280x720.png', '深色设置页 22px 标题与纯白开关滑块 1280×720');
+      await applyThemeAndVerify(ctx, 'light');
+
+      await ctx.clickSelector('.settings-sidebar-back-btn', 'exit single-layer settings via back button');
+      await ctx.waitFor('Boolean(document.querySelector("footer.capy-sidebar-footer"))', {
+        label: 'main sidebar footer restored after exiting settings',
       });
+
+      await ctx.evaluate('document.activeElement && document.activeElement.blur && document.activeElement.blur()');
+      await ctx.pressKey('k', 'KeyK', 2, 75);
+      const cmdMetrics = await ctx.waitFor(
+        `(() => {
+          const dlg = document.querySelector('.cmd-palette[role="dialog"]');
+          if (!dlg) return null;
+          const foot = dlg.querySelector('.cmd-palette-foot');
+          const items = Array.from(dlg.querySelectorAll('.cmd-palette-item')).map((el) => (el.textContent || '').replace(/\\s+/g, ' ').trim());
+          const newSessionItem = items.find((t) => t.includes('新建独立会话')) || '';
+          const newCaptainItem = items.find((t) => t.includes('新建船长')) || '';
+          return {
+            hasFoot: Boolean(foot),
+            footBg: foot ? getComputedStyle(foot).backgroundColor : '',
+            legacyTabsCount: dlg.querySelectorAll('.cmd-palette-tabs').length,
+            newSessionItem,
+            newCaptainItem,
+          };
+        })()`,
+        { label: 'command palette dialog with transparent footer and consistent shortcut hints' },
+      );
+      ctx.assert.equal(cmdMetrics.hasFoot, true, 'Expected .cmd-palette-foot keyboard hint footer');
+      ctx.assert.equal(cmdMetrics.footBg, 'rgba(0, 0, 0, 0)', `Expected transparent .cmd-palette-foot background, got ${cmdMetrics.footBg}`);
+      ctx.assert.equal(cmdMetrics.legacyTabsCount, 0, 'Legacy .cmd-palette-tabs filter bar must be removed');
+      ctx.assert.ok(
+        cmdMetrics.newSessionItem.includes('Shift+O') || cmdMetrics.newSessionItem.includes('⇧O'),
+        `Expected 新建独立会话 shortcut to match Shift+O / ⇧O, got "${cmdMetrics.newSessionItem}"`,
+      );
+      ctx.assert.ok(
+        cmdMetrics.newCaptainItem.includes('Alt+N') || cmdMetrics.newCaptainItem.includes('⌥') && cmdMetrics.newCaptainItem.includes('N'),
+        `Expected 新建船长 shortcut to match Alt+N / ⌥⌘N, got "${cmdMetrics.newCaptainItem}"`,
+      );
       await ctx.pressKey('Escape', 'Escape', 0, 27);
       await ctx.waitFor('!document.querySelector(".cmd-palette[role=\\"dialog\\"]")', {
         label: 'command palette dialog closed',
       });
       ctx.assertZeroErrors('settings-and-command-palette');
-      return { verified: true };
+      return { settingsLayout, darkToggleThumb, cmdMetrics };
     },
   },
   {
@@ -1610,25 +1811,25 @@ export const SCENARIOS = [
       await ctx.clickSelector('.avatar-preset-tile[title="跃迁推进"]', 'preset rocket icon');
       await ctx.clickSelector('.avatar-swatch-btn', 'preset accent swatch');
       const presetKind = await ctx.evaluate(
-        'document.querySelector(".avatar-preview-kind .badge")?.textContent?.trim() || ""',
+        'document.querySelector(".avatar-preview-kind .avatar-preview-kind-label")?.textContent?.trim() || ""',
       );
-      ctx.assert.ok(presetKind.includes('舰队图标'), `Expected preset badge label, got "${presetKind}"`);
+      ctx.assert.ok(presetKind.includes('舰队图标'), `Expected preset label, got "${presetKind}"`);
 
       // Mode 2: Emoji badge
       await ctx.clickByText('.avatar-studio-tabs [role="tab"]', 'Emoji', 'AvatarStudio Emoji tab');
       await ctx.clickSelector('.avatar-emoji-btn', 'select emoji tile');
       const emojiKind = await ctx.evaluate(
-        'document.querySelector(".avatar-preview-kind .badge")?.textContent?.trim() || ""',
+        'document.querySelector(".avatar-preview-kind .avatar-preview-kind-label")?.textContent?.trim() || ""',
       );
-      ctx.assert.ok(emojiKind.includes('Emoji'), `Expected Emoji badge label, got "${emojiKind}"`);
+      ctx.assert.ok(emojiKind.includes('Emoji'), `Expected Emoji label, got "${emojiKind}"`);
 
       // Mode 3: Initials text badge
       await ctx.clickByText('.avatar-studio-tabs [role="tab"]', '文字', 'AvatarStudio Initials tab');
       await ctx.setInputValue('.avatar-inline-input-row input.field-input', '架构', 'custom initials input');
       const initialKind = await ctx.evaluate(
-        'document.querySelector(".avatar-preview-kind .badge")?.textContent?.trim() || ""',
+        'document.querySelector(".avatar-preview-kind .avatar-preview-kind-label")?.textContent?.trim() || ""',
       );
-      ctx.assert.ok(initialKind.includes('文字'), `Expected Initials badge label, got "${initialKind}"`);
+      ctx.assert.ok(initialKind.includes('文字'), `Expected Initials label, got "${initialKind}"`);
 
       // Mode 4: Custom image Canvas cropper -> desktop.saveAvatar -> /api/avatars/<hash>.<ext>
       await ctx.clickByText('.avatar-studio-tabs [role="tab"]', '自定义图片', 'AvatarStudio Image tab');
@@ -1636,45 +1837,66 @@ export const SCENARIOS = [
         label: 'avatar hidden file input',
       });
 
-      const uploadedIntoCropper = await ctx.evaluate(`(async () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 160;
-        canvas.height = 160;
-        const g = canvas.getContext('2d');
-        const grad = g.createLinearGradient(0, 0, 160, 160);
-        grad.addColorStop(0, '#3b5bdb');
-        grad.addColorStop(1, '#5c7cfa');
-        g.fillStyle = grad;
-        g.fillRect(0, 0, 160, 160);
-        g.fillStyle = '#ffffff';
-        g.beginPath();
-        g.arc(80, 80, 42, 0, Math.PI * 2);
-        g.fill();
-        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-        const file = new File([blob], 'captain-avatar.png', { type: 'image/png' });
-        const input = document.querySelector('.avatar-tab-panel input[type="file"]');
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        input.files = dt.files;
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        return true;
-      })()`);
-      ctx.assert.equal(uploadedIntoCropper, true);
+      const uploadGeneratedPng = async (colorA, colorB, filename) => {
+        const ok = await ctx.evaluate(`(async () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 160;
+          canvas.height = 160;
+          const g = canvas.getContext('2d');
+          const grad = g.createLinearGradient(0, 0, 160, 160);
+          grad.addColorStop(0, ${JSON.stringify(colorA)});
+          grad.addColorStop(1, ${JSON.stringify(colorB)});
+          g.fillStyle = grad;
+          g.fillRect(0, 0, 160, 160);
+          g.fillStyle = '#ffffff';
+          g.beginPath();
+          g.arc(80, 80, 42, 0, Math.PI * 2);
+          g.fill();
+          const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+          const file = new File([blob], ${JSON.stringify(filename)}, { type: 'image/png' });
+          const input = document.querySelector('.avatar-tab-panel input[type="file"]');
+          if (!input) return false;
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()`);
+        ctx.assert.equal(ok, true, `uploadGeneratedPng(${filename}) should trigger file input`);
+      };
+
+      await uploadGeneratedPng('#3b5bdb', '#5c7cfa', 'captain-avatar-1.png');
 
       await ctx.waitFor(
         'Boolean(document.querySelector(".avatar-cropper-shell .avatar-crop-canvas") && document.querySelector(".avatar-crop-live-thumb"))',
         { label: 'AvatarStudio Canvas cropper stage' },
       );
+      const pendingBadge = await ctx.evaluate(
+        'document.querySelector(".avatar-preview-kind .avatar-preview-kind-label")?.textContent?.trim() || ""',
+      );
+      ctx.assert.ok(
+        pendingBadge.includes('待保存'),
+        `Expected pending crop label, got "${pendingBadge}"`,
+      );
       await ctx.setInputValue('.avatar-zoom-row input[type="range"]', '1.35', 'crop zoom slider');
       await ctx.captureScreenshot('full-avatar-studio-cropper-1280x720.png', '头像工坊 Canvas 裁切预览 1280×720');
 
-      await ctx.clickByText('.avatar-crop-actions button.primary', '确认裁切并保存', 'confirm crop and save avatar');
-      await ctx.waitFor(
-        'Boolean(document.querySelector(".avatar-saved-hint") && document.querySelector(".avatar-preview-strip img[src*=\\"/api/avatars/\\"]"))',
+      await ctx.clickByText('.avatar-crop-actions button.primary', '应用裁切', 'apply crop and save avatar');
+      const firstPreviewSrc = await ctx.waitFor(
+        `(() => {
+          const hint = document.querySelector(".avatar-saved-hint");
+          const img = document.querySelector('.avatar-preview-strip img[src*="/api/avatars/"]');
+          return hint && img ? img.getAttribute('src') : null;
+        })()`,
         { label: 'saved custom /api/avatars image preview' },
       );
 
-      // Submit NewCaptainModal and verify created captain renders /api/avatars/<hash> image
+      // Upload a second distinct image and submit NewCaptainModal directly WITHOUT clicking "应用裁切"
+      await uploadGeneratedPng('#059669', '#10b981', 'captain-avatar-2.png');
+      await ctx.waitFor(
+        'Boolean(document.querySelector(".avatar-cropper-shell .avatar-crop-canvas"))',
+        { label: 'second image entered cropper stage' },
+      );
       await ctx.setInputValue('.modal-card input[placeholder*="架构总管"]', '核心架构师', 'captain alias input');
       await ctx.clickByText('.modal-footer button[type="submit"]', '创建船长', 'submit new captain');
       await ctx.waitFor('!document.querySelector(".modal-card")', { label: 'NewCaptainModal closed' });
@@ -1688,39 +1910,102 @@ export const SCENARIOS = [
         { label: 'custom avatar <img> loaded from /api/avatars/' },
       );
 
-      // Record created captain ID via snapshot WS RPC for downstream scenarios
+      let createdAvatar = '';
       if (ctx.endpoint.token) {
         const ws = new WsRpcClient(`ws://127.0.0.1:${ctx.endpoint.port}/ws`, ctx.endpoint.token, ctx.opts.timeoutMs);
         await ws.open();
         try {
           const snap = await ws.rpc('state.snapshot', {});
           const created = (snap.captains || []).find((c) => c.alias === '核心架构师');
-          if (created) ctx.state.seededCaptainId = created.jamId;
+          ctx.assert.ok(created, 'Expected created captain 核心架构师 in snapshot');
+          ctx.state.seededCaptainId = created.jamId;
+          createdAvatar = created.avatar;
+          ctx.assert.ok(
+            createdAvatar.startsWith('asset:'),
+            `Expected direct-submit created avatar to be asset:, got "${createdAvatar}"`,
+          );
+          const createdFilename = createdAvatar.slice('asset:'.length);
+          ctx.assert.ok(
+            !firstPreviewSrc.includes(createdFilename),
+            `Expected direct submit to commit second crop instead of first preview (${firstPreviewSrc})`,
+          );
         } finally {
           ws.close();
         }
       }
 
-      // Open EditCaptainModal via top captain tab avatar and verify edit flow
+      // Open EditCaptainModal via top captain tab avatar and verify switching from preset -> custom image -> direct save
       await ctx.clickSelector('.capy-pane-tab-avatar[role="button"]', 'open EditCaptainModal');
       await ctx.waitFor('Boolean(document.querySelector(".edit-captain-modal-card[role=\\"dialog\\"]"))', {
         label: 'EditCaptainModal dialog open',
       });
-      await ctx.setInputValue('.edit-captain-modal-card input[placeholder*="核心引擎"]', '核心引擎', 'groupTag input');
-      await ctx.clickSelector('.edit-captain-modal-card input[aria-label="置顶船长"]', 'toggle pin captain');
+      await ctx.clickByText('.edit-captain-modal-card .avatar-studio-tabs [role="tab"]', '图标预设', 'switch to preset tab in EditCaptainModal');
+      await ctx.clickSelector('.edit-captain-modal-card .avatar-preset-tile[title="深空观测"]', 'select telescope preset');
+      await ctx.clickByText('.edit-captain-modal-card .avatar-studio-tabs [role="tab"]', '自定义图片', 'switch to image tab in EditCaptainModal');
+      await uploadGeneratedPng('#e11d48', '#f97316', 'captain-avatar-3.png');
+      await ctx.waitFor(
+        'Boolean(document.querySelector(".edit-captain-modal-card .avatar-cropper-shell .avatar-crop-canvas"))',
+        { label: 'EditCaptainModal Canvas cropper stage' },
+      );
+      const editPendingBadge = await ctx.evaluate(
+        'document.querySelector(".edit-captain-modal-card .avatar-preview-kind .avatar-preview-kind-label")?.textContent?.trim() || ""',
+      );
+      ctx.assert.ok(
+        editPendingBadge.includes('待保存'),
+        `Expected pending label in EditCaptainModal, got "${editPendingBadge}"`,
+      );
+      const editModalKbdCount = await ctx.evaluate(
+        'document.querySelectorAll(".edit-captain-modal-card .modal-footer .capy-modal-kbd-hints .capy-kbd").length',
+      );
+      ctx.assert.ok(editModalKbdCount >= 2, `Expected >=2 Capy modal kbd hints in EditCaptainModal, got ${editModalKbdCount}`);
       await ctx.captureScreenshot('full-edit-captain-modal-1280x720.png', '编辑船长弹窗与头像预览 1280×720');
+      // Submit directly WITHOUT clicking "应用裁切"
       await ctx.clickByText('.edit-captain-modal-card button[type="submit"]', '保存修改', 'save EditCaptainModal');
       await ctx.waitFor('!document.querySelector(".edit-captain-modal-card")', {
         label: 'EditCaptainModal closed after save',
       });
 
+      let editedAvatar = '';
+      if (ctx.endpoint.token) {
+        const ws = new WsRpcClient(`ws://127.0.0.1:${ctx.endpoint.port}/ws`, ctx.endpoint.token, ctx.opts.timeoutMs);
+        await ws.open();
+        try {
+          const snap = await ws.rpc('state.snapshot', {});
+          const updatedCap = (snap.captains || []).find((c) => c.alias === '核心架构师');
+          ctx.assert.ok(updatedCap, 'Expected updated captain 核心架构师 in snapshot');
+          editedAvatar = updatedCap.avatar;
+          ctx.assert.ok(
+            editedAvatar.startsWith('asset:'),
+            `Expected EditCaptainModal direct-save avatar to be asset:, got "${editedAvatar}"`,
+          );
+          ctx.assert.notEqual(editedAvatar, 'telescope', 'EditCaptainModal must not persist stale telescope preset');
+          if (createdAvatar) {
+            ctx.assert.notEqual(
+              editedAvatar,
+              createdAvatar,
+              'EditCaptainModal direct save must persist newly cropped asset instead of previous asset',
+            );
+          }
+          const editedFilename = editedAvatar.slice('asset:'.length);
+          await ctx.waitFor(
+            `(() => {
+              const imgs = Array.from(document.querySelectorAll('img[src*="/api/avatars/"]'));
+              return imgs.some((img) => (img.getAttribute('src') || '').includes(${JSON.stringify(editedFilename)}) && img.complete && img.naturalWidth > 0);
+            })()`,
+            { label: `edited avatar <img> loaded (${editedFilename})` },
+          );
+        } finally {
+          ws.close();
+        }
+      }
+
       ctx.assertZeroErrors('avatar-workshop');
-      return { avatarLoaded };
+      return { avatarLoaded, createdAvatar, editedAvatar };
     },
   },
   {
     id: 'sidebar-views-and-sort',
-    title: 'Sidebar List / Icon Grid (upper captains + lower crew) / full collapse & sorting',
+    title: 'Capy Sidebar list/footer, 224px user menu, 240px options menu, 720px NewThread modal & CSS slide collapse',
     suites: ['full'],
     status: 'active',
     async run(ctx) {
@@ -1728,167 +2013,207 @@ export const SCENARIOS = [
       await ctx.setViewport(1280, 720);
       await applyThemeAndVerify(ctx, 'light');
 
-      const ensureDisplayPopoverOpen = async () => {
-        const isOpen = await ctx.evaluate('Boolean(document.querySelector(".sidebar-display-popover[role=\\"dialog\\"]"))');
-        if (!isOpen) {
-          await ctx.clickSelector('button[aria-label="显示与筛选"]', 'open sidebar display popover');
-          await ctx.waitFor('Boolean(document.querySelector(".sidebar-display-popover[role=\\"dialog\\"]"))', {
-            label: 'sidebar display popover open',
-          });
-        }
-      };
+      // 1. Assert legacy sidebar grid/badge/dock controls are deleted, shortcuts consistent, and Capy footer nav exact
+      const baseSidebar = await ctx.evaluate(`(() => {
+        const footer = document.querySelector('footer.capy-sidebar-footer');
+        const navBtns = document.querySelectorAll('nav.capy-sidebar-nav .capy-sidebar-nav-btn');
+        const newCapBtn = document.querySelector('button[aria-label="新建船长"]');
+        const newSessBtn = document.querySelector('button[aria-label="新建独立会话"]');
+        return {
+          legacyGridCards: document.querySelectorAll('.sidebar-captain-card, .sidebar-grid-crew-panel').length,
+          legacyDockBadge: document.querySelectorAll('.capy-dock-badge').length,
+          legacyRowMoreBtn: document.querySelectorAll('.row-more-btn').length,
+          captainRows: document.querySelectorAll('.capy-captain-row').length,
+          footerHeight: footer ? Math.round(footer.getBoundingClientRect().height) : 0,
+          navBtnCount: navBtns.length,
+          newCapTitle: newCapBtn?.getAttribute('title') || '',
+          newSessTitle: newSessBtn?.getAttribute('title') || '',
+        };
+      })()`);
+      ctx.assert.equal(baseSidebar.legacyGridCards, 0, 'Legacy sidebar grid cards must be deleted');
+      ctx.assert.equal(baseSidebar.legacyDockBadge, 0, 'Legacy .capy-dock-badge must be deleted');
+      ctx.assert.equal(baseSidebar.legacyRowMoreBtn, 0, 'Legacy .row-more-btn must be deleted');
+      ctx.assert.ok(baseSidebar.captainRows >= 3, `Expected >=3 captain rows, got ${baseSidebar.captainRows}`);
+      ctx.assert.equal(baseSidebar.footerHeight, 49, `Expected 49px sidebar footer, got ${baseSidebar.footerHeight}px`);
+      ctx.assert.equal(baseSidebar.navBtnCount, 6, `Expected 6 footer nav icons, got ${baseSidebar.navBtnCount}`);
+      ctx.assert.ok(baseSidebar.newCapTitle.includes('Alt+N') || baseSidebar.newCapTitle.includes('⌥⌘N'), `Expected 新建船长 title shortcut Alt+N / ⌥⌘N, got "${baseSidebar.newCapTitle}"`);
+      ctx.assert.ok(baseSidebar.newSessTitle.includes('Shift+O') || baseSidebar.newSessTitle.includes('⌘⇧O'), `Expected 新建独立会话 title shortcut Shift+O / ⌘⇧O, got "${baseSidebar.newSessTitle}"`);
 
-      // 1. List mode + sort toggle inside display popover
-      await ensureDisplayPopoverOpen();
-      await ctx.clickByText('[role="tablist"][aria-label="侧栏视图模式"] button[role="tab"]', '列表', 'sidebar list mode');
-      await ctx.waitFor('document.querySelectorAll(".capy-captain-row").length >= 3', {
-        label: 'at least 3 captain rows in list mode',
+      // 2. Capy 224px Footer User Menu
+      await ctx.clickSelector('button.capy-sidebar-user-btn[aria-label="账户与设置菜单"]', 'open 224px user menu');
+      const userMenuMetrics = await ctx.waitFor(
+        `(() => {
+          const menu = document.querySelector('.capy-user-menu[role="menu"]');
+          if (!menu) return null;
+          const items = Array.from(menu.querySelectorAll('[role="menuitem"]')).map((el) => (el.textContent || '').trim());
+          const settingsShortcut = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+            .find((el) => (el.textContent || '').trim().startsWith('设置'))
+            ?.querySelector('.capy-menu-shortcut')?.textContent?.trim() || '';
+          return {
+            width: Math.round(menu.getBoundingClientRect().width),
+            hasSettings: items.some((t) => t.startsWith('设置')),
+            settingsShortcut,
+            hasAppearance: items.some((t) => t.includes('外观')),
+            hasLogout: items.some((t) => t.includes('退出登录')),
+          };
+        })()`,
+        { label: '224px Capy user menu open' },
+      );
+      ctx.assert.ok(
+        userMenuMetrics.settingsShortcut === 'Ctrl+,' || userMenuMetrics.settingsShortcut === '⌘,',
+        `Expected user menu settings shortcut Ctrl+, / ⌘,, got "${userMenuMetrics.settingsShortcut}"`,
+      );
+      ctx.assert.ok(
+        userMenuMetrics.width >= 220 && userMenuMetrics.width <= 228,
+        `Expected 224px user menu width, got ${userMenuMetrics.width}px`,
+      );
+      ctx.assert.ok(
+        userMenuMetrics.hasSettings && userMenuMetrics.hasAppearance && userMenuMetrics.hasLogout,
+        `Missing expected Capy user menu items: ${JSON.stringify(userMenuMetrics)}`,
+      );
+      await ctx.pressKey('Escape', 'Escape', 0, 27);
+      await ctx.waitFor('!document.querySelector(".capy-user-menu")', {
+        label: 'user menu closed via Escape',
       });
-      const orderBeforeSort = await ctx.evaluate(
-        'Array.from(document.querySelectorAll(".capy-captain-row .capy-captain-name")).map((el) => el.textContent.trim())',
+
+      // 3. Capy 240px Sidebar Options Menu (新建文件夹 / 排序方式 / 密度)
+      await ctx.clickSelector('button[aria-label="船长选项"]', 'open 240px captain options menu');
+      const optsMenuMetrics = await ctx.waitFor(
+        `(() => {
+          const menu = document.querySelector('.capy-sidebar-menu-240[role="menu"]');
+          if (!menu) return null;
+          const items = Array.from(menu.querySelectorAll('[role="menuitem"]')).map((el) => (el.textContent || '').trim());
+          return {
+            width: Math.round(menu.getBoundingClientRect().width),
+            items,
+          };
+        })()`,
+        { label: '240px captain options menu open' },
       );
-      await ensureDisplayPopoverOpen();
-      await ctx.clickSelector('[role="group"][aria-label="排序方式"] button[title="按名称"]', 'sort by name');
+      ctx.assert.ok(
+        optsMenuMetrics.width >= 236 && optsMenuMetrics.width <= 244,
+        `Expected 240px options menu width, got ${optsMenuMetrics.width}px`,
+      );
+      ctx.assert.ok(
+        optsMenuMetrics.items.some((t) => t.includes('新建文件夹')) &&
+          optsMenuMetrics.items.some((t) => t.includes('排序方式')) &&
+          optsMenuMetrics.items.some((t) => t.includes('密度')),
+        `Expected 新建文件夹/排序方式/密度 in options menu, got ${JSON.stringify(optsMenuMetrics.items)}`,
+      );
+
+      // Test Sort submenu ("按名称")
+      await ctx.clickByText('.capy-sidebar-menu-240 [role="menuitem"]', '排序方式', 'open sort submenu');
       await ctx.waitFor(
-        'Boolean(document.querySelector("[role=\\"group\\"][aria-label=\\"排序方式\\"] button[title=\\"按名称\\"]")?.classList.contains("active"))',
-        { label: 'sort by name button active' },
+        `Array.from(document.querySelectorAll('.capy-sidebar-menu-240 [role="menuitem"]')).some((el) => (el.textContent || '').includes('按名称'))`,
+        { label: 'sort submenu visible' },
       );
+      await ctx.clickByText('.capy-sidebar-menu-240 [role="menuitem"]', '按名称', 'sort captains by name');
+      await ctx.waitFor('!document.querySelector(".capy-sidebar-menu-240")', {
+        label: 'options menu closed after sort change',
+      });
       const orderByName = await ctx.evaluate(
         'Array.from(document.querySelectorAll(".capy-captain-row .capy-captain-name")).map((el) => el.textContent.trim())',
       );
-      ctx.assert.equal(orderByName.length, orderBeforeSort.length);
+      ctx.assert.ok(orderByName.length >= 3, 'Captain rows preserved after sorting');
 
-      // 2. Rapid consecutive sortBy switches -> immediate Icon Grid mode switch & 450ms flicker stability check
-      await ensureDisplayPopoverOpen();
-      const rapidStability = await ctx.evaluate(
-        `(async () => {
-          const clickSortRapid = (label) => {
-            const btn = document.querySelector(\`[role="group"][aria-label="排序方式"] button[title="\${label}"]\`);
-            if (!btn) throw new Error('missing sort button: ' + label);
-            btn.click();
-          };
-          const findModeTab = (text) =>
-            Array.from(
-              document.querySelectorAll('[role="tablist"][aria-label="侧栏视图模式"] button[role="tab"]'),
-            ).find((el) => (el.textContent || '').includes(text));
+      // Test Density submenu ("紧凑" -> .is-compact -> restore "详细")
+      await ctx.clickSelector('button[aria-label="船长选项"]', 'reopen options menu for density');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-sidebar-menu-240"))', { label: 'options menu reopened' });
+      await ctx.clickByText('.capy-sidebar-menu-240 [role="menuitem"]', '密度', 'open density submenu');
+      await ctx.waitFor(
+        `Array.from(document.querySelectorAll('.capy-sidebar-menu-240 [role="menuitem"]')).some((el) => (el.textContent || '').includes('紧凑'))`,
+        { label: 'density submenu visible' },
+      );
+      await ctx.clickByText('.capy-sidebar-menu-240 [role="menuitem"]', '紧凑', 'enable compact density');
+      await ctx.waitFor('Boolean(document.querySelector("aside.capy-sidebar.is-compact"))', {
+        label: 'compact sidebar density active',
+      });
+      await ctx.captureScreenshot('full-sidebar-compact-light-1280x720.png', '侧栏紧凑密度与 49px 页脚 1280×720');
 
-          clickSortRapid('最近活跃');
-          await new Promise((r) => setTimeout(r, 12));
-          clickSortRapid('手动排序');
-          await new Promise((r) => setTimeout(r, 8));
+      await ctx.clickSelector('button[aria-label="船长选项"]', 'reopen options menu to restore comfortable density');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-sidebar-menu-240"))', { label: 'options menu reopened' });
+      await ctx.clickByText('.capy-sidebar-menu-240 [role="menuitem"]', '密度', 'open density submenu to restore');
+      await ctx.waitFor(
+        `Array.from(document.querySelectorAll('.capy-sidebar-menu-240 [role="menuitem"]')).some((el) => (el.textContent || '').includes('详细'))`,
+        { label: 'density submenu comfortable item visible' },
+      );
+      await ctx.clickByText('.capy-sidebar-menu-240 [role="menuitem"]', '详细', 'restore comfortable density');
+      await ctx.waitFor('Boolean(document.querySelector("aside.capy-sidebar:not(.is-compact)"))', {
+        label: 'comfortable sidebar density restored',
+      });
 
-          const gridBtn = findModeTab('网格');
-          if (!gridBtn) throw new Error('missing grid mode button');
-          gridBtn.click();
-
-          const start = Date.now();
-          let sawGridMounted = false;
-          const flickers = [];
-          while (Date.now() - start < 450) {
-            await new Promise((r) => requestAnimationFrame(r));
-            const curGridBtn = findModeTab('网格');
-            const gridSelected = curGridBtn?.getAttribute('aria-selected') === 'true';
-            const gridCardCount = document.querySelectorAll('.sidebar-captain-card').length;
-            const listRowCount = document.querySelectorAll('.capy-captain-row').length;
-            const manualBtnActive = Boolean(
-              document
-                .querySelector('[role="group"][aria-label="排序方式"] button[title="手动排序"]')
-                ?.classList.contains('active'),
-            );
-            if (gridSelected && gridCardCount >= 3 && listRowCount === 0 && manualBtnActive) {
-              sawGridMounted = true;
-            } else if (sawGridMounted) {
-              flickers.push({
-                elapsedMs: Date.now() - start,
-                gridSelected,
-                gridCardCount,
-                listRowCount,
-                manualBtnActive,
-              });
-            }
-          }
-
+      // 4. Capy 720px NewThread Modal (Ctrl+Shift+O -> 44px header, 40px footer with kbd hints)
+      await ctx.evaluate('document.activeElement && document.activeElement.blur && document.activeElement.blur()');
+      await ctx.pressKey('O', 'KeyO', 10, 79);
+      const newThreadMetrics = await ctx.waitFor(
+        `(() => {
+          const modal = document.querySelector('.capy-newthread-modal');
+          const hdr = modal?.querySelector('.capy-newthread-header');
+          const ftr = modal?.querySelector('.capy-newthread-footer');
+          const kbds = ftr ? ftr.querySelectorAll('.capy-modal-kbd-hints .capy-kbd') : [];
+          if (!modal || !hdr || !ftr) return null;
+          const width = Math.round(modal.getBoundingClientRect().width);
+          if (width < 719) return null;
           return {
-            sawGridMounted,
-            flickers,
-            finalGridSelected: findModeTab('网格')?.getAttribute('aria-selected') === 'true',
-            finalGridCardCount: document.querySelectorAll('.sidebar-captain-card').length,
-            finalListRowCount: document.querySelectorAll('.capy-captain-row').length,
-            finalHasCrewPanel: Boolean(document.querySelector('.sidebar-grid-crew-panel')),
-            finalManualActive: Boolean(
-              document
-                .querySelector('[role="group"][aria-label="排序方式"] button[title="手动排序"]')
-                ?.classList.contains('active'),
-            ),
+            width,
+            headerHeight: Math.round(hdr.getBoundingClientRect().height),
+            footerHeight: Math.round(ftr.getBoundingClientRect().height),
+            footerBg: getComputedStyle(ftr).backgroundColor,
+            kbdCount: kbds.length,
           };
         })()`,
+        { label: '720px NewThread modal mounted' },
       );
-      ctx.assert.equal(
-        rapidStability.sawGridMounted,
-        true,
-        `Expected grid mode to mount after rapid sortBy -> mode switch: ${JSON.stringify(rapidStability)}`,
-      );
-      ctx.assert.equal(
-        rapidStability.flickers.length,
-        0,
-        `Sidebar mode flickered/reverted during 450ms settle window: ${JSON.stringify(rapidStability.flickers)}`,
-      );
-      ctx.assert.equal(
-        rapidStability.finalGridSelected,
-        true,
-        `Sidebar did not stay in grid mode after rapid sortBy -> mode switch: ${JSON.stringify(rapidStability)}`,
-      );
-      ctx.assert.ok(
-        rapidStability.finalGridCardCount >= 3 && rapidStability.finalHasCrewPanel,
-        `Expected grid cards & lower crew panel after settle: ${JSON.stringify(rapidStability)}`,
-      );
-      ctx.assert.equal(
-        rapidStability.finalManualActive,
-        true,
-        `Expected sortBy to settle on manual after rapid switches: ${JSON.stringify(rapidStability)}`,
-      );
+      ctx.assert.ok(newThreadMetrics.width >= 718 && newThreadMetrics.width <= 722, `Expected ~720px NewThread modal, got ${newThreadMetrics.width}px`);
+      ctx.assert.ok(newThreadMetrics.headerHeight >= 43 && newThreadMetrics.headerHeight <= 45, `Expected ~44px NewThread header, got ${newThreadMetrics.headerHeight}px`);
+      ctx.assert.ok(newThreadMetrics.footerHeight >= 39 && newThreadMetrics.footerHeight <= 41, `Expected ~40px NewThread footer, got ${newThreadMetrics.footerHeight}px`);
+      ctx.assert.equal(newThreadMetrics.footerBg, 'rgba(0, 0, 0, 0)', `Expected transparent .capy-newthread-footer, got ${newThreadMetrics.footerBg}`);
+      ctx.assert.ok(newThreadMetrics.kbdCount >= 2, `Expected >=2 kbd hints in NewThread footer, got ${newThreadMetrics.kbdCount}`);
+      await ctx.captureScreenshot('full-newthread-modal-1280x720.png', '720px Capy 新建会话弹窗 1280×720');
       await ctx.pressKey('Escape', 'Escape', 0, 27);
-      await ctx.waitFor('!document.querySelector(".sidebar-display-popover")', {
-        label: 'sidebar display popover closed',
+      await ctx.waitFor('!document.querySelector(".capy-newthread-modal")', {
+        label: 'NewThread modal closed via Escape',
       });
 
-      // Select 核心架构师 card so lower panel lists CREW-1 and CREW-2
-      await ctx.clickByText('.sidebar-captain-card', '核心架构师', 'select 核心架构师 grid card');
-      await ctx.waitFor('document.querySelectorAll(".sidebar-grid-crew-panel .capy-crew-row").length >= 2', {
-        label: 'lower grid crew panel showing 2 crew rows',
-      });
-      await ctx.captureScreenshot('full-sidebar-grid-light-1280x720.png', '侧栏图标网格（上下分区：大头像网格+下属船员）1280×720');
-
-      // 3. Full sidebar collapse & expand (ce755d2)
-      await ctx.clickSelector('button[aria-label="收起左侧栏"]', 'collapse sidebar completely');
+      // 5. Sidebar CSS slide collapse (.capy-sidebar-slot.is-collapsed) & expand
+      await ctx.clickSelector('button[aria-label="收起左侧栏"]', 'collapse sidebar via CSS slide');
       const collapsedMetrics = await ctx.waitFor(
         `(() => {
-          const aside = document.querySelector('aside.capy-sidebar');
+          const slot = document.querySelector('.capy-sidebar-slot.is-collapsed');
           const bodyRowClosed = document.querySelector('.capy-body-row.sidebar-closed');
           const expandBtn = document.querySelector('button[aria-label="展开左侧栏"]');
-          return !aside && bodyRowClosed && expandBtn ? { collapsed: true } : null;
+          if (!slot || !bodyRowClosed || !expandBtn) return null;
+          const slotStyle = getComputedStyle(slot);
+          const slotRect = slot.getBoundingClientRect();
+          if (Math.round(slotRect.width) > 1 || slotStyle.opacity !== '0') return null;
+          const inner = slot.firstElementChild;
+          const innerRight = inner ? Math.round(inner.getBoundingClientRect().right) : 0;
+          const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+          return {
+            collapsed: true,
+            width: Math.round(slotRect.width),
+            opacity: slotStyle.opacity,
+            visibility: slotStyle.visibility,
+            innerRight,
+            overflowX,
+          };
         })()`,
-        { label: 'sidebar completely collapsed' },
+        { label: 'sidebar slot collapsed cleanly with zero peek' },
       );
-      await ctx.captureScreenshot('full-sidebar-collapsed-1280x720.png', '侧栏完全收起态 1280×720');
+      ctx.assert.ok(collapsedMetrics.overflowX <= 1, `Horizontal overflow while collapsed: ${collapsedMetrics.overflowX}px`);
+      ctx.assert.ok(
+        collapsedMetrics.visibility === 'hidden' || collapsedMetrics.innerRight <= 1,
+        `Collapsed sidebar must not peek into viewport: ${JSON.stringify(collapsedMetrics)}`,
+      );
+      await ctx.captureScreenshot('full-sidebar-collapsed-1280x720.png', '侧栏 CSS 滑动收起态 1280×720');
 
-      // Expand back to List mode for downstream scenarios
       await ctx.clickSelector('button[aria-label="展开左侧栏"]', 'expand sidebar');
-      await ctx.waitFor('Boolean(document.querySelector("aside.capy-sidebar"))', {
+      await ctx.waitFor('!document.querySelector(".capy-sidebar-slot.is-collapsed")', {
         label: 'sidebar expanded',
-      });
-      await ensureDisplayPopoverOpen();
-      await ctx.clickByText('[role="tablist"][aria-label="侧栏视图模式"] button[role="tab"]', '列表', 'restore list view');
-      await ctx.pressKey('Escape', 'Escape', 0, 27);
-      await ctx.waitFor('!document.querySelector(".sidebar-display-popover")', {
-        label: 'sidebar display popover closed after restore',
-      });
-      await ctx.waitFor('document.querySelectorAll(".capy-captain-row").length >= 3', {
-        label: 'sidebar restored to list mode',
       });
 
       ctx.assertZeroErrors('sidebar-views-and-sort');
-      return { orderBeforeSort, orderByName, collapsedMetrics };
+      return { baseSidebar, userMenuMetrics, optsMenuMetrics, newThreadMetrics, collapsedMetrics };
     },
   },
   {
@@ -1998,11 +2323,41 @@ export const SCENARIOS = [
         })()`,
         { label: 'OpenUI prompt filled into composer textarea' },
       );
+      await ctx.setInputValue('textarea.composer-textarea', '', 'clear composer draft after OpenUI fill check');
       // Dismiss any existing toast before subsequent scenarios
       await ctx.evaluate(`document.querySelectorAll('.toast-card button[aria-label="关闭通知"]').forEach((b) => b.click())`);
 
-      // Toggle CodeHighlightBlock line numbers button
-      await ctx.clickSelector('.capy-code-card button.md-code-toggle-btn', 'toggle code line numbers');
+      // Verify CodeHighlightBlock renders ONLY Wrap & Copy 24x24 buttons (zero # line-number toggle)
+      const codeActionsCheck = await ctx.evaluate(`(() => {
+        const card = document.querySelector('.capy-code-card');
+        if (!card) return null;
+        const btns = Array.from(card.querySelectorAll('.md-code-actions button'));
+        const lineNumToggleCount = btns.filter((b) => {
+          const txt = (b.textContent || '').trim();
+          const lbl = b.getAttribute('aria-label') || b.getAttribute('title') || '';
+          return txt === '#' || lbl.includes('行号');
+        }).length;
+        const sizes = btns.map((b) => {
+          const r = b.getBoundingClientRect();
+          return { w: Math.round(r.width), h: Math.round(r.height) };
+        });
+        return {
+          lineNumToggleCount,
+          hasWrapBtn: Boolean(card.querySelector('.md-code-actions .capy-code-wrap-btn')),
+          hasCopyBtn: Boolean(card.querySelector('.md-code-actions .md-code-copy-btn')),
+          actionBtnCount: btns.length,
+          sizes,
+        };
+      })()`);
+      ctx.assert.ok(codeActionsCheck, 'Expected .capy-code-card in GenUI output');
+      ctx.assert.equal(codeActionsCheck.lineNumToggleCount, 0, 'Legacy # line-number toggle button must be removed');
+      ctx.assert.equal(codeActionsCheck.hasWrapBtn && codeActionsCheck.hasCopyBtn, true, 'Expected Wrap and Copy buttons inside .md-code-actions');
+      ctx.assert.equal(codeActionsCheck.actionBtnCount, 2, `Expected 2 code block action buttons (Wrap & Copy), got ${codeActionsCheck.actionBtnCount}`);
+      for (const sz of codeActionsCheck.sizes) {
+        ctx.assert.ok(sz.w === 24 && sz.h === 24, `Expected 24x24 code block action button, got ${sz.w}x${sz.h}`);
+      }
+      await ctx.clickSelector('.capy-code-card button.capy-code-wrap-btn', 'toggle code wrap lines');
+      await ctx.clickSelector('.capy-code-card button.capy-code-wrap-btn', 'restore code wrap lines');
 
       // Capture Light theme GenUI screenshot
       await ctx.evaluate(`(() => {
@@ -2019,6 +2374,36 @@ export const SCENARIOS = [
         { label: 'GenUI & Mermaid dark theme re-render' },
       );
       const openuiBtnStyleDark = await assertOpenUiButtonStyled('dark');
+      const openuiHeaderDarkContrast = await ctx.evaluate(`(() => {
+        const scope = document.querySelector('.md-body .capy-openui-scope');
+        if (!scope) return null;
+        const targetEl = Array.from(scope.querySelectorAll('*')).find((el) =>
+          el.childElementCount === 0 && (el.textContent || '').includes('Wave 4 舰队验收看板'),
+        );
+        if (!targetEl) return { found: false };
+        const rawColor = getComputedStyle(targetEl).color;
+        const c = document.createElement('canvas');
+        c.width = 1;
+        c.height = 1;
+        const g = c.getContext('2d');
+        g.fillStyle = rawColor;
+        g.fillRect(0, 0, 1, 1);
+        const px = g.getImageData(0, 0, 1, 1).data;
+        const lum = Math.round(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]);
+        return {
+          found: true,
+          tagName: targetEl.tagName,
+          className: String(targetEl.className || ''),
+          rawColor,
+          rgb: [px[0], px[1], px[2]],
+          lum,
+        };
+      })()`);
+      ctx.assert.ok(openuiHeaderDarkContrast?.found, 'Expected Wave 4 OpenUI CardHeader element inside .md-body in dark mode');
+      ctx.assert.ok(
+        openuiHeaderDarkContrast.lum >= 180,
+        `OpenUI CardHeader title contrast too dark in dark mode (.md-body .capy-openui-scope): ${JSON.stringify(openuiHeaderDarkContrast)}`,
+      );
       await ctx.captureScreenshot('full-genui-dark-1280x720.png', 'OpenUI/Mermaid/KaTeX/PrismLight 深色主题渲染 1280×720');
 
       ctx.assertZeroErrors('genui-rich-rendering');
@@ -2034,22 +2419,44 @@ export const SCENARIOS = [
       await ensureRichWorkspaceSeeded(ctx);
       await ctx.setViewport(1920, 1080);
 
-      const hasBridgePanel = await ctx.evaluate('Boolean(document.querySelector(".bridge-panel"))');
+      const hasBridgePanel = await ctx.evaluate('Boolean(document.querySelector(".capy-side-card.bridge-panel"))');
       if (!hasBridgePanel) {
         const hasBridgeToggle = await ctx.evaluate(
-          'Boolean(document.querySelector("button[aria-label=\\"展开右侧分屏或舰桥面板\\"]"))',
+          'Boolean(document.querySelector("button[aria-label=\\"展开右侧面板\\"]"))',
         );
         if (hasBridgeToggle) {
-          await ctx.clickSelector('button[aria-label="展开右侧分屏或舰桥面板"]', 'open bridge panel');
+          await ctx.clickSelector('button[aria-label="展开右侧面板"]', 'open bridge panel');
+          await ctx.waitFor('Boolean(document.querySelector(".capy-side-card.bridge-panel"))', {
+            label: 'unified right panel mounted',
+          });
         }
       }
 
-      // If split crew pane is currently active on the right, click its quick 产物 button; otherwise click BridgePanel 产物 tab
-      const hasBridgeTabs = await ctx.evaluate('Boolean(document.querySelector(".bridge-panel .capy-side-tabs"))');
-      if (hasBridgeTabs) {
-        await ctx.clickByText('.bridge-panel .capy-side-tabs [role="tab"]', '产物', 'BridgePanel Artifacts tab');
+      const rightPaneLayout = await ctx.evaluate(`({
+        isDrawer: Boolean(document.querySelector('.capy-side-card.bridge-panel.is-drawer')),
+        backdropCount: document.querySelectorAll('.capy-drawer-backdrop').length,
+      })`);
+      ctx.assert.equal(rightPaneLayout.isDrawer, false, 'Right panel must render side-by-side (not drawer) at 1920x1080');
+      ctx.assert.equal(rightPaneLayout.backdropCount, 0, 'Expected 0 drawer backdrops at 1920x1080');
+
+      const hasArtifactsTab = await ctx.evaluate(
+        `Array.from(document.querySelectorAll('.bridge-panel .capy-side-header [role="tablist"] [role="tab"]')).some((t) => (t.textContent || '').includes('产物'))`,
+      );
+      await ctx.clickSelector('.bridge-panel button[aria-label="打开右侧面板标签页"]', 'open right panel tab menu to check Drive tab label');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-pane-picker"))', {
+        label: 'right panel tab picker menu open',
+      });
+      const pickerLabels = await ctx.evaluate(
+        `Array.from(document.querySelectorAll('.capy-pane-picker .capy-pane-picker-item')).map((el) => (el.textContent || '').trim())`,
+      );
+      ctx.assert.ok(pickerLabels.some((t) => t.includes('云盘')), `Expected 云盘 surface tab in PaneAddMenu, got ${JSON.stringify(pickerLabels)}`);
+      ctx.assert.equal(pickerLabels.some((t) => t === '文件'), false, `Legacy 文件 surface tab label must be renamed to 云盘: ${JSON.stringify(pickerLabels)}`);
+      if (hasArtifactsTab) {
+        await ctx.pressKey('Escape', 'Escape', 0, 27);
+        await ctx.waitFor('!document.querySelector(".capy-pane-picker")', { label: 'pane picker closed' });
+        await ctx.clickByText('.bridge-panel .capy-side-header [role="tablist"] [role="tab"]', '产物', 'BridgePanel Artifacts tab');
       } else {
-        await ctx.clickByText('button[role="tab"]', '产物', 'Artifacts tab');
+        await ctx.clickByText('.capy-pane-picker .capy-pane-picker-item', '产物', 'select Artifacts tab from right panel + menu');
       }
 
       await ctx.waitFor(
@@ -2110,10 +2517,10 @@ export const SCENARIOS = [
         { label: 'Toast card rendered from ImageLightbox copy action' },
       );
 
-      // Verify .toast-viewport z-index > .lightbox-overlay z-index and toast is topmost visually
+      // Verify .toast-viewport-bottom z-index > .lightbox-overlay z-index, zero .toast-icon, and bottom placement
       const toastStacking = await ctx.evaluate(`(async () => {
         await new Promise((r) => setTimeout(r, 220));
-        const viewport = document.querySelector('.toast-viewport');
+        const viewport = document.querySelector('.toast-viewport-bottom');
         const card = document.querySelector('.toast-card');
         const overlay = document.querySelector('.lightbox-overlay');
         if (!viewport || !card || !overlay) {
@@ -2129,12 +2536,17 @@ export const SCENARIOS = [
         const vpZ = Number.parseFloat(vpZRaw);
         const ovZ = Number.parseFloat(ovZRaw);
         const rect = card.getBoundingClientRect();
+        const vpRect = viewport.getBoundingClientRect();
         const cx = Math.round(rect.left + rect.width / 2);
         const cy = Math.round(rect.top + rect.height / 2);
         const hit = document.elementFromPoint(cx, cy);
         const visibleAboveOverlay = Boolean(hit && (card === hit || card.contains(hit)));
         return {
           ready: true,
+          toastIconCount: card.querySelectorAll('.toast-icon').length,
+          vpTop: Math.round(vpRect.top),
+          vpBottom: Math.round(vpRect.bottom),
+          vh: window.innerHeight,
           toastViewportZRaw: vpZRaw,
           toastViewportZ: Number.isFinite(vpZ) ? vpZ : null,
           lightboxOverlayZRaw: ovZRaw,
@@ -2151,11 +2563,13 @@ export const SCENARIOS = [
         };
       })()`);
       ctx.assert.equal(toastStacking.ready, true, `Missing toast/lightbox nodes: ${JSON.stringify(toastStacking)}`);
+      ctx.assert.equal(toastStacking.toastIconCount, 0, 'Toast card must render zero status icons');
+      ctx.assert.ok(toastStacking.vpBottom <= toastStacking.vh && toastStacking.vpTop > toastStacking.vh * 0.5, `Expected bottom-centered toast viewport, got top=${toastStacking.vpTop} bottom=${toastStacking.vpBottom} vh=${toastStacking.vh}`);
       ctx.assert.ok(
         toastStacking.toastViewportZ !== null &&
           toastStacking.lightboxOverlayZ !== null &&
           toastStacking.toastViewportZ > toastStacking.lightboxOverlayZ,
-        `.toast-viewport z-index (${toastStacking.toastViewportZRaw}) must exceed .lightbox-overlay z-index (${toastStacking.lightboxOverlayZRaw})`,
+        `.toast-viewport-bottom z-index (${toastStacking.toastViewportZRaw}) must exceed .lightbox-overlay z-index (${toastStacking.lightboxOverlayZRaw})`,
       );
       ctx.assert.equal(
         toastStacking.visibleAboveOverlay,
@@ -2213,8 +2627,8 @@ export const SCENARIOS = [
       await ctx.pressKey('1', 'Digit1', 2, 49);
       await new Promise((r) => setTimeout(r, 150));
 
-      // 3. Ctrl+/ -> ShortcutsHelpModal verifying single source of truth entries
-      await ctx.pressKey('/', 'Slash', 2, 191);
+      // 3. Ctrl+Shift+? -> ShortcutsHelpModal verifying single source of truth entries
+      await ctx.pressKey('?', 'Slash', 10, 191);
       const helpContent = await ctx.waitFor(
         `(() => {
           const modal = document.querySelector('.modal-card');
@@ -2222,13 +2636,13 @@ export const SCENARIOS = [
           const txt = modal.textContent || '';
           return txt.includes('快捷键指南') ? txt : null;
         })()`,
-        { label: 'ShortcutsHelpModal opened via Ctrl+/' },
+        { label: 'ShortcutsHelpModal opened via Ctrl+Shift+?' },
       );
       ctx.assert.ok(
         helpContent.includes('Ctrl+1..9') || helpContent.includes('⌘1..9'),
         'ShortcutsHelpModal missing Ctrl+1..9 / ⌘1..9',
       );
-      ctx.assert.ok(helpContent.includes('Shift + Enter'), 'ShortcutsHelpModal missing Shift + Enter');
+      ctx.assert.ok(helpContent.includes('Shift+Enter'), 'ShortcutsHelpModal missing Shift+Enter');
       await ctx.pressKey('Escape', 'Escape', 0, 27);
       await ctx.waitFor('!document.querySelector(".modal-card")', {
         label: 'ShortcutsHelpModal closed via Escape',
@@ -2280,6 +2694,990 @@ export const SCENARIOS = [
       }
       ctx.assertZeroErrors('viewport-responsive-matrix');
       return { matrix };
+    },
+  },
+  {
+    id: 'v6-ux-fixes',
+    title: 'Single-pane default, composer 1:1 minimalism, header mode menu toast & workspace picker',
+    suites: ['full'],
+    status: 'active',
+    async run(ctx) {
+      await ensureRichWorkspaceSeeded(ctx);
+      await ctx.setViewport(1280, 720);
+      await applyThemeAndVerify(ctx, 'light');
+
+      // Reload fresh so initial layout defaults are verified without prior scenario side-effects.
+      await ctx.evaluate('window.__verifyBeforeReload = true');
+      await ctx.cdp.send('Page.reload', { ignoreCache: false }, ctx.sessionId);
+      await ctx.waitFor(
+        `!window.__verifyBeforeReload && document.readyState === 'complete' && Boolean(document.querySelector('.capy-captain-row')) && Boolean(document.querySelector('footer.capy-sidebar-footer .capy-sidebar-user-btn')) && Boolean(document.querySelector('.capy-main-card .composer-model-unified-btn')) && document.querySelectorAll('.composer-toolbar button, .capy-home-toolbar button').length > 0`,
+        {
+          label: 'fresh reload main card, sidebar footer and unified model picker ready',
+        },
+      );
+      await applyThemeAndVerify(ctx, 'light');
+
+      // 1. Verify single-pane default and abolished legacy split/composer-mode elements
+      const checkMinimalComposer = () => `(() => {
+          const toolbarBtns = Array.from(
+            document.querySelectorAll('.composer-toolbar button, .capy-home-toolbar button'),
+          ).filter((b) => !b.closest('.composer-send-group') && !b.classList.contains('capy-home-send-btn'));
+          const modelBtn = document.querySelector('.composer-model-unified-btn');
+          const placeholder = document.querySelector('.composer-input-wrap .composer-placeholder');
+          return {
+            hasSideCard: Boolean(document.querySelector('.capy-side-card')),
+            hasBridge: Boolean(document.querySelector('.bridge-panel')),
+            hasLegacySplitCrew: Boolean(document.querySelector('.capy-split-crew-card')),
+            hasDrawerBackdrop: Boolean(document.querySelector('.capy-drawer-backdrop')),
+            composerModeBtnCount: document.querySelectorAll('.composer-mode-btn').length,
+            leftToolbarBtnCount: toolbarBtns.length,
+            hasPlusBtn: Boolean(document.querySelector('.composer-plus-btn')),
+            hasModelBtn: Boolean(modelBtn),
+            modelLabel: (modelBtn?.textContent || '').replace(/\\s+/g, ' ').trim(),
+            placeholderText: (placeholder?.textContent || '').trim(),
+          };
+        })()`;
+
+      const initialPaneState = await ctx.evaluate(checkMinimalComposer());
+      ctx.assert.equal(initialPaneState.hasSideCard, false, 'Expected no right side card open on initial load');
+      ctx.assert.equal(initialPaneState.hasBridge, false, 'Expected no bridge panel open on initial load');
+      ctx.assert.equal(initialPaneState.hasLegacySplitCrew, false, 'Legacy .capy-split-crew-card must not exist');
+      ctx.assert.equal(initialPaneState.hasDrawerBackdrop, false, 'Expected no drawer backdrop on initial load');
+      ctx.assert.equal(initialPaneState.composerModeBtnCount, 0, '.composer-mode-btn must be removed from composer toolbar');
+      ctx.assert.equal(initialPaneState.leftToolbarBtnCount, 2, `Expected ONLY + and Model buttons in left composer toolbar, got ${initialPaneState.leftToolbarBtnCount}`);
+      ctx.assert.equal(initialPaneState.hasPlusBtn && initialPaneState.hasModelBtn, true, 'Missing + or model button in composer toolbar');
+      ctx.assert.equal(/\)\s*Neon\b/i.test(initialPaneState.modelLabel) || /\bNeon\s+Neon\b/i.test(initialPaneState.modelLabel), false, `Duplicate Neon in model label: "${initialPaneState.modelLabel}"`);
+      ctx.assert.ok(initialPaneState.placeholderText.includes('问点什么'), `Expected Capy placeholder "问点什么", got "${initialPaneState.placeholderText}"`);
+
+      // Clicking a crew row must open in main pane rather than popping open a right split pane; then open 核心架构师 ChatPane
+      const hasCrewRow = await ctx.evaluate('Boolean(document.querySelector(".capy-crew-row"))');
+      if (hasCrewRow) {
+        await ctx.clickSelector('.capy-crew-row', 'select sidebar crew row');
+        await new Promise((r) => setTimeout(r, 150));
+        const hasSplitAfterCrewClick = await ctx.evaluate('Boolean(document.querySelector(".capy-side-card"))');
+        ctx.assert.equal(hasSplitAfterCrewClick, false, 'Clicking crew row must not auto-open right split pane');
+      }
+      await ctx.clickByText('.capy-captain-row', '核心架构师', 'open 核心架构师 main view');
+      await ctx.waitFor('Boolean(document.querySelector(".composer-card .composer-toolbar .composer-model-unified-btn"))', {
+        label: 'captain ChatPane composer toolbar ready',
+      });
+      const chatPaneState = await ctx.evaluate(checkMinimalComposer());
+      ctx.assert.equal(chatPaneState.composerModeBtnCount, 0, '.composer-mode-btn must be removed from ChatPane composer');
+      ctx.assert.equal(chatPaneState.leftToolbarBtnCount, 2, `Expected ONLY + and Model buttons in ChatPane composer toolbar, got ${chatPaneState.leftToolbarBtnCount}`);
+      ctx.assert.equal(/\)\s*Neon\b/i.test(chatPaneState.modelLabel) || /\bNeon\s+Neon\b/i.test(chatPaneState.modelLabel), false, `Duplicate Neon in ChatPane model label: "${chatPaneState.modelLabel}"`);
+      ctx.assert.ok(chatPaneState.placeholderText.includes('问点什么'), `Expected ChatPane placeholder "问点什么", got "${chatPaneState.placeholderText}"`);
+
+      // 2. Verify permission mode switch via pane header ··· menu -> triggers clean top-right Toast
+      await ctx.evaluate('document.querySelectorAll(".toast-card button[aria-label=\\"关闭通知\\"]").forEach((b) => b.click())');
+      await ctx.clickSelector('.capy-main-card button[aria-label="更多操作"]', 'open pane header more menu');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-header-menu [role=\\"menuitemradio\\"]"))', {
+        label: 'header menu with permission mode radio items open',
+      });
+      await ctx.clickByText('.capy-header-menu [role="menuitemradio"]', '全自动', 'switch mode to auto via header menu');
+
+      const toastCheck = await ctx.waitFor(
+        `(() => {
+          const vp = document.querySelector('.toast-viewport-bottom');
+          const card = document.querySelector('.toast-card');
+          if (!vp || !card) return null;
+          const vpR = vp.getBoundingClientRect();
+          const style = window.getComputedStyle(card);
+          return {
+            vpTop: Math.round(vpR.top),
+            vpBottom: Math.round(vpR.bottom),
+            vh: window.innerHeight,
+            toastIconCount: card.querySelectorAll('.toast-icon').length,
+            borderLeftWidth: style.borderLeftWidth,
+            borderTopWidth: style.borderTopWidth,
+          };
+        })()`,
+        { label: 'bottom-center clean toast verification' },
+      );
+      ctx.assert.equal(toastCheck.toastIconCount, 0, 'Toast card must render zero status icons');
+      ctx.assert.ok(toastCheck.vpBottom <= toastCheck.vh && toastCheck.vpTop > toastCheck.vh * 0.5, `Expected bottom-center .toast-viewport-bottom, got top=${toastCheck.vpTop} bottom=${toastCheck.vpBottom} vh=${toastCheck.vh}`);
+      ctx.assert.equal(toastCheck.borderLeftWidth, toastCheck.borderTopWidth, `Expected uniform toast border, got left=${toastCheck.borderLeftWidth} top=${toastCheck.borderTopWidth}`);
+      await ctx.evaluate('document.querySelectorAll(".toast-card button[aria-label=\\"关闭通知\\"]").forEach((b) => b.click())');
+
+      // 2b. Dual-pane 320px + 288px ModelEffortPopover verification
+      await ctx.clickSelector('.composer-model-unified-btn', 'open dual-pane ModelEffortPopover');
+      const modelPickerInfo = await ctx.waitFor(
+        `(() => {
+          const pop = document.querySelector('.capy-model-popover');
+          const flyout = pop?.querySelector('.capy-model-detail-flyout');
+          const search = pop?.querySelector('input[placeholder="Search models"]');
+          const groupToggle = pop?.querySelector('.capy-model-sort-btn[aria-label="分组方式"]');
+          const listbox = pop?.querySelector('[role="listbox"]');
+          if (!pop || !flyout || !search || !groupToggle || !listbox) return null;
+          const popR = pop.getBoundingClientRect();
+          const flyR = flyout.getBoundingClientRect();
+          const popWidth = Math.round(popR.width);
+          const flyoutWidth = Math.round(flyR.width);
+          if (popWidth < 319 || flyoutWidth < 287) return null;
+          const slider = flyout.querySelector('[role="slider"]');
+          const options = listbox.querySelectorAll('[role="option"]');
+          return {
+            popWidth,
+            flyoutWidth,
+            hasSlider: Boolean(slider),
+            optionCount: options.length,
+            groupLabel: (groupToggle.textContent || '').trim(),
+          };
+        })()`,
+        { label: 'dual-pane ModelEffortPopover mounted with 320px list + 288px flyout' },
+      );
+      ctx.assert.ok(modelPickerInfo.popWidth >= 316 && modelPickerInfo.popWidth <= 324, `Expected 320px .capy-model-popover, got ${modelPickerInfo.popWidth}px`);
+      ctx.assert.ok(modelPickerInfo.flyoutWidth >= 284 && modelPickerInfo.flyoutWidth <= 292, `Expected 288px .capy-model-detail-flyout, got ${modelPickerInfo.flyoutWidth}px`);
+      ctx.assert.equal(modelPickerInfo.hasSlider, true, 'Expected role="slider" reasoning effort control in detail flyout');
+      ctx.assert.ok(modelPickerInfo.optionCount >= 3, `Expected >=3 model options in listbox, got ${modelPickerInfo.optionCount}`);
+      await ctx.clickSelector('.capy-model-sort-btn[aria-label="分组方式"]', 'toggle model sort grouping mode');
+      await ctx.clickSelector('.capy-model-sort-btn[aria-label="分组方式"]', 'restore model grouping mode');
+      await ctx.captureScreenshot('full-model-picker-1280x720.png', '双栏 320px+288px 模型与推理强度选择器 1280×720');
+      await ctx.pressKey('Escape', 'Escape', 0, 27);
+      await ctx.waitFor('!document.querySelector(".capy-model-popover")', {
+        label: 'ModelEffortPopover closed via Escape',
+      });
+
+      // Restore accept-edits via header ··· menu
+      await ctx.clickSelector('.capy-main-card button[aria-label="更多操作"]', 'reopen header menu to restore mode');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-header-menu [role=\\"menuitemradio\\"]"))', {
+        label: 'header menu reopened',
+      });
+      await ctx.clickByText('.capy-header-menu [role="menuitemradio"]', '自动允许编辑', 'restore accept-edits');
+      await ctx.waitFor(
+        `!document.querySelector('.capy-header-menu')`,
+        { label: 'header menu closed after restoring mode' },
+      );
+      await ctx.evaluate('document.querySelectorAll(".toast-card button[aria-label=\\"关闭通知\\"]").forEach((b) => b.click())');
+
+      // 3. Verify WorkspacePickerPopover from .composer-env-link
+      await ctx.clickSelector('button.composer-env-link', 'open workspace picker popover');
+      const wsPopInfo = await ctx.waitFor(
+        `(() => {
+          const pop = document.querySelector('.ws-picker-popover[role="dialog"]');
+          const input = pop?.querySelector('.ws-picker-input');
+          const browse = pop?.querySelector('.ws-picker-browse-btn');
+          if (!pop || !input || !browse) return null;
+          const r = pop.getBoundingClientRect();
+          return {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            vw: window.innerWidth,
+            vh: window.innerHeight,
+          };
+        })()`,
+        { label: 'workspace picker popover visible with input and browse button' },
+      );
+      ctx.assert.ok(
+        wsPopInfo.left >= 0 && wsPopInfo.right <= wsPopInfo.vw && wsPopInfo.top >= 0 && wsPopInfo.bottom <= wsPopInfo.vh,
+        `Workspace picker popover clipped outside viewport: ${JSON.stringify(wsPopInfo)}`,
+      );
+      await ctx.pressKey('Escape', 'Escape', 0, 27);
+      await ctx.waitFor('!document.querySelector(".ws-picker-popover")', {
+        label: 'workspace picker popover closed via Escape',
+      });
+
+      ctx.assertZeroErrors('v6-ux-fixes');
+      return { initialPaneState, toastCheck, wsPopInfo };
+    },
+  },
+  {
+    id: 'v7-capy-polish',
+    title: 'Capy 1:1 parity: 224px window tab, 900x760 tiled split, neutral file links, zero-height hover rail, minimap & zero backdrop-filter',
+    suites: ['full'],
+    status: 'active',
+    async run(ctx) {
+      await ensureRichWorkspaceSeeded(ctx);
+      if (typeof ctx.restartServerWithSeed === 'function' && ctx.state.seededCaptainId) {
+        const cap1Id = ctx.state.seededCaptainId;
+        const looseListMarkdown = [
+          '核心目录与构建验证摘要如下：',
+          '',
+          '1. **目录结构与核心模块**：',
+          '',
+          '   - 梳理仓库顶层目录与核心模块职责边界，查阅 [README.md](file:///C:/AI/agy-captain/README.md) 与 [Capy Spec](https://example.com)。',
+          '',
+          '2. **仓库与开发现状**：',
+          '',
+          '   - 检查工作区状态、行内 `inline-code` 高度与近期提交重点。',
+          '',
+          '3. **构建、测试与验收体系**：',
+          '',
+          '   - 汇总日常构建、单元测试、打包与 CDP 实机验收流程。',
+          '',
+          '接下来要深入查看哪个模块或运行实机验收？',
+        ].join('\n');
+
+        await ctx.restartServerWithSeed(async (dataDir) => {
+          const statePath = path.join(dataDir, 'state.json');
+          const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+          const jsonlPath = path.join(dataDir, 'sessions', `${cap1Id}.jsonl`);
+          const now = new Date().toISOString();
+          let nextSeq = (st.latestSeq || 0) + 1;
+          const extraEvents = [
+            {
+              seq: nextSeq++,
+              id: 'evt_v7_user_01',
+              jamId: cap1Id,
+              ts: now,
+              type: 'user',
+              payload: { text: '请派发调研船员并给出分步结构化摘要。' },
+            },
+            {
+              seq: nextSeq++,
+              id: 'evt_v7_asst_01',
+              jamId: cap1Id,
+              ts: now,
+              type: 'assistant',
+              payload: {
+                turnId: 'turn_v7_01',
+                model: 'gemini-4-neon-high',
+                durationMs: 920,
+                blocks: [
+                  {
+                    type: 'tool_use',
+                    toolCallId: 'tc_v7_dispatch',
+                    toolName: 'mcp_captain_dispatch_crew',
+                    args: { role: 'explorer', title: '调研内核模块' },
+                    state: 'DONE',
+                    durationMs: 120,
+                    output: 'CREW-1 已派发',
+                  },
+                  {
+                    type: 'tool_use',
+                    toolCallId: 'tc_v7_task',
+                    toolName: 'mcp_captain_task_create',
+                    args: { title: '梳理仓库目录' },
+                    state: 'DONE',
+                    durationMs: 85,
+                    output: 'TSK-2 已创建',
+                  },
+                  { type: 'text', text: looseListMarkdown },
+                ],
+              },
+            },
+          ];
+          fs.appendFileSync(
+            jsonlPath,
+            extraEvents.map((e) => JSON.stringify(e)).join('\n') + '\n',
+            'utf8',
+          );
+          st.latestSeq = nextSeq - 1;
+          fs.writeFileSync(statePath, JSON.stringify(st, null, 2), 'utf8');
+        });
+      }
+
+      await ctx.setViewport(1280, 720);
+      await ctx.cdp.send('Page.navigate', { url: ctx.endpoint.url }, ctx.sessionId);
+      await ctx.waitFor(
+        `Boolean(document.querySelector('.capy-captain-row') && document.body.textContent.includes('核心架构师'))`,
+        { label: 'v7 seeded captain ready' },
+      );
+      await applyThemeAndVerify(ctx, 'light');
+      await ctx.clickByText('.capy-captain-row', '核心架构师', 'open 核心架构师 transcript');
+      await ctx.waitFor('Boolean(document.querySelector(".msg-rail-host .capy-msg-rail"))', {
+        label: 'transcript rendered with zero-height hover message rail',
+      });
+      await ctx.evaluate(
+        `(() => {
+          const scroller = document.querySelector('.transcript-scroll');
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        })()`,
+      );
+      await ctx.waitFor(
+        `document.body.textContent.includes('构建、测试与验收体系') && Boolean(document.querySelector('.md-file-link'))`,
+        { label: 'loose ordered list & neutral .md-file-link visible in viewport' },
+      );
+
+      // 1. Verify full 224px single WindowTab & flex: 1 track
+      const winTabMetrics = await ctx.evaluate(`(() => {
+        const tabsWrap = document.querySelector('.capy-win-tabs');
+        const singleTab = document.querySelector('.capy-win-tab:not(.is-pinned)');
+        const trackTabs = document.querySelectorAll('.capy-win-tab');
+        if (!tabsWrap || !singleTab) return null;
+        const wrapCs = getComputedStyle(tabsWrap);
+        const tabRect = singleTab.getBoundingClientRect();
+        return {
+          tabCount: trackTabs.length,
+          flexGrow: wrapCs.flexGrow,
+          width: Math.round(tabRect.width),
+          height: Math.round(tabRect.height),
+        };
+      })()`);
+      ctx.assert.ok(winTabMetrics, 'WindowTabBar elements missing');
+      ctx.assert.equal(winTabMetrics.flexGrow, '1', `Expected .capy-win-tabs flexGrow="1", got "${winTabMetrics.flexGrow}"`);
+      if (winTabMetrics.tabCount === 1) {
+        ctx.assert.ok(
+          winTabMetrics.width >= 220 && winTabMetrics.width <= 228,
+          `Expected active single .capy-win-tab width ~224px, got ${winTabMetrics.width}px`,
+        );
+      }
+      ctx.assert.equal(winTabMetrics.height, 28, `Expected .capy-win-tab height 28px, got ${winTabMetrics.height}px`);
+
+      // 2. Expand steps and verify Chinese tool labels, <8 step search hidden, <6 minimap hidden,
+      //    zero .capy-msg-actions-row, zero-height unhovered .capy-msg-rail, neutral .md-file-link, tight .md-body
+      await ctx.clickSelector('.capy-activity-trigger:not(:disabled)', 'expand 2 tool steps');
+      const stepLabels = await ctx.waitFor(
+        `(() => {
+          const titles = Array.from(document.querySelectorAll('.capy-step-title')).map((el) => (el.textContent || '').trim());
+          return titles.length >= 2 ? titles : null;
+        })()`,
+        { label: 'localized tool step headers visible' },
+      );
+      for (const title of stepLabels) {
+        ctx.assert.ok(!title.includes('mcp_captain_'), `Raw internal tool name leaked: ${title}`);
+      }
+      ctx.assert.ok(
+        stepLabels.some((t) => t.includes('派发船员')) && stepLabels.some((t) => t.includes('创建任务')),
+        `Expected Chinese tool labels for dispatch_crew and task_create, got: ${JSON.stringify(stepLabels)}`,
+      );
+
+      await new Promise((r) => setTimeout(r, 180));
+      await ctx.evaluate(`(() => {
+        const scroller = document.querySelector('.transcript-scroll');
+        if (scroller) {
+          scroller.scrollTop = scroller.scrollHeight;
+          scroller.dispatchEvent(new Event('scroll'));
+        }
+      })()`);
+      await new Promise((r) => setTimeout(r, 140));
+      await ctx.evaluate(`(() => {
+        const scroller = document.querySelector('.transcript-scroll');
+        if (scroller) {
+          scroller.scrollTop = scroller.scrollHeight;
+          scroller.dispatchEvent(new Event('scroll'));
+        }
+      })()`);
+      await ctx.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+
+      // 2b. Verify 896px alignment, $cost pill, 0 diff button & grounded .composer-shell (footer outside below)
+      const alignAndFooter = await ctx.evaluate(`(() => {
+        const tCol = document.querySelector('.transcript-col');
+        const cInner = document.querySelector('.composer-inner');
+        const shell = document.querySelector('.composer-shell');
+        const footer = document.querySelector('.composer-area .composer-meta-footer');
+        const costBtn = document.querySelector('.capy-main-card .capy-header-cost-btn');
+        const diffBtns = document.querySelectorAll('.capy-diff-toggle-btn').length;
+        if (!tCol || !cInner || !shell || !footer || !costBtn) return null;
+        const shellR = shell.getBoundingClientRect();
+        const footerR = footer.getBoundingClientRect();
+        return {
+          transcriptMaxW: getComputedStyle(tCol).maxWidth,
+          composerMaxW: getComputedStyle(cInner).maxWidth,
+          footerOutsideShell: !shell.contains(footer) && footerR.top >= shellR.bottom - 2,
+          costText: (costBtn.textContent || '').trim(),
+          diffBtns,
+        };
+      })()`);
+      ctx.assert.ok(alignAndFooter, 'Missing 896px alignment or header cost pill nodes');
+      ctx.assert.equal(alignAndFooter.transcriptMaxW, '896px', `Expected .transcript-col max-width 896px, got ${alignAndFooter.transcriptMaxW}`);
+      ctx.assert.equal(alignAndFooter.composerMaxW, '896px', `Expected .composer-inner max-width 896px, got ${alignAndFooter.composerMaxW}`);
+      ctx.assert.equal(alignAndFooter.footerOutsideShell, true, `Expected .composer-meta-footer outside below .composer-shell: ${JSON.stringify(alignAndFooter)}`);
+      ctx.assert.ok(alignAndFooter.costText.startsWith('$'), `Expected $0.00 cost pill in header, got "${alignAndFooter.costText}"`);
+      ctx.assert.equal(alignAndFooter.diffBtns, 0, 'Deprecated .capy-diff-toggle-btn must be removed from main header');
+
+      // Attach a small test image in ChatPane to assert .composer-shell.is-grounded while .composer-meta-footer stays outside below
+      await ctx.evaluate(`(async () => {
+        const input = document.querySelector('.composer-card input[type="file"]');
+        if (!input) throw new Error('Missing ChatPane file input');
+        const canvas = document.createElement('canvas');
+        canvas.width = 40;
+        canvas.height = 40;
+        const g = canvas.getContext('2d');
+        g.fillStyle = '#3b5bdb';
+        g.fillRect(0, 0, 40, 40);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        const file = new File([blob], 'ground-check.png', { type: 'image/png' });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      const groundedState = await ctx.waitFor(
+        `(() => {
+          const shell = document.querySelector('.composer-shell.is-grounded');
+          const chip = shell?.querySelector('.composer-attach-chip');
+          const footer = document.querySelector('.composer-area .composer-meta-footer');
+          if (!shell || !chip || !footer) return null;
+          const sr = shell.getBoundingClientRect();
+          const fr = footer.getBoundingClientRect();
+          return { grounded: true, footerOutside: !shell.contains(footer) && fr.top >= sr.bottom - 2 };
+        })()`,
+        { label: '.composer-shell.is-grounded activates above external footer' },
+      );
+      ctx.assert.equal(groundedState.footerOutside, true, 'Footer must stay outside below .composer-shell.is-grounded');
+      await ctx.clickSelector('.composer-card .composer-attach-remove', 'remove ground-check attachment');
+      await ctx.waitFor('!document.querySelector(".composer-card .composer-attach-chip")', {
+        label: 'ground-check attachment removed',
+      });
+
+      const chatMetrics = await ctx.evaluate(
+        `(() => {
+          const hasStepSearch = Boolean(document.querySelector('.capy-exec-search-input'));
+          const hasMinimap = Boolean(document.querySelector('.chat-minimap'));
+          const legacyActionsRows = document.querySelectorAll('.capy-msg-actions-row').length;
+          const scroller = document.querySelector('.transcript-scroll');
+          const sr = scroller ? scroller.getBoundingClientRect() : { top: 85, bottom: 560, left: 260, right: 1200 };
+
+          const railChecks = [];
+          let targetHostRect = null;
+          for (const host of document.querySelectorAll('.msg-rail-host')) {
+            const rail = host.querySelector('.capy-msg-rail');
+            const track = host.querySelector('.capy-msg-rail-track');
+            const body = host.querySelector('.md-body, .user-capsule');
+            if (!rail || !track || !body) continue;
+            const hr = host.getBoundingClientRect();
+            const br = body.getBoundingClientRect();
+            const rr = rail.getBoundingClientRect();
+            const hCs = getComputedStyle(host);
+            const tCs = getComputedStyle(track);
+            const rCs = getComputedStyle(rail);
+            const hostPadBottom = Number.parseFloat(hCs.paddingBottom) || 0;
+            if (br.width > 0 && br.height > 0) {
+              railChecks.push({
+                trackPosition: tCs.position,
+                unhoveredOpacity: rCs.opacity,
+                railHeight: Math.round(rr.height),
+                extraBottomPx: Math.round(hr.bottom - br.bottom - hostPadBottom),
+              });
+              if ((body.textContent || '').includes('构建、测试与验收体系')) {
+                const visTop = Math.max(sr.top + 8, br.top + 8);
+                const visBottom = Math.min(sr.bottom - 8, br.bottom - 8);
+                targetHostRect = {
+                  x: Math.round(br.left + Math.min(120, br.width / 2)),
+                  y: Math.round((visTop + visBottom) / 2),
+                };
+              }
+            }
+          }
+
+          const proses = Array.from(document.querySelectorAll('.md-body'));
+          const targetProse = proses.find((p) => (p.textContent || '').includes('构建、测试与验收体系'));
+          const olNumbers = [];
+          let proseFontSize = '';
+          let pMarginBottom = '';
+          let lastChildMarginBottom = '';
+          let listItemPMarginBottom = '';
+          let nestedUlMarginTop = '';
+          if (targetProse) {
+            proseFontSize = getComputedStyle(targetProse).fontSize;
+            const firstP = targetProse.querySelector(':scope > p');
+            if (firstP) pMarginBottom = getComputedStyle(firstP).marginBottom;
+            const lastChild = targetProse.querySelector(':scope > :last-child');
+            if (lastChild) lastChildMarginBottom = getComputedStyle(lastChild).marginBottom;
+            const liP = targetProse.querySelector('li > p');
+            if (liP) listItemPMarginBottom = getComputedStyle(liP).marginBottom;
+            const nestedUl = targetProse.querySelector('li > ul, li > ol');
+            if (nestedUl) nestedUlMarginTop = getComputedStyle(nestedUl).marginTop;
+            const topOls = Array.from(targetProse.querySelectorAll('ol')).filter(
+              (el) => !el.parentElement?.closest('ol, ul'),
+            );
+            for (const ol of topOls) {
+              let start = Number(ol.getAttribute('start') || '1');
+              for (const li of ol.querySelectorAll(':scope > li')) {
+                olNumbers.push(start++);
+              }
+            }
+          }
+
+          const fileLink = document.querySelector('.md-file-link');
+          const fileLinkCs = fileLink ? getComputedStyle(fileLink) : null;
+          const backdropFilters = [];
+          for (const el of document.querySelectorAll('*')) {
+            const cs = getComputedStyle(el);
+            const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+            if (bf && bf !== 'none') {
+              backdropFilters.push({ tag: el.tagName, cls: String(el.className || ''), bf });
+              if (backdropFilters.length >= 5) break;
+            }
+          }
+
+          return {
+            hasStepSearch,
+            hasMinimap,
+            legacyActionsRows,
+            railChecks,
+            targetHostRect,
+            olNumbers,
+            proseFontSize,
+            pMarginBottom,
+            lastChildMarginBottom,
+            listItemPMarginBottom,
+            nestedUlMarginTop,
+            fileLink: fileLinkCs
+              ? {
+                  display: fileLinkCs.display,
+                  backgroundColor: fileLinkCs.backgroundColor,
+                  color: fileLinkCs.color,
+                }
+              : null,
+            backdropFilters,
+          };
+        })()`,
+      );
+      ctx.assert.equal(chatMetrics.hasStepSearch, false, 'Step search input must be hidden for < 8 steps');
+      ctx.assert.equal(chatMetrics.hasMinimap, true, 'Chat minimap must render when minimapEntries.length > 0');
+      ctx.assert.equal(chatMetrics.legacyActionsRows, 0, 'Legacy static .capy-msg-actions-row must be abolished');
+      ctx.assert.ok(chatMetrics.railChecks.length >= 2, `Expected >=2 .msg-rail-host items, got ${chatMetrics.railChecks.length}`);
+      for (const rc of chatMetrics.railChecks) {
+        ctx.assert.equal(rc.trackPosition, 'absolute', 'Message rail track must be position:absolute with zero flow height');
+        ctx.assert.equal(rc.unhoveredOpacity, '0', 'Message rail must stay opacity:0 when unhovered');
+        ctx.assert.equal(rc.railHeight, 28, `Expected Capy message rail height 28px, got ${rc.railHeight}px`);
+        ctx.assert.ok(rc.extraBottomPx <= 2, `Message rail reserved extra vertical height below message: ${rc.extraBottomPx}px`);
+      }
+      ctx.assert.deepEqual(chatMetrics.olNumbers, [1, 2, 3], `Expected continuous loose <ol> numbering [1,2,3], got ${JSON.stringify(chatMetrics.olNumbers)}`);
+      ctx.assert.equal(chatMetrics.proseFontSize, '13px', `Expected .md-body font-size 13px, got ${chatMetrics.proseFontSize}`);
+      ctx.assert.equal(chatMetrics.pMarginBottom, '9.75px', `Expected .md-body > p margin-bottom 9.75px (0.75em at 13px), got ${chatMetrics.pMarginBottom}`);
+      ctx.assert.equal(chatMetrics.lastChildMarginBottom, '0px', `Expected .md-body > :last-child margin-bottom 0px, got ${chatMetrics.lastChildMarginBottom}`);
+      if (chatMetrics.listItemPMarginBottom) {
+        ctx.assert.equal(chatMetrics.listItemPMarginBottom, '0px', `Expected .md-body li > p margin-bottom 0px, got ${chatMetrics.listItemPMarginBottom}`);
+      }
+      ctx.assert.ok(chatMetrics.fileLink, 'Expected .md-file-link rendered in transcript');
+      ctx.assert.equal(chatMetrics.fileLink.display, 'inline', `Expected .md-file-link display="inline", got "${chatMetrics.fileLink.display}"`);
+      ctx.assert.equal(chatMetrics.backdropFilters.length, 0, `Forbidden backdrop-filter detected: ${JSON.stringify(chatMetrics.backdropFilters)}`);
+
+      // Verify neutral non-blue .md-file-link color via browser computed sRGB conversion
+      const fileLinkRgb = await ctx.evaluate(`(() => {
+        const el = document.querySelector('.md-file-link');
+        if (!el) return null;
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        const probe = canvas.getContext('2d');
+        const toRgb = (cssColor) => {
+          if (!probe || !cssColor || cssColor === 'transparent' || cssColor === 'rgba(0, 0, 0, 0)') return null;
+          probe.clearRect(0, 0, 1, 1);
+          probe.fillStyle = cssColor;
+          probe.fillRect(0, 0, 1, 1);
+          const px = probe.getImageData(0, 0, 1, 1).data;
+          return px[3] === 0 ? null : [px[0], px[1], px[2]];
+        };
+        const cs = getComputedStyle(el);
+        return { bg: toRgb(cs.backgroundColor), fg: toRgb(cs.color), rawBg: cs.backgroundColor, rawFg: cs.color };
+      })()`);
+      if (fileLinkRgb?.bg) {
+        const bgSpread = Math.max(...fileLinkRgb.bg) - Math.min(...fileLinkRgb.bg);
+        ctx.assert.ok(bgSpread <= 20, `Expected neutral .md-file-link background (not bright blue pill), got ${fileLinkRgb.rawBg} -> ${JSON.stringify(fileLinkRgb.bg)}`);
+      }
+      if (fileLinkRgb?.fg) {
+        const fgSpread = Math.max(...fileLinkRgb.fg) - Math.min(...fileLinkRgb.fg);
+        ctx.assert.ok(fgSpread <= 24, `Expected neutral .md-file-link unhovered text color, got ${fileLinkRgb.rawFg} -> ${JSON.stringify(fileLinkRgb.fg)}`);
+      }
+
+      // Hover over target .msg-rail-host -> verify .capy-msg-rail reveals at opacity: 1
+      ctx.assert.ok(chatMetrics.targetHostRect, 'Target .msg-rail-host coordinates missing');
+      await ctx.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseMoved', x: chatMetrics.targetHostRect.x, y: chatMetrics.targetHostRect.y },
+        ctx.sessionId,
+      );
+      const hoveredRail = await ctx.waitFor(
+        `(() => {
+          const proses = Array.from(document.querySelectorAll('.md-body'));
+          const targetProse = proses.find((p) => (p.textContent || '').includes('构建、测试与验收体系'));
+          const host = targetProse?.closest('.msg-rail-host');
+          const rail = host?.querySelector('.capy-msg-rail');
+          if (!rail) return null;
+          const cs = getComputedStyle(rail);
+          return cs.opacity === '1' ? { opacity: cs.opacity, height: Math.round(rail.getBoundingClientRect().height) } : null;
+        })()`,
+        { label: '.capy-msg-rail visible at opacity 1 on hover' },
+      );
+      ctx.assert.equal(hoveredRail.height, 28);
+      await ctx.captureScreenshot('full-v7-chat-light-1280x720.png', '浅色对话与悬停消息操作栏 1280×720');
+      await ctx.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 8, y: 8 }, ctx.sessionId);
+
+      await applyThemeAndVerify(ctx, 'dark');
+      await ctx.captureScreenshot('full-v7-chat-dark-1280x720.png', '深色对话视图 1280×720');
+      await applyThemeAndVerify(ctx, 'light');
+
+      // 3. Minimap verification: >980px wide visible unhovered (in-view stays 8px; hovered/hinted expands to 24px + tooltip),
+      //    768..980px auto-hide until hover, <768px display:none
+      await ctx.clickByText('.capy-captain-row', '前端渲染官', 'switch to 前端渲染官 for minimap breakpoints check');
+      await ctx.waitFor(
+        `document.body.textContent.includes('验证 Minimap 与排版密度第 6 轮提问') && document.querySelectorAll('.chat-minimap .capy-minimap-tick-bar').length >= 6`,
+        {
+          label: '前端渲染官 transcript hydrated & >=6 minimap ticks mounted',
+        },
+      );
+      const minimapWide = await ctx.evaluate(`(() => {
+        const nav = document.querySelector('.chat-minimap');
+        const rail = document.querySelector('.chat-minimap-rail');
+        const activeBar = document.querySelector('.capy-minimap-tick[data-in-view="true"] .capy-minimap-tick-bar');
+        const hoverTick = document.querySelector('.capy-minimap-tick:not([data-in-view="true"])') || document.querySelector('.capy-minimap-tick');
+        const hoverBar = hoverTick?.querySelector('.capy-minimap-tick-bar');
+        if (!nav || !rail || !hoverTick || !hoverBar) return null;
+        const navCs = getComputedStyle(nav);
+        const tickR = hoverTick.getBoundingClientRect();
+        return {
+          display: navCs.display,
+          opacity: navCs.opacity,
+          pointerEvents: navCs.pointerEvents,
+          activeBarWidth: activeBar ? Math.round(activeBar.getBoundingClientRect().width) : null,
+          hoverBarWidthBefore: Math.round(hoverBar.getBoundingClientRect().width),
+          hoverX: Math.round(tickR.left + Math.max(4, tickR.width / 2)),
+          hoverY: Math.round(tickR.top + tickR.height / 2),
+        };
+      })()`);
+      ctx.assert.ok(minimapWide, 'Minimap nodes missing on wide viewport');
+      ctx.assert.notEqual(minimapWide.display, 'none', 'Minimap should render at 1280px');
+      ctx.assert.equal(minimapWide.opacity, '1', 'Wide (>980px) minimap must stay visible unhovered at opacity:1');
+      ctx.assert.equal(minimapWide.pointerEvents, 'none', 'Minimap outer container must be pointer-events:none');
+      if (minimapWide.activeBarWidth !== null) {
+        ctx.assert.ok(minimapWide.activeBarWidth <= 11, `[data-in-view="true"] tick must stay ~8px unhinted, got ${minimapWide.activeBarWidth}px`);
+      }
+
+      await ctx.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseMoved', x: minimapWide.hoverX, y: minimapWide.hoverY },
+        ctx.sessionId,
+      );
+      const minimapHovered = await ctx.waitFor(
+        `(() => {
+          const hinted = document.querySelector('.capy-minimap-tick[data-hinted="true"]');
+          const bar = hinted?.querySelector('.capy-minimap-tick-bar');
+          const tip = document.querySelector('.capy-minimap-tooltip');
+          if (!hinted || !bar || !tip) return null;
+          const barWidth = Math.round(bar.getBoundingClientRect().width);
+          return barWidth >= 20 ? { barWidth, tipText: (tip.textContent || '').trim() } : null;
+        })()`,
+        { label: 'hovered minimap tick gets data-hinted="true", 24px bar & tooltip' },
+      );
+      ctx.assert.ok(minimapHovered.barWidth >= 20, `Expected hinted minimap tick ~24px, got ${minimapHovered.barWidth}px`);
+      await ctx.captureScreenshot('full-minimap-hover-1280x720.png', '悬停微缩刻度条 data-hinted=true 展开 24px 与提示浮窗 1280×720');
+      await ctx.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 8, y: 8 }, ctx.sessionId);
+
+      // Medium breakpoint (1100x720 -> .pane-body ~848px in 768..980px): opacity:0 unhovered -> opacity:1 on hover
+      await ctx.setViewport(1100, 720);
+      const minimapMedUnhovered = await ctx.waitFor(
+        `(() => {
+          const nav = document.querySelector('.chat-minimap');
+          const rail = document.querySelector('.chat-minimap-rail');
+          if (!nav || !rail) return null;
+          const op = getComputedStyle(nav).opacity;
+          const rr = rail.getBoundingClientRect();
+          return op === '0' ? { opacity: op, hoverX: Math.round(rr.left + rr.width / 2), hoverY: Math.round(rr.top + rr.height / 2) } : null;
+        })()`,
+        { label: '768..980px minimap hides at opacity:0 when unhovered' },
+      );
+      await ctx.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseMoved', x: minimapMedUnhovered.hoverX, y: minimapMedUnhovered.hoverY },
+        ctx.sessionId,
+      );
+      await ctx.waitFor(
+        `getComputedStyle(document.querySelector('.chat-minimap')).opacity === '1'`,
+        { label: '768..980px minimap reveals at opacity:1 on hover' },
+      );
+      await ctx.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 8, y: 8 }, ctx.sessionId);
+
+      // Narrow breakpoint (620x760 -> <768px): display:none
+      await ctx.setViewport(620, 760);
+      const minimapNarrowDisplay = await ctx.waitFor(
+        `(() => {
+          const nav = document.querySelector('.chat-minimap');
+          return nav ? getComputedStyle(nav).display : 'missing';
+        })()`,
+        { label: 'chat-minimap display:none at <768px' },
+      );
+      ctx.assert.equal(minimapNarrowDisplay, 'none', `Expected .chat-minimap display:none at 620x760, got "${minimapNarrowDisplay}"`);
+      await ctx.setViewport(1280, 720);
+
+      // 4. Mandatory Half-Screen (900x760) Side-by-Side Tiled Split Test + Overview Sections & Crew Tab
+      await ctx.clickByText('.capy-captain-row', '核心架构师', 'return to 核心架构师 for 900x760 split');
+      await ctx.setViewport(900, 760);
+      const toggleBeforeOpen = await ctx.waitFor(
+        `(() => {
+          const btn = document.querySelector('button.capy-bridge-toggle[aria-label="展开右侧面板"]');
+          if (!btn) return null;
+          return {
+            overlayDots: btn.querySelectorAll('.dot-grid, .capy-bridge-crew-dot, .capy-bridge-alert-dot').length,
+          };
+        })()`,
+        { label: 'right panel collapsed toggle button without overlay dots' },
+      );
+      ctx.assert.equal(toggleBeforeOpen.overlayDots, 0, 'Right panel toggle button must not overlay status dots');
+
+      await ctx.clickSelector('button[aria-label="展开右侧面板"]', 'open right panel at 900x760 half-screen');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-side-card.bridge-panel .capy-side-header"))', {
+        label: 'unified right panel open with 44px header at 900x760',
+      });
+
+      const splitMetrics = await ctx.evaluate(`(() => {
+        const main = document.querySelector('.capy-main-card');
+        const side = document.querySelector('.capy-side-card.bridge-panel');
+        const mainHeader = main?.querySelector('.capy-card-header');
+        const sideHeader = side?.querySelector('.capy-side-header');
+        const sideTabs = Array.from(document.querySelectorAll('.capy-side-header [role="tablist"] [role="tab"]')).map((el) =>
+          (el.textContent || '').trim(),
+        );
+        const overviewSectionTitles = Array.from(side?.querySelectorAll('.capy-rp-section-title') || []).map((el) =>
+          (el.textContent || '').trim(),
+        );
+        const sectionHeadExtraBtns = Array.from(side?.querySelectorAll('.capy-rp-section-head button') || []).filter(
+          (b) => !b.classList.contains('capy-rp-section-bar') && !b.classList.contains('capy-rp-drive-open-btn'),
+        ).length;
+        const driveThumbSheets = side?.querySelectorAll('.capy-drive-thumb-sheet').length || 0;
+        const nonTransparentSectionBars = Array.from(side?.querySelectorAll('.capy-rp-section-bar') || [])
+          .filter((b) => getComputedStyle(b).backgroundColor !== 'rgba(0, 0, 0, 0)')
+          .map((b) => ({ text: (b.textContent || '').trim(), bg: getComputedStyle(b).backgroundColor }));
+        if (!main || !side || !mainHeader || !sideHeader) return null;
+        const mr = main.getBoundingClientRect();
+        const sr = side.getBoundingClientRect();
+        const mhr = mainHeader.getBoundingClientRect();
+        const shr = sideHeader.getBoundingClientRect();
+        return {
+          isDrawer: side.classList.contains('is-drawer'),
+          backdropCount: document.querySelectorAll('.capy-drawer-backdrop').length,
+          legacySplitCrewCount: document.querySelectorAll('.capy-split-crew-card').length,
+          overflowX: document.documentElement.scrollWidth - window.innerWidth,
+          mainWidth: Math.round(mr.width),
+          sideWidth: Math.round(sr.width),
+          mainRight: Math.round(mr.right),
+          sideLeft: Math.round(sr.left),
+          topDiff: Math.round(Math.abs(mr.top - sr.top)),
+          mainHeaderHeight: Math.round(mhr.height),
+          sideHeaderHeight: Math.round(shr.height),
+          sideTabs,
+          overviewSectionTitles,
+          sectionHeadExtraBtns,
+          driveThumbSheets,
+          nonTransparentSectionBars,
+          hasPlusBtn: Boolean(side.querySelector('button[aria-label="打开右侧面板标签页"]')),
+        };
+      })()`);
+      ctx.assert.ok(splitMetrics, 'Split panes missing at 900x760');
+      ctx.assert.equal(splitMetrics.isDrawer, false, '900x760 half-screen MUST NOT render right panel as .is-drawer');
+      ctx.assert.equal(splitMetrics.backdropCount, 0, '900x760 half-screen MUST NOT render .capy-drawer-backdrop over chat');
+      ctx.assert.equal(splitMetrics.legacySplitCrewCount, 0, 'Legacy .capy-split-crew-card must be absent');
+      ctx.assert.ok(splitMetrics.overflowX <= 1, `Horizontal overflow at 900x760 split: ${splitMetrics.overflowX}px`);
+      ctx.assert.ok(splitMetrics.mainWidth >= 260 && splitMetrics.sideWidth >= 260, `Expected both panes >= 260px at 900x760, got ${JSON.stringify(splitMetrics)}`);
+      ctx.assert.ok(splitMetrics.mainRight <= splitMetrics.sideLeft + 8 && splitMetrics.topDiff <= 2, `Expected side-by-side split layout at 900x760, got ${JSON.stringify(splitMetrics)}`);
+      ctx.assert.equal(splitMetrics.mainHeaderHeight, 44, `Expected left pane header 44px, got ${splitMetrics.mainHeaderHeight}px`);
+      ctx.assert.equal(splitMetrics.sideHeaderHeight, 44, `Expected right pane header 44px, got ${splitMetrics.sideHeaderHeight}px`);
+      ctx.assert.equal(splitMetrics.sideTabs.length, 1, `Expected default right panel tab [概览] only, got ${JSON.stringify(splitMetrics.sideTabs)}`);
+      ctx.assert.ok(splitMetrics.sideTabs[0].includes('概览'), `Expected default right tab to be 概览, got ${splitMetrics.sideTabs[0]}`);
+      ctx.assert.equal(splitMetrics.sectionHeadExtraBtns, 0, 'Overview section headers must not show redundant 全部/+ buttons');
+      ctx.assert.equal(
+        splitMetrics.nonTransparentSectionBars.length,
+        0,
+        `Overview .capy-rp-section-bar must have transparent resting bg (matching state-rightpanel.png), got ${JSON.stringify(splitMetrics.nonTransparentSectionBars)}`,
+      );
+      ctx.assert.ok(splitMetrics.driveThumbSheets >= 1, `Expected .capy-drive-thumb-sheet document thumbnails in Drive section, got ${splitMetrics.driveThumbSheets}`);
+      ctx.assert.equal(splitMetrics.hasPlusBtn, true, 'Missing + button in right pane header');
+      await ctx.captureScreenshot('full-halfscreen-split-900x760.png', '半屏 900×760 平铺双栏分屏 概览标签页');
+
+      // Click a crew row inside 概览 -> opens crew tab inside the SAME unified right panel .capy-side-header [role="tablist"]
+      const hasOverviewCrewRow = await ctx.evaluate(
+        `Array.from(document.querySelectorAll('.capy-side-card .capy-rp-row.is-clickable')).some((el) => (el.textContent || '').includes('OpenUI 与 Mermaid 联调船员'))`,
+      );
+      if (hasOverviewCrewRow) {
+        await ctx.clickByText('.capy-side-card .capy-rp-row.is-clickable', 'OpenUI 与 Mermaid 联调船员', 'open crew tab from right overview');
+        await ctx.waitFor(
+          `document.querySelectorAll(".capy-side-header [role=\\"tablist\\"] [role=\\"tab\\"]").length >= 2 && Boolean(document.querySelector(".capy-side-header [role=\\"tablist\\"] [role=\\"tab\\"].is-crew.active")) && Boolean(document.querySelector(".capy-side-card .composer-meta-footer"))`,
+          {
+            label: 'crew tab added and active alongside 概览 in unified right panel',
+          },
+        );
+        const crewTabSplit = await ctx.evaluate(`({
+          isDrawer: Boolean(document.querySelector('.capy-side-card.is-drawer')),
+          backdropCount: document.querySelectorAll('.capy-drawer-backdrop').length,
+          tabs: Array.from(document.querySelectorAll('.capy-side-header [role="tablist"] [role="tab"]')).map((el) => (el.textContent || '').trim()),
+          tabCodePrefixCount: document.querySelectorAll('.capy-side-header .capy-pane-tab-code').length,
+          legacyHeroOrChipsCount: document.querySelectorAll('.captain-empty-hero, .starter-chip').length,
+          sideFooterBadgeCount: document.querySelectorAll('.capy-side-card .composer-meta-footer .badge').length,
+          sideHeaderArchiveBtnCount: document.querySelectorAll('.capy-side-header button[aria-label="归档船员"]').length,
+          hasChatPane: Boolean(document.querySelector('.capy-side-card .chat-pane .composer-card')),
+          hasEnvLink: Boolean(document.querySelector('.capy-side-card .composer-meta-footer .composer-env-link')),
+        })`);
+        ctx.assert.equal(crewTabSplit.isDrawer, false, 'Opening crew tab at 900x760 must stay tiled side-by-side');
+        ctx.assert.equal(crewTabSplit.backdropCount, 0, 'Opening crew tab at 900x760 must have 0 backdrops');
+        ctx.assert.equal(crewTabSplit.tabCodePrefixCount, 0, 'Crew tab must not render redundant .capy-pane-tab-code prefix');
+        ctx.assert.equal(crewTabSplit.legacyHeroOrChipsCount, 0, 'Legacy .captain-empty-hero and .starter-chip must be removed');
+        ctx.assert.equal(crewTabSplit.sideFooterBadgeCount, 0, 'Right crew pane .composer-meta-footer must have 0 .badge elements');
+        ctx.assert.equal(crewTabSplit.sideHeaderArchiveBtnCount, 0, 'Right pane header must have 0 standalone 归档船员 buttons');
+        ctx.assert.equal(crewTabSplit.hasChatPane, true, 'Crew pane must render .chat-pane and composer card');
+        ctx.assert.equal(crewTabSplit.hasEnvLink, true, 'Empty crew pane must render quiet .composer-env-link in footer');
+        await ctx.captureScreenshot('full-halfscreen-crew-tab-900x760.png', '半屏 900×760 右栏 概览+船员标签页');
+      }
+
+      // Truly narrow viewport (< 768px) uses drawer fallback
+      await ctx.setViewport(620, 760);
+      await ctx.waitFor('Boolean(document.querySelector(".capy-side-card.is-drawer") && document.querySelector(".capy-drawer-backdrop"))', {
+        label: '<768px narrow viewport falls back to drawer + backdrop',
+      });
+      await ctx.setViewport(1280, 720);
+      await ctx.clickSelector('.capy-side-card button[aria-label="收起右侧面板"]', 'close right panel cleanly');
+      await ctx.waitFor('!document.querySelector(".capy-side-card")', { label: 'right panel closed' });
+
+      // 5. Modal drag-selection safety: mousedown inside .modal-card + mouseup on backdrop keeps modal open
+      await ctx.clickSelector('button[aria-label="新建船长"]', 'open NewCaptainModal for drag safety test');
+      const cardRect = await ctx.waitFor(
+        `(() => {
+          const card = document.querySelector('.modal-card');
+          const backdrop = document.querySelector('.modal-backdrop');
+          if (!card || !backdrop) return null;
+          const r = card.getBoundingClientRect();
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + 36) };
+        })()`,
+        { label: 'NewCaptainModal card and backdrop ready' },
+      );
+      await ctx.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cardRect.x, y: cardRect.y, button: 'left', clickCount: 1 }, ctx.sessionId);
+      await ctx.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 8, y: 8, button: 'left' }, ctx.sessionId);
+      await ctx.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 8, y: 8, button: 'left', clickCount: 1 }, ctx.sessionId);
+      await new Promise((r) => setTimeout(r, 120));
+      const modalStillOpen = await ctx.evaluate('Boolean(document.querySelector(".modal-card"))');
+      ctx.assert.equal(modalStillOpen, true, 'Modal must stay open when pointer starts inside .modal-card and releases on backdrop');
+      await ctx.pressKey('Escape', 'Escape', 0, 27);
+      await ctx.waitFor('!document.querySelector(".modal-card")', { label: 'NewCaptainModal closed via Escape' });
+
+      // 6. WindowTabBar + add button -> Home canvas minimalism -> bottom .composer-env-link shared popover -> Settings
+      await ctx.clickSelector('button.capy-win-tab-add[aria-label="新建会话标签"]', 'go home via WindowTabBar + button');
+      const homeMetrics = await ctx.waitFor(
+        `(() => {
+          const comp = document.querySelector('.capy-home-composer');
+          const envBtn = document.querySelector('.composer-meta-footer.capy-composer-bottom-bar button.composer-env-link');
+          const modelBtn = comp?.querySelector('.composer-model-unified-btn');
+          const placeholder = comp?.querySelector('.composer-placeholder');
+          if (!comp || !envBtn || !modelBtn || !placeholder) return null;
+          const compR = comp.getBoundingClientRect();
+          const envR = envBtn.getBoundingClientRect();
+          const clippedShortLabels = Array.from(
+            document.querySelectorAll('.composer-picker-label, .capy-pane-tab-title, .capy-pane-tab-label, .capy-win-tab-label, .capy-model-detail-name, .lightbox-title'),
+          )
+            .filter((el) => el.getBoundingClientRect().width > 0 && el.scrollWidth <= el.clientWidth + 1)
+            .filter((el) => {
+              const cs = getComputedStyle(el);
+              return cs.maskImage !== 'none' || cs.webkitMaskImage !== 'none';
+            })
+            .map((el) => ({ cls: el.className, text: (el.textContent || '').trim(), mask: getComputedStyle(el).webkitMaskImage }));
+          return {
+            legacyCtxRow: document.querySelectorAll('.capy-home-context-row').length,
+            legacyCtxBtn: document.querySelectorAll('.capy-home-ctx-btn').length,
+            legacyQuickRow: document.querySelectorAll('.capy-home-quick-row').length,
+            composerModeBtn: document.querySelectorAll('.composer-mode-btn').length,
+            envBelowComposer: envR.top >= compR.bottom - 2,
+            modelLabel: (modelBtn.textContent || '').replace(/\\s+/g, ' ').trim(),
+            placeholderText: (placeholder.textContent || '').trim(),
+            clippedShortLabels,
+          };
+        })()`,
+        { label: 'Home composer stage with bottom env bar ready' },
+      );
+      ctx.assert.equal(homeMetrics.legacyCtxRow, 0, 'Legacy .capy-home-context-row must be removed');
+      ctx.assert.equal(homeMetrics.legacyCtxBtn, 0, 'Legacy .capy-home-ctx-btn must be removed');
+      ctx.assert.equal(homeMetrics.legacyQuickRow, 0, 'Legacy .capy-home-quick-row must be removed');
+      ctx.assert.equal(homeMetrics.composerModeBtn, 0, 'Legacy .composer-mode-btn must be absent on Home');
+      ctx.assert.equal(homeMetrics.envBelowComposer, true, 'Home env bar must sit below .capy-home-composer');
+      ctx.assert.ok(homeMetrics.placeholderText.includes('问点什么'), `Expected Home placeholder "问点什么", got "${homeMetrics.placeholderText}"`);
+      ctx.assert.equal(/\)\s*Neon\b/i.test(homeMetrics.modelLabel) || /\bNeon\s+Neon\b/i.test(homeMetrics.modelLabel), false, `Duplicate Neon in Home model label: "${homeMetrics.modelLabel}"`);
+      ctx.assert.equal(
+        homeMetrics.clippedShortLabels.length,
+        0,
+        `Non-overflowing short labels must not apply .mask-fade-r gradient clipping: ${JSON.stringify(homeMetrics.clippedShortLabels)}`,
+      );
+      await ctx.captureScreenshot('full-home-light-1280x720.png', '首页新建会话极简输入框 1280×720');
+
+      // Verify Home image attachment chip wires onPreviewImage -> ImageLightbox (#41 / #46)
+      const homeAttachOk = await ctx.evaluate(`(async () => {
+        const input = document.querySelector('.capy-home-composer input[type="file"]');
+        if (!input) return false;
+        const canvas = document.createElement('canvas');
+        canvas.width = 48;
+        canvas.height = 48;
+        const g = canvas.getContext('2d');
+        g.fillStyle = '#3b5bdb';
+        g.fillRect(0, 0, 48, 48);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        const file = new File([blob], 'home-preview-check.png', { type: 'image/png' });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      ctx.assert.equal(homeAttachOk, true, 'Home composer hidden image input should accept file');
+      await ctx.clickSelector('.capy-home-composer .composer-attach-chip button[aria-label^="预览图片 "]', 'open Home image attachment lightbox');
+      await ctx.waitFor('Boolean(document.querySelector(".lightbox-overlay[role=\\"dialog\\"]"))', {
+        label: 'Home image attachment opened ImageLightbox',
+      });
+      await ctx.pressKey('Escape', 'Escape', 0, 27);
+      await ctx.waitFor('!document.querySelector(".lightbox-overlay")', { label: 'Home ImageLightbox closed via Escape' });
+      await ctx.clickSelector('.capy-home-composer .composer-attach-remove', 'remove test Home attachment chip');
+
+      await ctx.clickSelector('.composer-meta-footer.capy-composer-bottom-bar button.composer-env-link', 'open Home env menu');
+      await ctx.waitFor('Boolean(document.querySelector(".ws-picker-popover[role=\\"dialog\\"]"))', {
+        label: 'Home shared WorkspacePickerPopover open',
+      });
+      await ctx.clickByText('.ws-picker-popover .ws-picker-runtime-actions button', '环境设置', 'deep-link to runtime settings from Home env popover');
+      const activeSettingsTitle = await ctx.waitFor(
+        `(() => {
+          const nav = document.querySelector('.capy-settings-nav-item.is-active');
+          const pageTitle = document.querySelector('.capy-settings-page .capy-settings-page-title');
+          return nav && pageTitle ? (nav.textContent || '').trim() : null;
+        })()`,
+        { label: 'runtime section active and SettingsView rendered' },
+      );
+      ctx.assert.ok(activeSettingsTitle.includes('运行环境与节点'), `Expected runtime settings section active, got ${activeSettingsTitle}`);
+      await ctx.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+      await ctx.captureScreenshot('full-settings-light-1280x720.png', '设置运行环境页 1280×720');
+
+      await ctx.clickByText('.capy-settings-nav-item', '模型与编排', 'switch to models settings section');
+      await ctx.clickByText('.capy-settings-page button', '添加自定义模型', 'open custom model form to inspect .capy-settings-subrow');
+      const modelSubrowCheck = await ctx.waitFor(
+        `(() => {
+          const row = document.querySelector('.capy-custom-model-form label.capy-settings-row.capy-settings-subrow.is-clickable');
+          if (!row) return null;
+          const desc = row.querySelector('.capy-settings-row-desc')?.textContent || '';
+          return {
+            display: getComputedStyle(row).display,
+            hasNewCopy: desc.includes('低 / 中等 / 高 / 最高'),
+          };
+        })()`,
+        { label: 'ModelsSection custom model form .capy-settings-row.capy-settings-subrow' },
+      );
+      ctx.assert.equal(modelSubrowCheck.display, 'flex', `Expected flex layout on ModelsSection subrow, got ${modelSubrowCheck.display}`);
+      ctx.assert.equal(modelSubrowCheck.hasNewCopy, true, 'Expected updated "低 / 中等 / 高 / 最高" copy in ModelsSection');
+      await ctx.clickByText('.capy-custom-model-form button', '取消', 'close custom model form');
+
+      await ctx.clickByText('.capy-settings-nav-item', '舰队与调度', 'switch to fleet settings section');
+      await ctx.clickSelector('.capy-crew-collapse-btn', 'expand per-role crew overrides in Fleet settings');
+      const fleetCardNesting = await ctx.evaluate(`(() => {
+        const page = document.querySelector('.capy-settings-page');
+        const panelBg = page ? getComputedStyle(page).backgroundColor : '';
+        const items = Array.from(
+          document.querySelectorAll('.capy-settings-group .capy-crew-collapse-btn, .capy-settings-group .capy-crew-role-row, .capy-settings-group .capy-info-callout'),
+        );
+        const bgs = items.map((el) => ({ cls: el.className, bg: getComputedStyle(el).backgroundColor }));
+        const nestedCount = bgs.filter((x) => x.bg === panelBg && x.bg !== 'rgba(0, 0, 0, 0)').length;
+        return { count: items.length, panelBg, nestedCount, bgs };
+      })()`);
+      ctx.assert.ok(fleetCardNesting.count >= 2, `Expected >=2 Fleet subrows/collapse controls, got ${fleetCardNesting.count}`);
+      ctx.assert.equal(fleetCardNesting.nestedCount, 0, `Fleet sub-elements inside white .capy-settings-group must not nest gray var(--panel) cards: ${JSON.stringify(fleetCardNesting)}`);
+      await ctx.setInputValue('input[aria-label="Worktree 存储根目录"]', 'C:\\Worktrees', 'set worktreeBaseDir input');
+      const dirtyBannerCount = await ctx.evaluate('document.querySelectorAll(".capy-settings-dirty-banner").length');
+      ctx.assert.equal(dirtyBannerCount, 0, 'Settings Fleet section must auto-save without legacy .capy-settings-dirty-banner');
+      await ctx.setInputValue('input[aria-label="Worktree 存储根目录"]', '', 'restore worktreeBaseDir input');
+
+      await ctx.clickSelector('.settings-sidebar-back-btn', 'exit single-layer settings');
+      await ctx.waitFor('Boolean(document.querySelector(".capy-captain-row"))', {
+        label: 'sidebar captain list restored after exiting settings',
+      });
+
+      ctx.assertZeroErrors('v7-capy-polish');
+      return {
+        winTabMetrics,
+        alignAndFooter,
+        groundedState,
+        stepLabels,
+        olNumbers: chatMetrics.olNumbers,
+        minimapWide,
+        minimapHovered,
+        splitMetrics,
+        homeMetrics,
+        activeSettingsTitle,
+      };
     },
   },
 ];

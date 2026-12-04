@@ -44,6 +44,7 @@ type gitDirtyFlight struct {
 type gitProbeCache struct {
 	mu           sync.Mutex
 	gen          uint64
+	keyGen       map[string]uint64
 	repoEntries  map[string]cachedRepoInfoEntry
 	dirtyEntries map[string]cachedDirtyEntry
 	repoFlights  map[string]*gitRepoFlight
@@ -52,6 +53,7 @@ type gitProbeCache struct {
 
 func newGitProbeCache() *gitProbeCache {
 	return &gitProbeCache{
+		keyGen:       make(map[string]uint64),
 		repoEntries:  make(map[string]cachedRepoInfoEntry),
 		dirtyEntries: make(map[string]cachedDirtyEntry),
 		repoFlights:  make(map[string]*gitRepoFlight),
@@ -95,8 +97,33 @@ func (c *gitProbeCache) invalidateAll() {
 	}
 	c.mu.Lock()
 	c.gen++
+	clear(c.keyGen)
 	clear(c.repoEntries)
 	clear(c.dirtyEntries)
+	c.mu.Unlock()
+}
+
+func (c *gitProbeCache) invalidateKey(targets ...string) {
+	if c == nil || len(targets) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, target := range targets {
+		if strings.TrimSpace(target) == "" {
+			continue
+		}
+		key := normalizeGitCacheKey(target)
+		c.keyGen[key]++
+		delete(c.repoEntries, key)
+		delete(c.dirtyEntries, key)
+		for entryKey, entry := range c.repoEntries {
+			if entry.info != nil && entry.info.RepoRoot != "" && normalizeGitCacheKey(entry.info.RepoRoot) == key {
+				c.keyGen[entryKey]++
+				delete(c.repoEntries, entryKey)
+				delete(c.dirtyEntries, entryKey)
+			}
+		}
+	}
 	c.mu.Unlock()
 }
 
@@ -119,6 +146,7 @@ func (c *gitProbeCache) getRepoInfo(ctx context.Context, target string) (*worktr
 		}
 	}
 	startGen := c.gen
+	startKeyGen := c.keyGen[key]
 	flight := &gitRepoFlight{done: make(chan struct{})}
 	c.repoFlights[key] = flight
 	c.mu.Unlock()
@@ -127,7 +155,7 @@ func (c *gitProbeCache) getRepoInfo(ctx context.Context, target string) (*worktr
 
 	c.mu.Lock()
 	delete(c.repoFlights, key)
-	if err == nil && info != nil && c.gen == startGen {
+	if err == nil && info != nil && c.gen == startGen && c.keyGen[key] == startKeyGen {
 		c.repoEntries[key] = cachedRepoInfoEntry{
 			info:      cloneRepoInfo(info),
 			expiresAt: time.Now().Add(gitProbeCacheTTL),
@@ -160,6 +188,7 @@ func (c *gitProbeCache) checkDirty(ctx context.Context, target string) (*worktre
 		}
 	}
 	startGen := c.gen
+	startKeyGen := c.keyGen[key]
 	flight := &gitDirtyFlight{done: make(chan struct{})}
 	c.dirtyFlights[key] = flight
 	c.mu.Unlock()
@@ -168,7 +197,7 @@ func (c *gitProbeCache) checkDirty(ctx context.Context, target string) (*worktre
 
 	c.mu.Lock()
 	delete(c.dirtyFlights, key)
-	if err == nil && dirty != nil && c.gen == startGen {
+	if err == nil && dirty != nil && c.gen == startGen && c.keyGen[key] == startKeyGen {
 		c.dirtyEntries[key] = cachedDirtyEntry{
 			dirty:     cloneDirtyStatus(dirty),
 			expiresAt: time.Now().Add(gitProbeCacheTTL),

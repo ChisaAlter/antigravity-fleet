@@ -5,10 +5,8 @@
  */
 
 // ---------------------------------------------------------------------------
-// Schema Version & Core Identifiers / Enums
+// Core Identifiers / Enums
 // ---------------------------------------------------------------------------
-
-export const SCHEMA_VERSION = 3 as const;
 
 export type JamId = string;
 export type CaptainId = JamId;
@@ -45,6 +43,32 @@ export type CrewRole = 'coder' | 'explorer' | 'reviewer' | 'architect';
 
 /** Dynamic difficulty tier for Captain crew dispatch routing. */
 export type CrewDifficultyTier = 'standard' | 'complex';
+
+export interface OrchestratorConfig {
+  planner: string;
+  executor: string;
+}
+
+export const ORCHESTRATOR_PLANNER_FAMILY_IDS = [
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'claude-opus-5-5',
+] as const;
+
+export const ORCHESTRATOR_EXECUTOR_FAMILY_IDS = [
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'claude-sonnet-5-5',
+] as const;
+
+export const DEFAULT_ORCHESTRATOR_CONFIG: OrchestratorConfig = {
+  planner: 'gemini-4-neon-high',
+  executor: 'gemini-4-hydrogen-high',
+};
+
+export function isOrchestratorModelId(modelId?: string | null): boolean {
+  return (modelId ?? '').trim().toLowerCase().startsWith('gemini-pro-orchestrator');
+}
 
 /** Crew execution placement target (v5). */
 export type CrewExecutionTarget = 'local' | 'lightweight' | 'remote_ssh';
@@ -149,9 +173,6 @@ export type ChatDelivery = 'queue' | 'interrupt';
  */
 export type DeliveryMode = ChatDelivery;
 
-/** Reasoning effort / thinking budget level. */
-export type ReasoningLevel = 'none' | 'low' | 'medium' | 'high' | 'max';
-
 /** CaptainTask lifecycle status. */
 export type TaskStatus =
   | 'todo'
@@ -209,22 +230,6 @@ export interface NativeFileDropEvent {
   y?: number;
 }
 
-/** Explicit delivery / terminal state strings attached to Jam or completion events. */
-export const MESSAGE_USER_STATES = ['working', 'final', 'waiting', 'pending_user'] as const;
-export type MessageUserState = (typeof MESSAGE_USER_STATES)[number];
-
-export const FINAL_STATE_VALUES = [
-  ...MESSAGE_USER_STATES,
-  'ready_for_review',
-  'done',
-  'finished',
-] as const;
-export type FinalState = (typeof FINAL_STATE_VALUES)[number];
-
-export function isFinalState(value: unknown): value is FinalState {
-  return typeof value === 'string' && (FINAL_STATE_VALUES as readonly string[]).includes(value);
-}
-
 // ---------------------------------------------------------------------------
 // Settings & Model Defaults (aligned with Go store v3 constants)
 // ---------------------------------------------------------------------------
@@ -238,10 +243,10 @@ export const DEFAULT_MAX_CREW = 3;
 export const MAX_CONCURRENT_CREW_LIMIT = 12;
 export const DEFAULT_COMPACT_AT = 400000;
 
-export const DEFAULT_CAPTAIN_MODEL = DEFAULT_MODEL;
 export const DEFAULT_CREW_MODEL = 'gemini-4-hydrogen-high';
 export const DEFAULT_COMPLEX_CREW_MODEL = 'gemini-4-neon-high';
 export const CAPTAIN_ALIAS_MAX_LEN = 48;
+export const SESSION_TITLE_MAX_LEN = 48;
 
 // ---------------------------------------------------------------------------
 // Custom Models (Pi Agent OpenAI / Anthropic Compatible Endpoints, v6)
@@ -733,24 +738,6 @@ export const ANTIGRAVITY_MODELS: AntigravityModelInfo[] = [
     reasoning: 'low',
   },
   {
-    id: 'gemini-4-argon-high',
-    displayName: 'Gemini 4 Argon (High)',
-    group: 'Gemini 4',
-    reasoning: 'high',
-  },
-  {
-    id: 'gemini-4-argon-medium',
-    displayName: 'Gemini 4 Argon (Medium)',
-    group: 'Gemini 4',
-    reasoning: 'medium',
-  },
-  {
-    id: 'gemini-4-argon-low',
-    displayName: 'Gemini 4 Argon (Low)',
-    group: 'Gemini 4',
-    reasoning: 'low',
-  },
-  {
     id: 'gemini-4-carbon-high',
     displayName: 'Gemini 4 Carbon (High)',
     group: 'Gemini 4',
@@ -769,23 +756,41 @@ export const ANTIGRAVITY_MODELS: AntigravityModelInfo[] = [
     reasoning: 'low',
   },
 
-  // Gemini 3.8
+  // Partner
   {
-    id: 'gemini-3.8-flash-high',
-    displayName: 'Gemini 3.8 Flash (High)',
-    group: 'Gemini 3.8',
+    id: 'claude-opus-5-5-high',
+    displayName: 'Claude Opus 5.5 (High)',
+    group: 'Partner',
     reasoning: 'high',
   },
   {
-    id: 'gemini-3.8-flash-medium',
-    displayName: 'Gemini 3.8 Flash (Medium)',
-    group: 'Gemini 3.8',
+    id: 'claude-opus-5-5-medium',
+    displayName: 'Claude Opus 5.5 (Medium)',
+    group: 'Partner',
     reasoning: 'medium',
   },
   {
-    id: 'gemini-3.8-flash-low',
-    displayName: 'Gemini 3.8 Flash (Low)',
-    group: 'Gemini 3.8',
+    id: 'claude-opus-5-5-low',
+    displayName: 'Claude Opus 5.5 (Low)',
+    group: 'Partner',
+    reasoning: 'low',
+  },
+  {
+    id: 'claude-sonnet-5-5-high',
+    displayName: 'Claude Sonnet 5.5 (High)',
+    group: 'Partner',
+    reasoning: 'high',
+  },
+  {
+    id: 'claude-sonnet-5-5-medium',
+    displayName: 'Claude Sonnet 5.5 (Medium)',
+    group: 'Partner',
+    reasoning: 'medium',
+  },
+  {
+    id: 'claude-sonnet-5-5-low',
+    displayName: 'Claude Sonnet 5.5 (Low)',
+    group: 'Partner',
     reasoning: 'low',
   },
 ];
@@ -804,9 +809,9 @@ export const EFFORT_ORDER: EffortTier[] = ['low', 'medium', 'high', 'max'];
 
 export const EFFORT_LABELS: Record<EffortTier, { zh: string; short: string; desc: string }> = {
   low: { zh: '低', short: '低', desc: '快速响应，轻量思考' },
-  medium: { zh: '中', short: '中', desc: '均衡速度与推理质量' },
+  medium: { zh: '中等', short: '中等', desc: '均衡速度与推理质量' },
   high: { zh: '高', short: '高', desc: '深度推理（推荐）' },
-  max: { zh: '极高', short: '极高', desc: '极限深度思考（XHigh）' },
+  max: { zh: '最高', short: '最高', desc: '极限深度思考（XHigh）' },
 };
 
 export interface AntigravityModelFamily {
@@ -881,17 +886,6 @@ export const ANTIGRAVITY_MODEL_FAMILIES: AntigravityModelFamily[] = [
     defaultEffort: 'high',
   },
   {
-    id: 'gemini-4-argon',
-    displayName: 'Gemini 4 Argon',
-    group: 'Gemini 4',
-    variants: {
-      low: 'gemini-4-argon-low',
-      medium: 'gemini-4-argon-medium',
-      high: 'gemini-4-argon-high',
-    },
-    defaultEffort: 'high',
-  },
-  {
     id: 'gemini-4-carbon',
     displayName: 'Gemini 4 Carbon',
     group: 'Gemini 4',
@@ -903,15 +897,26 @@ export const ANTIGRAVITY_MODEL_FAMILIES: AntigravityModelFamily[] = [
     defaultEffort: 'high',
   },
 
-  // Gemini 3.8
+  // Partner
   {
-    id: 'gemini-3.8-flash',
-    displayName: 'Gemini 3.8 Flash',
-    group: 'Gemini 3.8',
+    id: 'claude-opus-5-5',
+    displayName: 'Claude Opus 5.5',
+    group: 'Partner',
     variants: {
-      low: 'gemini-3.8-flash-low',
-      medium: 'gemini-3.8-flash-medium',
-      high: 'gemini-3.8-flash-high',
+      low: 'claude-opus-5-5-low',
+      medium: 'claude-opus-5-5-medium',
+      high: 'claude-opus-5-5-high',
+    },
+    defaultEffort: 'high',
+  },
+  {
+    id: 'claude-sonnet-5-5',
+    displayName: 'Claude Sonnet 5.5',
+    group: 'Partner',
+    variants: {
+      low: 'claude-sonnet-5-5-low',
+      medium: 'claude-sonnet-5-5-medium',
+      high: 'claude-sonnet-5-5-high',
     },
     defaultEffort: 'high',
   },
@@ -1072,8 +1077,16 @@ export function resolveModelFamilies(
   };
 
   // 1. Prefer live dynamic ACP configOptions from the active Jam session,
-  //    while always preserving user-configured Pi custom models so switching is one click.
+  //    while cross-referencing server-discovered variants so each non-active model
+  //    preserves its exact supported effort tiers and never leaks tiers across models.
+  const serverFamilies =
+    officialServerModels.length > 0 ? buildFamiliesFromServerModels(officialServerModels) : [];
+  const serverFamilyMap = new Map<string, AntigravityModelFamily>(
+    serverFamilies.map((f) => [f.id, f]),
+  );
+
   if (modelOpt && modelOpt.options.length > 0) {
+    const currentOptValue = (modelOpt.currentValue ?? '').trim();
     const dynamicFamilies: AntigravityModelFamily[] = modelOpt.options.map((choice) => {
       const value = choice.value.trim();
       if (isCustomModelId(value)) {
@@ -1098,13 +1111,17 @@ export function resolveModelFamilies(
         };
       }
 
+      const serverFam = serverFamilyMap.get(value);
       const preset = PRESET_FAMILY_MAP.get(value);
-      const group = preset?.group ?? normalizeModelGroup(undefined, value);
-      const displayName = (choice.name || preset?.displayName || value).trim();
-      const description = choice.description || preset?.description;
+      const group = serverFam?.group ?? preset?.group ?? normalizeModelGroup(undefined, value);
+      const rawDisplayName = (choice.name || serverFam?.displayName || preset?.displayName || value).trim();
+      const displayName = rawDisplayName.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim() || rawDisplayName;
+      const description = choice.description || serverFam?.description || preset?.description;
+      const fixedFamily = isFixedModelFamilyId(value);
+      const isCurrentChoice = currentOptValue === value;
 
       const variants: Partial<Record<EffortTier, string>> = {};
-      if (!isFixedModelFamilyId(value) && thoughtOptions.length > 0) {
+      if (!fixedFamily && isCurrentChoice && thoughtOptions.length > 0) {
         for (const tChoice of thoughtOptions) {
           const tier = SUFFIX_TO_EFFORT[tChoice.value.trim().toLowerCase()];
           if (tier) {
@@ -1112,20 +1129,36 @@ export function resolveModelFamilies(
           }
         }
       }
+      if (Object.keys(variants).length === 0 && !fixedFamily) {
+        const knownVariants = serverFam?.variants ?? preset?.variants;
+        if (knownVariants) {
+          for (const tier of EFFORT_ORDER) {
+            if (knownVariants[tier]) {
+              variants[tier] = knownVariants[tier];
+            }
+          }
+        }
+      }
       if (Object.keys(variants).length === 0) {
         const inferredTier =
-          (thoughtOpt?.currentValue && SUFFIX_TO_EFFORT[thoughtOpt.currentValue.toLowerCase()]) ||
+          (isCurrentChoice &&
+            thoughtOpt?.currentValue &&
+            SUFFIX_TO_EFFORT[thoughtOpt.currentValue.toLowerCase()]) ||
+          serverFam?.defaultEffort ||
           preset?.defaultEffort ||
           'high';
         variants[inferredTier] = value;
       }
 
-      const currentTier = thoughtOpt?.currentValue
-        ? SUFFIX_TO_EFFORT[thoughtOpt.currentValue.trim().toLowerCase()]
-        : undefined;
-      const defaultEffort = currentTier && variants[currentTier]
-        ? currentTier
-        : pickClosestEffort(preset?.defaultEffort ?? 'high', variants);
+      const currentTier =
+        isCurrentChoice && thoughtOpt?.currentValue
+          ? SUFFIX_TO_EFFORT[thoughtOpt.currentValue.trim().toLowerCase()]
+          : undefined;
+      const fallbackDefault = serverFam?.defaultEffort ?? preset?.defaultEffort ?? 'high';
+      const defaultEffort =
+        currentTier && variants[currentTier]
+          ? currentTier
+          : pickClosestEffort(fallbackDefault, variants);
 
       return {
         id: value,
@@ -1135,7 +1168,7 @@ export function resolveModelFamilies(
         variants,
         defaultEffort,
         fromConfigOptions: true,
-        ...(isFixedModelFamilyId(value) ? {} : { thoughtOptions }),
+        ...(!fixedFamily && isCurrentChoice && thoughtOptions.length > 0 ? { thoughtOptions } : {}),
       };
     });
 
@@ -1151,10 +1184,8 @@ export function resolveModelFamilies(
   }
 
   // 2. Fallback to server-discovered AntigravityModelInfo list (never drops unknown or custom models)
-  if (officialServerModels.length > 0) {
-    const families = appendMissingCustomFamilies(
-      buildFamiliesFromServerModels(officialServerModels),
-    );
+  if (serverFamilies.length > 0) {
+    const families = appendMissingCustomFamilies(serverFamilies);
     return {
       families,
       source: 'server_models',
@@ -1274,14 +1305,6 @@ function buildFamiliesFromServerModels(models: AntigravityModelInfo[]): Antigrav
   }
 
   return result;
-}
-
-/** Convenience wrapper returning just the resolved AntigravityModelFamily list. */
-export function getModelFamilies(
-  serverModels?: AntigravityModelInfo[] | null,
-  configOptions?: ConfigOptionSnapshot[] | null,
-): AntigravityModelFamily[] {
-  return resolveModelFamilies(configOptions, serverModels).families;
 }
 
 export function getSupportedEfforts(family: AntigravityModelFamily): EffortTier[] {
@@ -1477,6 +1500,7 @@ export interface PendingQueueItem {
   id: string;
   text: string;
   delivery: ChatDelivery;
+  attachments?: ChatAttachment[];
   createdAt: string;
 }
 
@@ -1543,8 +1567,6 @@ export interface CaptainTask {
   createdAt: string;
   updatedAt: string;
 }
-
-export type TaskItem = CaptainTask;
 
 export interface AskLocation {
   path: string;
@@ -1630,6 +1652,7 @@ export interface AskAnswer {
   decision?: 'approve' | 'deny' | string;
   text?: string;
   note?: string;
+  rememberScope?: 'once' | 'session_tool';
 }
 
 export interface PendingAsk {
@@ -1643,6 +1666,7 @@ export interface PendingAsk {
   toolCallId?: string;
   toolName?: string;
   command?: string;
+  allowSessionGrant?: boolean;
   locations: AskLocation[];
   diffPreview?: AskDiffPreview | null;
   options: AskOption[];
@@ -1748,6 +1772,11 @@ export interface WorktreeRecord {
   baseCommit?: string;
   pid?: number;
   status: WorktreeStatus;
+  pendingOp?: string;
+  pendingStrategy?: string;
+  pendingBaseHead?: string;
+  pendingBranchHead?: string;
+  pendingCommitSha?: string;
   reviewStatus?: WorktreeReviewStatus;
   reviewCrewId?: JamId;
   reviewSummary?: string;
@@ -1807,6 +1836,9 @@ export interface DirtyStatus {
   untracked: number;
   total: number;
   files: string[];
+  unmergedCommits?: number;
+  unmergedCommitsUnknown?: boolean;
+  unmergedCommitsError?: string;
 }
 
 export interface WorktreeMergeResult {
@@ -1841,19 +1873,6 @@ export interface RemoteSSHTestResult {
   ok: boolean;
   version?: string;
   error?: string;
-}
-
-export interface MergeResult {
-  commitSha: string;
-  strategy: MergeStrategy | string;
-  conflictFiles?: string[];
-}
-
-export interface MergeConflictInfo {
-  branch: string;
-  strategy: MergeStrategy | string;
-  conflictFiles: string[];
-  detail?: string;
 }
 
 export interface WorkspaceOption {
@@ -1899,9 +1918,11 @@ export interface AppSettings {
   maxConcurrentCrew: number;
   autoCompactAt: number;
   knownProjects: WorkspaceOption[];
+  worktreeBaseDir?: string;
   antigravityBinPath?: string;
   acpSandbox?: boolean;
   acpDisableTelemetry?: boolean;
+  orchestratorConfig?: OrchestratorConfig;
   crewDefaults?: CrewDefaultsConfig;
   remoteSsh?: RemoteSSHNodeConfig;
   workflowPolicy?: WorkflowPolicy;
@@ -2026,8 +2047,6 @@ export interface EventPayloadMap {
   compact: CompactEventPayload;
   thread_completion: ThreadCompletionEventPayload;
 }
-
-export type EventType = keyof EventPayloadMap | string;
 
 export interface EventRecord<T extends keyof EventPayloadMap = keyof EventPayloadMap> {
   seq: number;
@@ -2171,28 +2190,6 @@ export interface RpcError {
   data?: unknown;
 }
 
-export function toRpcError(err: unknown, defaultCode = 'RPC_ERROR'): RpcError {
-  if (err && typeof err === 'object') {
-    const record = err as { code?: unknown; message?: unknown; data?: unknown };
-    const code = typeof record.code === 'string' && record.code ? record.code : defaultCode;
-    const message =
-      typeof record.message === 'string' && record.message
-        ? record.message
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    return record.data !== undefined ? { code, message, data: record.data } : { code, message };
-  }
-  return {
-    code: defaultCode,
-    message: typeof err === 'string' ? err : String(err),
-  };
-}
-
-export function formatErrorPayload(err: unknown, defaultCode = 'RPC_ERROR'): RpcError {
-  return toRpcError(err, defaultCode);
-}
-
 export interface FilePreviewResult {
   path: string;
   name: string;
@@ -2274,6 +2271,7 @@ export interface RpcContracts {
       description?: string;
       defaultWorkspacePath?: string;
       workspacePath?: string;
+      clearWorkspace?: boolean;
       additionalDirs?: string[];
       paused?: boolean;
     };
@@ -2430,7 +2428,7 @@ export interface RpcContracts {
       acpThoughtLevel?: string;
       acpMode?: AcpMode | string;
     };
-    result: { accepted: boolean; eventSeq?: number; jam: Jam };
+    result: { accepted: boolean; queued?: boolean; eventSeq?: number; jam: Jam };
   };
   'chat.stop': {
     params: { jamId: JamId };
@@ -2465,6 +2463,7 @@ export interface RpcContracts {
       jamId: JamId;
       workspacePath: string;
       additionalDirs?: string[];
+      clear?: boolean;
     };
     result: { jam: Jam; recentWorkspaces?: WorkspaceOption[] };
   };
@@ -2475,6 +2474,15 @@ export interface RpcContracts {
   'chat.events': {
     params: { jamId: JamId; limit?: number; beforeSeq?: number };
     result: { jamId: JamId; events: EventRecord[]; hasMore?: boolean };
+  };
+  'chat.eventsSince': {
+    params: { sinceSeq: number; limit?: number; captainId?: CaptainId };
+    result: {
+      events: EventRecord[];
+      hasMore: boolean;
+      nextSinceSeq: number;
+      latestSeq: number;
+    };
   };
 
   // Task Board
@@ -2612,12 +2620,12 @@ export interface RpcContracts {
     };
   };
   'worktree.discard': {
-    params: { worktreeId: WorktreeId; archiveCrew?: boolean; settleThread?: boolean };
+    params: { worktreeId: WorktreeId; archiveCrew?: boolean; settleThread?: boolean; onlyIfClean?: boolean };
     result: { discarded: boolean; worktree?: WorktreeRecord };
   };
   'workspace.listFiles': {
     params: { path?: string; jamId?: JamId; query?: string; limit?: number };
-    result: { root: string; files: WorkspaceFileEntry[] };
+    result: { root: string; files: WorkspaceFileEntry[]; truncated?: boolean };
   };
 
   // Settings & Desktop Native Shell
@@ -2656,6 +2664,18 @@ export interface RpcContracts {
   'desktop.readFilePreview': {
     params: { path: string; maxBytes?: number };
     result: FilePreviewResult;
+  };
+  'desktop.inspectPaths': {
+    params: { paths: string[] };
+    result: {
+      items: Array<{
+        path: string;
+        exists: boolean;
+        isDir: boolean;
+        isFile: boolean;
+        size: number;
+      }>;
+    };
   };
 
   // Remote Relay, Pairing, Assets & Directory Browsing

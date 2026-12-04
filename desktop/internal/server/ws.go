@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -74,7 +75,7 @@ type wsClient struct {
 	captainScope    string
 	pendingBuf      []wsBufferedBroadcast
 	pendingOverflow bool
-	resyncNotified  bool
+	resyncNotified  atomic.Bool
 	closed          bool
 }
 
@@ -240,45 +241,72 @@ func (s *Server) handleWSMessage(connCtx context.Context, c *wsClient, authTimer
 			scope = strings.TrimSpace(frame.RootJamID)
 		}
 
-		// Begin buffering live broadcasts before taking snapshot so no events or patches
-		// emitted during SnapshotWithOptions -> setSubscribed are lost.
+		// Begin buffering live broadcasts before taking snapshot/replay so no events or patches
+		// emitted during subscribe are lost or reordered across handoff.
 		c.beginSubscribe(scope)
 
-		latestSeq := s.store.LatestSeq()
+		var snap store.StateSnapshot
+		if frame.Incremental && frame.SinceSeq > 0 {
+			snap = s.store.SnapshotWithOptions(store.SnapshotOptions{
+				CaptainID:  scope,
+				EventLimit: 300,
+				OmitEvents: true,
+			})
+			if frame.SinceSeq > snap.LatestSeq && !frame.OmitEvents {
+				snap = s.store.SnapshotWithOptions(store.SnapshotOptions{
+					CaptainID:  scope,
+					EventLimit: 300,
+					OmitEvents: false,
+				})
+			}
+		} else {
+			snap = s.store.SnapshotWithOptions(store.SnapshotOptions{
+				CaptainID:  scope,
+				EventLimit: 300,
+				OmitEvents: frame.OmitEvents,
+			})
+		}
+
+		watermarkSeq := snap.LatestSeq
 		backlogResynced := false
-		incrementalHit := false
-		if frame.SinceSeq > 0 && frame.SinceSeq <= latestSeq {
-			events := s.store.EventsSince(frame.SinceSeq, scope)
+		var replayedEvents []store.EventRecord
+		if frame.SinceSeq > 0 && frame.SinceSeq <= watermarkSeq {
+			events := s.store.EventsSinceUpTo(frame.SinceSeq, watermarkSeq, scope)
 			if len(events) > wsResyncThreshold {
 				backlogResynced = true
-				c.sendFrame(serverFrame{
-					Type:      "resync_required",
-					LatestSeq: latestSeq,
-					Payload: map[string]any{
-						"reason":       "backlog_exceeded",
-						"missedEvents": len(events),
-						"latestSeq":    latestSeq,
-					},
-				})
-			} else {
-				incrementalHit = frame.Incremental
-				for _, ev := range events {
-					evCopy := ev
+				if !frame.OmitEvents {
+					snap = s.store.SnapshotWithOptions(store.SnapshotOptions{
+						CaptainID:  scope,
+						EventLimit: 300,
+						OmitEvents: false,
+					})
+					watermarkSeq = snap.LatestSeq
 					c.sendFrame(serverFrame{
-						Type:    "event",
-						Seq:     evCopy.Seq,
-						Payload: evCopy,
+						Type:      "resync_required",
+						LatestSeq: watermarkSeq,
+						Payload: map[string]any{
+							"reason":       "backlog_exceeded",
+							"missedEvents": len(events),
+							"latestSeq":    watermarkSeq,
+						},
 					})
 				}
+			} else {
+				replayedEvents = events
 			}
 		}
 
-		omitEvents := frame.OmitEvents || incrementalHit
-		snap := s.store.SnapshotWithOptions(store.SnapshotOptions{
-			CaptainID:  scope,
-			EventLimit: 300,
-			OmitEvents: omitEvents,
-		})
+		deliveredSeqs := make(map[int64]bool, len(replayedEvents))
+		for _, ev := range replayedEvents {
+			evCopy := ev
+			deliveredSeqs[evCopy.Seq] = true
+			c.sendFrame(serverFrame{
+				Type:    "event",
+				Seq:     evCopy.Seq,
+				Payload: evCopy,
+			})
+		}
+
 		for _, j := range snap.Jams {
 			s.setCachedJamCaptain(j.ID, wsScopeKeyForJam(j))
 		}
@@ -290,8 +318,12 @@ func (s *Server) handleWSMessage(connCtx context.Context, c *wsClient, authTimer
 			Snapshot: &snap,
 		})
 
-		pending, overflow := c.finishSubscribe()
-		if overflow && !backlogResynced {
+		if s.onAfterSubscribeSnapshot != nil {
+			s.onAfterSubscribeSnapshot(watermarkSeq)
+		}
+
+		overflow := c.finishSubscribeAndFlush(watermarkSeq, deliveredSeqs)
+		if overflow {
 			c.sendFrame(serverFrame{
 				Type:      "resync_required",
 				LatestSeq: s.store.LatestSeq(),
@@ -300,13 +332,15 @@ func (s *Server) handleWSMessage(connCtx context.Context, c *wsClient, authTimer
 					"latestSeq": s.store.LatestSeq(),
 				},
 			})
-		} else {
-			for _, item := range pending {
-				if item.seq > 0 && item.seq <= snap.LatestSeq {
-					continue
-				}
-				c.enqueueBroadcast(item.raw)
-			}
+		} else if backlogResynced && frame.OmitEvents {
+			c.sendFrame(serverFrame{
+				Type:      "resync_required",
+				LatestSeq: watermarkSeq,
+				Payload: map[string]any{
+					"reason":    "backlog_exceeded",
+					"latestSeq": watermarkSeq,
+				},
+			})
 		}
 
 	case "rpc":
@@ -380,8 +414,13 @@ func (s *Server) BroadcastStatePatch(patch store.StatePatch) {
 	}
 	s.mu.RUnlock()
 
+	type statePatchBroadcastKey struct {
+		capScope       string
+		redactSettings bool
+	}
 	var localSharedPayload []byte
 	var remoteSharedPayload []byte
+	var scopedCache map[statePatchBroadcastKey][]byte
 	for _, c := range clients {
 		if !c.isInterestedInBroadcast() {
 			continue
@@ -415,11 +454,26 @@ func (s *Server) BroadcastStatePatch(patch store.StatePatch) {
 			continue
 		}
 
-		filtered := s.filterPatchForCaptain(patch, capScope)
-		if filtered == nil {
+		key := statePatchBroadcastKey{
+			capScope:       capScope,
+			redactSettings: isRemote && patch.Settings != nil,
+		}
+		if scopedCache == nil {
+			scopedCache = make(map[statePatchBroadcastKey][]byte, 4)
+		}
+		if data, ok := scopedCache[key]; ok {
+			if data != nil {
+				c.deliverBroadcast(data, 0)
+			}
 			continue
 		}
-		if isRemote && filtered.Settings != nil {
+
+		filtered := s.filterPatchForCaptain(patch, capScope)
+		if filtered == nil {
+			scopedCache[key] = nil
+			continue
+		}
+		if key.redactSettings && filtered.Settings != nil {
 			sanitized := store.SanitizeAppSettingsForRemote(*filtered.Settings)
 			filtered.Settings = &sanitized
 		}
@@ -427,6 +481,7 @@ func (s *Server) BroadcastStatePatch(patch store.StatePatch) {
 		if err != nil {
 			continue
 		}
+		scopedCache[key] = data
 		c.deliverBroadcast(data, 0)
 	}
 
@@ -723,20 +778,31 @@ func (c *wsClient) beginSubscribe(captainScope string) {
 	c.captainScope = captainScope
 	c.pendingBuf = nil
 	c.pendingOverflow = false
-	c.resyncNotified = false
+	c.resyncNotified.Store(false)
 	c.mu.Unlock()
 }
 
-func (c *wsClient) finishSubscribe() ([]wsBufferedBroadcast, bool) {
+func (c *wsClient) finishSubscribeAndFlush(watermarkSeq int64, deliveredSeqs map[int64]bool) bool {
 	c.mu.Lock()
 	pending := c.pendingBuf
 	overflow := c.pendingOverflow
 	c.pendingBuf = nil
 	c.pendingOverflow = false
+	if !overflow {
+		for _, item := range pending {
+			if item.seq > 0 && (deliveredSeqs[item.seq] || item.seq <= watermarkSeq) {
+				continue
+			}
+			if item.seq > 0 {
+				deliveredSeqs[item.seq] = true
+			}
+			c.enqueueBroadcastLocked(item.raw)
+		}
+	}
 	c.subscribing = false
 	c.subscribed = true
 	c.mu.Unlock()
-	return pending, overflow
+	return overflow
 }
 
 func (c *wsClient) isInterestedInBroadcast() bool {
@@ -753,8 +819,8 @@ func (c *wsClient) getCaptainScope() string {
 
 func (c *wsClient) deliverBroadcast(data []byte, eventSeq int64) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
-		c.mu.Unlock()
 		return
 	}
 	if c.subscribing {
@@ -764,16 +830,12 @@ func (c *wsClient) deliverBroadcast(data []byte, eventSeq int64) {
 		} else if !c.pendingOverflow {
 			c.pendingBuf = append(c.pendingBuf, wsBufferedBroadcast{raw: data, seq: eventSeq})
 		}
-		c.mu.Unlock()
 		return
 	}
 	if !c.subscribed {
-		c.mu.Unlock()
 		return
 	}
-	c.mu.Unlock()
-
-	c.enqueueBroadcast(data)
+	c.enqueueBroadcastLocked(data)
 }
 
 func (c *wsClient) sendFrame(frame serverFrame) {
@@ -784,18 +846,14 @@ func (c *wsClient) sendFrame(frame serverFrame) {
 	c.enqueueRaw(data)
 }
 
-// enqueueBroadcast pushes broadcast frames while reserving headroom above wsResyncThreshold
-// so RPC responses and resync_required notices never get dropped or trigger slow_consumer loops.
-func (c *wsClient) enqueueBroadcast(data []byte) {
-	c.mu.Lock()
+// enqueueBroadcastLocked pushes a broadcast frame while holding c.mu, reserving headroom
+// above wsResyncThreshold so RPC responses and resync_required notices never get dropped.
+func (c *wsClient) enqueueBroadcastLocked(data []byte) {
 	if c.closed {
-		c.mu.Unlock()
 		return
 	}
 	if len(c.sendCh) >= wsResyncThreshold {
-		needNotice := !c.resyncNotified
-		c.resyncNotified = true
-		c.mu.Unlock()
+		needNotice := c.resyncNotified.CompareAndSwap(false, true)
 		if needNotice {
 			latestSeq := c.srv.store.LatestSeq()
 			notice, err := json.Marshal(serverFrame{
@@ -816,13 +874,17 @@ func (c *wsClient) enqueueBroadcast(data []byte) {
 		}
 		return
 	}
-	c.mu.Unlock()
-
 	select {
 	case c.sendCh <- data:
 	case <-c.doneCh:
 	default:
 	}
+}
+
+func (c *wsClient) enqueueBroadcast(data []byte) {
+	c.mu.Lock()
+	c.enqueueBroadcastLocked(data)
+	c.mu.Unlock()
 }
 
 func (c *wsClient) enqueueRaw(data []byte) {
@@ -842,6 +904,17 @@ func (c *wsClient) enqueueRaw(data []byte) {
 }
 
 func (c *wsClient) writeLoop(ctx context.Context) {
+	loopCtx, loopCancel := context.WithCancelCause(ctx)
+	defer loopCancel(nil)
+
+	// Reuse one timer + cancelable context across frames to avoid per-frame allocations
+	// while still enforcing the 10s per-frame write timeout.
+	writeTimer := time.AfterFunc(24*time.Hour, func() {
+		loopCancel(context.DeadlineExceeded)
+	})
+	writeTimer.Stop()
+	defer writeTimer.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -849,20 +922,16 @@ func (c *wsClient) writeLoop(ctx context.Context) {
 		case <-c.doneCh:
 			return
 		case msg := <-c.sendCh:
-			if len(c.sendCh) < wsResyncThreshold/2 {
-				c.mu.Lock()
-				if c.resyncNotified {
-					c.resyncNotified = false
-				}
-				c.mu.Unlock()
+			if len(c.sendCh) < wsResyncThreshold/2 && c.resyncNotified.Load() {
+				c.resyncNotified.Store(false)
 			}
 			if c.transport == nil {
 				continue
 			}
-			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := c.transport.WriteFrame(writeCtx, msg)
-			cancel()
-			if err != nil {
+			writeTimer.Reset(10 * time.Second)
+			err := c.transport.WriteFrame(loopCtx, msg)
+			stopped := writeTimer.Stop()
+			if err != nil || !stopped {
 				c.closeNow()
 				return
 			}

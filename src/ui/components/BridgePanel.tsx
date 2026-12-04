@@ -1,7 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  type AskAnswer,
-  type AskOption,
   type CaptainMeta,
   type CaptainTask,
   type DriveFileInfo,
@@ -18,46 +16,69 @@ import {
   type WorktreeRecord,
 } from '../../shared/protocol';
 import { bridge, useJamEvents } from '../bridge';
-import { formatShortcut } from '../platform';
+import { formatShortcut, isMacOS } from '../platform';
+import { copyTextSafe } from '../utils/dom';
+import { formatBytes, isCaptainDrivePath, pathBasename } from '../utils/paths';
+import { resolvePathAgainstBase, type GenUiHostAction } from './chat/genUiHelpers';
+import { OverflowFadeText } from './chrome/AnchoredPortalMenu';
 import {
-  AgentEmbedWidget,
-  GenerativeHtmlWidget,
-  GenerativeUiBlock,
-  type GenUiHostAction,
-  resolvePathAgainstBase,
-} from './GenerativeUI';
+  PaneAddMenu,
+  type PanePickerDrilldown,
+  type PanePickerItem,
+  type PanePickerSubagentItem,
+} from './chrome/PaneAddMenu';
 import { Markdown } from './Markdown';
 import type { OpenUiHostAction } from './OpenUiAdapter';
 import {
+  CaptainAvatar,
   DotMatrix3x3,
   formatRelativeTime,
   IconAlertTriangle,
   IconArchive,
   IconCheck,
+  IconCheckSquare,
   IconChevDown,
+  IconClose,
+  IconCloud,
   IconCode,
   IconCopy,
-  IconDiff,
   IconEdit,
+  IconExpand,
   IconExternalLink,
   IconFile,
+  IconGitMerge,
+  IconLaptop,
   IconOverview,
   IconPlus,
+  IconPriority,
   IconRefresh,
+  IconReply,
   IconRightPanel,
   IconSearch,
   IconSend,
+  IconShield,
   IconSparkles,
+  IconTaskStatus,
   IconThread,
   IconTrash,
-  LiveTimer,
+  resolveThreadVisualStatus,
 } from './Icons';
 
 const LazyOpenUiBlock = React.lazy(() =>
   import('./OpenUiAdapter').then((m) => ({ default: m.OpenUiBlock })),
 );
+const LazyGenerativeUiBlock = React.lazy(() =>
+  import('./GenerativeUI').then((m) => ({ default: m.GenerativeUiBlock })),
+);
+const LazyGenerativeHtmlWidget = React.lazy(() =>
+  import('./GenerativeUI').then((m) => ({ default: m.GenerativeHtmlWidget })),
+);
+const LazyAgentEmbedWidget = React.lazy(() =>
+  import('./GenerativeUI').then((m) => ({ default: m.AgentEmbedWidget })),
+);
 
 export type BridgeTab = 'overview' | 'tasks' | 'drive' | 'artifacts';
+export type SecondaryBridgeTab = Exclude<BridgeTab, 'overview'>;
 
 export interface BridgePanelProps {
   captain: CaptainMeta;
@@ -67,11 +88,21 @@ export interface BridgePanelProps {
   asks: PendingAsk[];
   worktrees: WorktreeRecord[];
   activeTab: BridgeTab;
+  openBridgeTabs?: SecondaryBridgeTab[];
+  rightPaneMode?: 'bridge' | 'crew';
+  openCrewTabs?: Jam[];
+  activeCrewJam?: Jam | null;
+  crewHeaderActions?: React.ReactNode;
+  crewBody?: React.ReactNode;
   isDrawer?: boolean;
-  canSwitchToCrewSplit?: boolean;
-  splitCrewJam?: Jam | null;
-  onSwitchToCrewSplit?: () => void;
+  isExpanded?: boolean;
+  onToggleExpand?: () => void;
   onTabChange: (tab: BridgeTab) => void;
+  onCloseBridgeTab?: (tab: SecondaryBridgeTab) => void;
+  onSelectCrewTab?: (crewJamId: JamId, openDiff?: boolean) => void;
+  onCloseCrewTab?: (crewJamId: JamId) => void;
+  onOpenCrewStandalone?: (crewJamId: JamId) => void;
+  onFocusMainThread?: () => void;
   onClose: () => void;
   onSelectCrew: (crewJamId: JamId, openDiff?: boolean) => void;
   onOpenDispatchCrew: (defaultTaskId?: TaskId) => void;
@@ -122,191 +153,140 @@ const CORE_DRIVE_FILES: Array<{
   },
 ];
 
-function inferOptionDecision(opt: AskOption): 'approve' | 'deny' {
-  const k = opt.kind.toLowerCase();
-  const n = opt.name.toLowerCase();
-  if (
-    k.includes('reject') ||
-    k.includes('deny') ||
-    n.includes('deny') ||
-    n.includes('reject') ||
-    n.includes('拒绝') ||
-    n.includes('取消')
-  ) {
-    return 'deny';
-  }
-  return 'approve';
-}
-
-function isAlwaysOption(opt: AskOption): boolean {
-  const k = opt.kind.toLowerCase();
-  const n = opt.name.toLowerCase();
-  return k.includes('always') || n.includes('always') || n.includes('始终');
-}
-
-function formatPermissionOptionLabel(opt: AskOption, decision: 'approve' | 'deny'): string {
-  const low = opt.name.trim().toLowerCase();
-  const kind = opt.kind.trim().toLowerCase();
-  if (kind.includes('allow_always') || low === 'allow always') return '始终允许';
-  if (kind.includes('allow_once') || low === 'allow once' || low === 'allow') return '允许一次';
-  if (kind.includes('reject_always') || low === 'reject always') return '始终拒绝';
-  if (kind.includes('reject') || low === 'deny' || low === 'reject' || low === 'reject once') {
-    return '拒绝';
-  }
-  return opt.name || (decision === 'deny' ? '拒绝' : '允许');
-}
-
 function normalizeDrivePath(p?: string | null): string {
   if (!p) return '';
   return p.trim().replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-function normalizeFsPath(pathStr?: string | null): string {
-  if (!pathStr) return '';
-  return pathStr.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
-
-function isCaptainDrivePath(pathStr?: string | null, driveDir?: string | null): boolean {
-  const norm = normalizeFsPath(pathStr);
-  if (!norm) return true;
-  const normDrive = normalizeFsPath(driveDir);
-  if (normDrive && (norm === normDrive || norm.startsWith(`${normDrive}/`))) {
-    return true;
-  }
-  if (/\/drives\/cap_[a-z0-9]+(?:\/|$)/i.test(norm)) {
-    return true;
-  }
-  const base = norm.split('/').filter(Boolean).pop() || '';
-  if (/^cap_[0-9a-z]{10,}$/i.test(base)) {
-    return true;
-  }
-  return false;
-}
-
 function realRepoShortName(pathStr?: string | null, driveDir?: string | null): string {
   if (!pathStr || isCaptainDrivePath(pathStr, driveDir)) return '';
-  return pathStr.split(/[\\/]/).filter(Boolean).pop() || '';
-}
-
-function extractDigestExcerpt(markdown: string): string {
-  if (!markdown) return '';
-  const cleanedLines = markdown
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => {
-      if (!line) return false;
-      if (/^<!--.*-->$/.test(line)) return false;
-      if (/^#{1,3}\s*(digest|简报|阶段简报)\s*$/i.test(line)) return false;
-      return true;
-    })
-    .map((line) =>
-      line
-        .replace(/^#{1,6}\s+/, '')
-        .replace(/^[-*+]\s+/, '• ')
-        .replace(/\*\*(.+?)\*\*/g, '$1')
-        .replace(/`([^`]+)`/g, '$1'),
-    );
-  if (cleanedLines.length === 0) return '';
-  const joined = cleanedLines.slice(0, 4).join('\n');
-  return joined.length > 220 ? `${joined.slice(0, 219).trimEnd()}…` : joined;
+  return pathBasename(pathStr);
 }
 
 /* ==========================================================================
-   Capy 1:1 Precision 14px Status Ring & Priority Micro-Glyphs
+   Shared 2-Row Task / Ask Item (Capy 1:1 Precision)
    ========================================================================== */
 
-const TaskStatusGlyph: React.FC<{ status: TaskStatus | 'ask' }> = ({ status }) => {
-  if (status === 'ask' || status === 'needs_you') {
-    return (
-      <svg className="capy-rp-row-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="6" stroke="var(--danger)" strokeWidth="1.5" />
-        <path d="M8 5V8.5" stroke="var(--danger)" strokeWidth="1.5" strokeLinecap="round" />
-        <circle cx="8" cy="11" r="0.85" fill="var(--danger)" />
-      </svg>
-    );
-  }
-  if (status === 'in_progress' || status === 'in_review') {
-    return (
-      <svg className="capy-rp-row-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="6" stroke="var(--success)" strokeWidth="1.5" />
-        <path d="M8 2 A6 6 0 1 1 2 8 L8 8 Z" fill="var(--success)" />
-      </svg>
-    );
-  }
-  if (status === 'done') {
-    return (
-      <svg className="capy-rp-row-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="6.2" fill="var(--success)" />
-        <path d="M5.2 8.2L7.1 10.1L11 6" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
-  }
-  if (status === 'canceled') {
-    return (
-      <svg className="capy-rp-row-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="5.8" stroke="var(--fg-tertiary)" strokeWidth="1.35" opacity="0.7" />
-        <path d="M5.6 5.6L10.4 10.4M10.4 5.6L5.6 10.4" stroke="var(--fg-tertiary)" strokeWidth="1.35" strokeLinecap="round" opacity="0.75" />
-      </svg>
-    );
-  }
-  return (
-    <svg className="capy-rp-row-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="8" cy="8" r="5.8" stroke="var(--fg-tertiary)" strokeWidth="1.4" />
-    </svg>
-  );
-};
+interface CapyTaskRowProps {
+  status: TaskStatus | 'ask' | 'failed';
+  priority: TaskPriority;
+  title: string;
+  code: string;
+  captainAlias: string;
+  captainAvatar?: string | null;
+  captainAccentColor?: string | null;
+  linkedCrew?: Jam;
+  updatedAt: string;
+  boldTitle?: boolean;
+  canceled?: boolean;
+  onClick?: () => void;
+}
 
-const PriorityGlyph: React.FC<{ priority: TaskPriority }> = ({ priority }) => {
-  if (priority === 'urgent') {
-    return (
-      <span className="capy-prio-icon is-urgent" title="优先级：紧急" aria-label="紧急">
-        !
-      </span>
-    );
-  }
-  const activeBars = priority === 'high' ? 3 : priority === 'normal' ? 2 : 1;
+const CapyTaskRow: React.FC<CapyTaskRowProps> = ({
+  status,
+  priority,
+  title,
+  code,
+  captainAlias,
+  captainAvatar,
+  captainAccentColor,
+  linkedCrew,
+  updatedAt,
+  boldTitle,
+  canceled,
+  onClick,
+}) => {
+  const crewVisual = linkedCrew
+    ? resolveThreadVisualStatus({
+        status: linkedCrew.status,
+        needsYou: linkedCrew.finalState === 'pending_user',
+        unread: Boolean(linkedCrew.unread),
+      })
+    : null;
+
   return (
-    <span
-      className={`capy-prio-icon is-${priority}`}
-      title={`优先级：${priority === 'high' ? '高' : priority === 'normal' ? '普通' : '低'}`}
-      aria-label={`优先级 ${priority === 'high' ? '高' : priority === 'normal' ? '普通' : '低'}`}
+    <button
+      type="button"
+      className={`capy-rp-row capy-rp-task-row is-clickable ${canceled ? 'is-canceled' : ''}`}
+      onClick={onClick}
     >
-      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-        <rect
-          x="1.5"
-          y="8.5"
-          width="2.4"
-          height="4"
-          rx="0.7"
-          fill="currentColor"
-          opacity={activeBars >= 1 ? 0.85 : 0.25}
-        />
-        <rect
-          x="5.8"
-          y="5.5"
-          width="2.4"
-          height="7"
-          rx="0.7"
-          fill="currentColor"
-          opacity={activeBars >= 2 ? 0.85 : 0.25}
-        />
-        <rect
-          x="10.1"
-          y="2.5"
-          width="2.4"
-          height="10"
-          rx="0.7"
-          fill="currentColor"
-          opacity={activeBars >= 3 ? 0.85 : 0.25}
-        />
-      </svg>
-    </span>
+      <div className="capy-rp-row-top">
+        <IconTaskStatus status={status} size={14} className="capy-rp-row-icon" />
+        <OverflowFadeText
+          className={`capy-rp-row-title ${boldTitle ? 'is-strong' : ''}`}
+          title={title}
+        >
+          {title}
+        </OverflowFadeText>
+        <IconPriority priority={priority} size={14} className="capy-rp-row-prio" />
+      </div>
+      <div className="capy-rp-row-meta">
+        <span className="capy-rp-meta-code">{code}</span>
+        {linkedCrew ? (
+          <>
+            <span className="capy-rp-meta-prep">with</span>
+            {crewVisual?.dotGrid && (
+              <DotMatrix3x3
+                state={crewVisual.dotGrid}
+                tone={crewVisual.dotGrid === 'failed' ? 'danger' : 'muted'}
+                small
+              />
+            )}
+            <span className="capy-rp-meta-name truncate">
+              {linkedCrew.code}
+              {linkedCrew.title && linkedCrew.title !== linkedCrew.code
+                ? ` ${linkedCrew.title}`
+                : ''}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="capy-rp-meta-prep">for</span>
+            <CaptainAvatar
+              avatar={captainAvatar ?? 'helm'}
+              name={captainAlias}
+              size={12}
+              accentColor={captainAccentColor}
+              flat
+            />
+            <span className="capy-rp-meta-name truncate">{captainAlias}</span>
+          </>
+        )}
+        <span className="capy-rp-row-time">{formatRelativeTime(updatedAt)}</span>
+      </div>
+    </button>
   );
 };
 
 /* ==========================================================================
    BridgePanel Root (Independent Floating Rounded White Card)
    ========================================================================== */
+
+type PendingRightSwitch =
+  | { kind: 'bridge'; tab: BridgeTab }
+  | { kind: 'crew'; crewId: JamId; openDiff?: boolean }
+  | { kind: 'close_drive' };
+
+const SECONDARY_TAB_META: Record<
+  SecondaryBridgeTab,
+  { label: string; title: string; icon: React.ReactNode }
+> = {
+  tasks: {
+    label: '议题',
+    title: '任务与议题看板',
+    icon: <IconCheckSquare size={14} />,
+  },
+  drive: {
+    label: '云盘',
+    title: 'Captain Drive 共享文件',
+    icon: <IconFile size={14} />,
+  },
+  artifacts: {
+    label: '产物',
+    title: '产物中心：查看本对话交互视图与报告文件',
+    icon: <IconSparkles size={14} />,
+  },
+};
 
 const BridgePanelInner: React.FC<BridgePanelProps> = ({
   captain,
@@ -316,11 +296,21 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
   asks,
   worktrees,
   activeTab,
+  openBridgeTabs = [],
+  rightPaneMode = 'bridge',
+  openCrewTabs = [],
+  activeCrewJam = null,
+  crewHeaderActions,
+  crewBody,
   isDrawer = false,
-  canSwitchToCrewSplit = false,
-  splitCrewJam = null,
-  onSwitchToCrewSplit,
+  isExpanded = false,
+  onToggleExpand,
   onTabChange,
+  onCloseBridgeTab,
+  onSelectCrewTab,
+  onCloseCrewTab,
+  onOpenCrewStandalone,
+  onFocusMainThread,
   onClose,
   onSelectCrew,
   onOpenDispatchCrew,
@@ -335,33 +325,74 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
     mode?: 'preview' | 'edit';
   } | null>(null);
   const [driveDirty, setDriveDirty] = useState(false);
-  const [pendingTabSwitch, setPendingTabSwitch] = useState<BridgeTab | null>(null);
+  const [pendingTabSwitch, setPendingTabSwitch] = useState<PendingRightSwitch | null>(null);
+  const [overviewClosed, setOverviewClosed] = useState(false);
+
+  const isCrewViewActive = Boolean(rightPaneMode === 'crew' && activeCrewJam && crewBody);
 
   useEffect(() => {
     setFocusedTask(null);
     setDriveOpenRequest(null);
     setDriveDirty(false);
     setPendingTabSwitch(null);
+    setOverviewClosed(false);
   }, [captain.jamId]);
 
   useEffect(() => {
-    if (activeTab !== 'drive') {
+    if (!isCrewViewActive && activeTab === 'overview') {
+      setOverviewClosed(false);
+    }
+  }, [activeTab, isCrewViewActive]);
+
+  useEffect(() => {
+    if (isCrewViewActive || activeTab !== 'drive') {
       setDriveDirty(false);
       setPendingTabSwitch(null);
     }
-  }, [activeTab]);
+  }, [activeTab, isCrewViewActive]);
 
   const requestTabChange = useCallback(
     (nextTab: BridgeTab) => {
-      if (nextTab === activeTab) return;
-      if (activeTab === 'drive' && driveDirty) {
-        setPendingTabSwitch(nextTab);
+      if (nextTab === 'overview') {
+        setOverviewClosed(false);
+      }
+      if (!isCrewViewActive && nextTab === activeTab) return;
+      if (!isCrewViewActive && activeTab === 'drive' && driveDirty) {
+        setPendingTabSwitch({ kind: 'bridge', tab: nextTab });
         return;
       }
       setPendingTabSwitch(null);
       onTabChange(nextTab);
     },
-    [activeTab, driveDirty, onTabChange],
+    [activeTab, driveDirty, isCrewViewActive, onTabChange],
+  );
+
+  const handleOpenCrewInRightPane = useCallback(
+    (crewJamId: JamId, openDiff?: boolean) => {
+      if (!isCrewViewActive && activeTab === 'drive' && driveDirty) {
+        setPendingTabSwitch({ kind: 'crew', crewId: crewJamId, openDiff });
+        return;
+      }
+      setPendingTabSwitch(null);
+      if (onSelectCrewTab) {
+        onSelectCrewTab(crewJamId, openDiff);
+      } else {
+        onSelectCrew(crewJamId, openDiff);
+      }
+    },
+    [activeTab, driveDirty, isCrewViewActive, onSelectCrew, onSelectCrewTab],
+  );
+
+  const requestCloseSecondaryTab = useCallback(
+    (tab: SecondaryBridgeTab) => {
+      if (tab === 'drive' && !isCrewViewActive && activeTab === 'drive' && driveDirty) {
+        setPendingTabSwitch({ kind: 'close_drive' });
+        return;
+      }
+      setPendingTabSwitch(null);
+      onCloseBridgeTab?.(tab);
+    },
+    [activeTab, driveDirty, isCrewViewActive, onCloseBridgeTab],
   );
 
   const handleJumpToTask = useCallback(
@@ -399,7 +430,7 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
           const matched = crewList.find((c) => c.code.toUpperCase() === codeUpper);
           if (matched) targetId = matched.id;
         }
-        if (targetId) onSelectCrew(targetId, Boolean(action.openDiff));
+        if (targetId) handleOpenCrewInRightPane(targetId, Boolean(action.openDiff));
         return;
       }
       if (action.type === 'open_file') {
@@ -411,18 +442,23 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
         return;
       }
       if (action.type === 'copy') {
-        void navigator.clipboard?.writeText(action.text);
+        void copyTextSafe(action.text);
         return;
       }
       if (action.type === 'fill_prompt' || action.type === 'send_prompt') {
-        window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: action }));
+        window.dispatchEvent(
+          new CustomEvent('captain-genui-action', {
+            detail: { ...action, targetJamId: captain.jamId },
+          }),
+        );
       }
     },
     [
       onGenUiAction,
       requestTabChange,
       crewList,
-      onSelectCrew,
+      handleOpenCrewInRightPane,
+      captain.jamId,
       captain.defaultWorkspacePath,
       captain.driveDir,
     ],
@@ -435,6 +471,14 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
     [asks],
   );
+
+  const liveAsksByJamId = useMemo(() => {
+    const map = new Map<JamId, number>();
+    for (const ask of liveAsks) {
+      map.set(ask.jamId, (map.get(ask.jamId) ?? 0) + 1);
+    }
+    return map;
+  }, [liveAsks]);
 
   const activeCrew = useMemo(
     () =>
@@ -449,102 +493,423 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
     [tasks],
   );
 
-  const hasWorkingCrew = useMemo(
-    () => crewList.some((c) => c.status === 'working'),
-    [crewList],
+  const visibleSecondaryTabs = useMemo(() => {
+    const list = [...openBridgeTabs];
+    if (!isCrewViewActive && activeTab !== 'overview' && !list.includes(activeTab)) {
+      list.push(activeTab);
+    }
+    return list;
+  }, [activeTab, isCrewViewActive, openBridgeTabs]);
+
+  const activeWorktrees = useMemo(
+    () =>
+      worktrees.filter(
+        (w) =>
+          w.status === 'active' &&
+          (w.captainId === captain.jamId ||
+            crewList.some((c) => c.id === w.jamId || c.worktreeId === w.id)),
+      ),
+    [captain.jamId, crewList, worktrees],
+  );
+
+  const rightMenuSurfaces = useMemo<PanePickerItem[]>(
+    () => [
+      {
+        id: 'overview',
+        label: '概览',
+        icon: <IconOverview size={14} />,
+        checked: !isCrewViewActive && !overviewClosed && activeTab === 'overview',
+        keywords: ['overview', 'digest', '概览'],
+        onSelect: () => requestTabChange('overview'),
+      },
+      {
+        id: 'tasks',
+        label: '议题',
+        icon: <IconCheckSquare size={14} />,
+        badge: openTaskCount > 0 ? String(openTaskCount) : undefined,
+        checked: !isCrewViewActive && activeTab === 'tasks',
+        keywords: ['tasks', 'issues', '任务', '议题'],
+        onSelect: () => requestTabChange('tasks'),
+      },
+      {
+        id: 'drive',
+        label: '云盘',
+        icon: <IconFile size={14} />,
+        checked: !isCrewViewActive && activeTab === 'drive',
+        keywords: ['drive', 'files', 'notes', '文件', '云盘'],
+        onSelect: () => requestTabChange('drive'),
+      },
+      {
+        id: 'artifacts',
+        label: '产物',
+        icon: <IconSparkles size={14} />,
+        checked: !isCrewViewActive && activeTab === 'artifacts',
+        keywords: ['artifacts', 'genui', '产物'],
+        onSelect: () => requestTabChange('artifacts'),
+      },
+    ],
+    [activeTab, isCrewViewActive, openTaskCount, overviewClosed, requestTabChange],
+  );
+
+  const handleCloseOverview = useCallback(() => {
+    const nextSecondary = visibleSecondaryTabs[0];
+    if (nextSecondary) {
+      setOverviewClosed(true);
+      onTabChange(nextSecondary);
+      return;
+    }
+    const nextCrew = openCrewTabs[0];
+    if (nextCrew) {
+      setOverviewClosed(true);
+      handleOpenCrewInRightPane(nextCrew.id);
+      return;
+    }
+    onClose();
+  }, [handleOpenCrewInRightPane, onClose, onTabChange, openCrewTabs, visibleSecondaryTabs]);
+
+  const rightMenuQuickActions = useMemo<PanePickerItem[]>(
+    () => [
+      {
+        id: 'dispatch-crew',
+        label: '派发新船员',
+        icon: <IconPlus size={13.5} />,
+        shortcut: isMacOS() ? '⌘⇧S' : 'Ctrl+Shift+S',
+        keywords: ['crew', 'subagent', 'dispatch', '新建', '派发'],
+        onSelect: () => onOpenDispatchCrew(),
+      },
+    ],
+    [onOpenDispatchCrew],
+  );
+
+  const rightMenuDrilldowns = useMemo<PanePickerDrilldown[]>(() => {
+    const sortedCrews = [...crewList].sort(
+      (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
+    );
+    const crewItems: PanePickerItem[] = sortedCrews.map((crew) => {
+      const crewDesc =
+        (crew.title && crew.title !== crew.code ? crew.title : crew.lastSummary) || '后台会话';
+      const badge =
+        crew.status === 'working'
+          ? '运行中'
+          : crew.status === 'waiting'
+            ? '待审批'
+            : crew.status === 'archived' || crew.settledAt
+              ? '已归档'
+              : undefined;
+      return {
+        id: crew.id,
+        label: crew.code,
+        description: crewDesc,
+        icon:
+          crew.status === 'working' ? (
+            <DotMatrix3x3 state="working" tone="muted" />
+          ) : (
+            <IconThread size={13} />
+          ),
+        badge,
+        checked: isCrewViewActive && activeCrewJam?.id === crew.id,
+        keywords: [crew.code, crewDesc, crew.model || ''],
+        onSelect: () => handleOpenCrewInRightPane(crew.id, false),
+      };
+    });
+
+    const wtItems: PanePickerItem[] = activeWorktrees.map((wt) => {
+      const matchingCrew = crewList.find((c) => c.id === wt.jamId || c.worktreeId === wt.id);
+      return {
+        id: wt.id,
+        label: wt.branch,
+        description: matchingCrew
+          ? `${matchingCrew.code}${matchingCrew.title ? ` · ${matchingCrew.title}` : ''}`
+          : pathBasename(wt.wtPath) || wt.wtPath,
+        icon: <IconGitMerge size={13} />,
+        disabled: !matchingCrew,
+        keywords: [wt.branch, wt.wtPath, matchingCrew?.code || ''],
+        onSelect: () => {
+          if (matchingCrew) {
+            handleOpenCrewInRightPane(matchingCrew.id, true);
+          }
+        },
+      };
+    });
+
+    return [
+      {
+        id: 'all-crew-chats',
+        label: '所有船员会话',
+        icon: <IconThread size={13.5} />,
+        count: crewItems.length,
+        searchPlaceholder: '搜索船员代号或任务',
+        emptyText: '尚未派发船员会话',
+        items: crewItems,
+      },
+      {
+        id: 'active-branches',
+        label: '活跃分支',
+        icon: <IconGitMerge size={13.5} />,
+        count: wtItems.length,
+        searchPlaceholder: '搜索 Worktree 分支名',
+        emptyText: '当前暂无活跃分支',
+        items: wtItems,
+      },
+    ];
+  }, [activeCrewJam?.id, activeWorktrees, crewList, handleOpenCrewInRightPane, isCrewViewActive]);
+
+  const rightMenuSubagents = useMemo<PanePickerSubagentItem[]>(
+    () =>
+      activeCrew.map((crew) => {
+        const crewHasAsk = (liveAsksByJamId.get(crew.id) ?? 0) > 0;
+        const crewVisual = resolveThreadVisualStatus({
+          status: crew.status,
+          needsYou: crewHasAsk || crew.finalState === 'pending_user',
+          unread: Boolean(crew.unread),
+        });
+        const desc =
+          (crew.title && crew.title !== crew.code ? crew.title : crew.lastSummary) ||
+          '后台船员会话';
+        const isRemoteCloud = crew.executionTarget === 'remote_ssh';
+        const isReviewer = crew.crewRole === 'reviewer';
+        return {
+          id: crew.id,
+          code: crew.code,
+          description: desc,
+          icon: crewVisual.dotGrid ? (
+            <DotMatrix3x3 state={crewVisual.dotGrid} tone="muted" />
+          ) : (
+            <IconThread size={13} />
+          ),
+          checked: isCrewViewActive && activeCrewJam?.id === crew.id,
+          unread: crewVisual.showAttentionDot,
+          badge:
+            isReviewer || isRemoteCloud ? (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                {isReviewer && <IconShield size={11} />}
+                {isRemoteCloud && <IconCloud size={11} />}
+              </span>
+            ) : undefined,
+          onSelect: () => handleOpenCrewInRightPane(crew.id, false),
+        };
+      }),
+    [activeCrew, activeCrewJam?.id, handleOpenCrewInRightPane, isCrewViewActive, liveAsksByJamId],
   );
 
   return (
     <aside
-      className={`capy-side-card bridge-panel ${isDrawer ? 'is-drawer' : ''} ${activeTab === 'artifacts' ? 'has-artifacts-active' : ''}`}
+      className={`capy-side-card bridge-panel ${isDrawer ? 'is-drawer' : ''} ${
+        isCrewViewActive ? 'is-crew-active' : ''
+      } ${!isCrewViewActive && activeTab === 'artifacts' ? 'has-artifacts-active' : ''}`}
+      aria-label={
+        isCrewViewActive && activeCrewJam ? `右侧窗格 · ${activeCrewJam.code}` : '右侧面板'
+      }
     >
-      {/* 44px Capy-style Flat Header Tab Row */}
+      {/* 44px Unified Right Panel Header */}
       <header className="capy-side-header">
-        <div className="capy-side-tabs" role="tablist" aria-label="舰桥面板">
-          {canSwitchToCrewSplit && onSwitchToCrewSplit && crewList.length > 0 && (
+        <div className="capy-side-header-left">
+          <div className="pane-tab-scroller" role="tablist" aria-label="右侧面板">
+            {!overviewClosed && (
+              <div
+                role="tab"
+                tabIndex={!isCrewViewActive && activeTab === 'overview' ? 0 : -1}
+                aria-selected={!isCrewViewActive && activeTab === 'overview'}
+                title="概览"
+                className={`capy-side-tab capy-pane-tab is-closable ${
+                  !isCrewViewActive && activeTab === 'overview' ? 'active' : ''
+                }`}
+                onClick={() => requestTabChange('overview')}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    requestTabChange('overview');
+                  }
+                }}
+              >
+                <IconOverview size={14} className="capy-pane-tab-icon" />
+                <span className="capy-pane-tab-label">概览</span>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="capy-pane-tab-close"
+                  title="关闭概览"
+                  aria-label="关闭概览"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCloseOverview();
+                  }}
+                >
+                  <IconClose size={14} />
+                </button>
+              </div>
+            )}
+
+            {visibleSecondaryTabs.map((tabKey) => {
+              const meta = SECONDARY_TAB_META[tabKey];
+              const isActive = !isCrewViewActive && activeTab === tabKey;
+              return (
+                <div
+                  key={tabKey}
+                  role="tab"
+                  tabIndex={isActive ? 0 : -1}
+                  aria-selected={isActive}
+                  title={meta.title}
+                  className={`capy-side-tab capy-pane-tab is-closable ${isActive ? 'active' : ''}`}
+                  onClick={() => requestTabChange(tabKey)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      requestTabChange(tabKey);
+                    }
+                  }}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && onCloseBridgeTab) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      requestCloseSecondaryTab(tabKey);
+                    }
+                  }}
+                >
+                  {meta.icon}
+                  <span className="capy-pane-tab-label">{meta.label}</span>
+                  {tabKey === 'tasks' && openTaskCount > 0 && (
+                    <span className="capy-side-tab-count">{openTaskCount}</span>
+                  )}
+                  {onCloseBridgeTab && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="capy-pane-tab-close"
+                      title={`关闭${meta.label}标签`}
+                      aria-label={`关闭 ${meta.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        requestCloseSecondaryTab(tabKey);
+                      }}
+                    >
+                      <IconClose size={14} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            {openCrewTabs.map((crew) => {
+              const isActive = isCrewViewActive && activeCrewJam?.id === crew.id;
+              const crewHasAsk = (liveAsksByJamId.get(crew.id) ?? 0) > 0;
+              const crewVisual = resolveThreadVisualStatus({
+                status: crew.status,
+                needsYou: crewHasAsk || crew.finalState === 'pending_user',
+                unread: Boolean(crew.unread),
+              });
+              const crewTitle = (crew.title && crew.title !== crew.code ? crew.title : '') || crew.code;
+              return (
+                <div
+                  key={crew.id}
+                  role="tab"
+                  tabIndex={isActive ? 0 : -1}
+                  aria-selected={isActive}
+                  title={crewTitle !== crew.code ? `${crew.code} · ${crewTitle}` : crew.code}
+                  className={`capy-side-tab capy-pane-tab is-crew is-closable ${isActive ? 'active' : ''}`}
+                  onClick={() => handleOpenCrewInRightPane(crew.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleOpenCrewInRightPane(crew.id);
+                    }
+                  }}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && onCloseCrewTab) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onCloseCrewTab(crew.id);
+                    }
+                  }}
+                >
+                  {crewVisual.dotGrid ? (
+                    <DotMatrix3x3
+                      state={crewVisual.dotGrid}
+                      tone={crewVisual.dotGrid === 'failed' ? 'danger' : 'muted'}
+                    />
+                  ) : crew.status === 'archived' || crew.settledAt ? (
+                    <IconArchive size={14} className="capy-pane-tab-icon" />
+                  ) : (
+                    <IconThread size={14} className="capy-pane-tab-icon" />
+                  )}
+                  <OverflowFadeText
+                    className={`capy-pane-tab-title ${
+                      crewVisual.emphasizeTitle ? 'is-unread' : ''
+                    }`}
+                  >
+                    {crewTitle}
+                  </OverflowFadeText>
+                  {crewVisual.showAttentionDot && (
+                    <span className="unread-blue-dot" aria-label="待你处理" />
+                  )}
+                  {onCloseCrewTab && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="capy-pane-tab-close"
+                      title={`关闭 ${crew.code} 标签`}
+                      aria-label={`关闭 ${crew.code}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCloseCrewTab(crew.id);
+                      }}
+                    >
+                      <IconClose size={14} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <PaneAddMenu
+            title={captain.alias}
+            triggerTitle="打开标签页"
+            triggerLabel="打开右侧面板标签页"
+            surfaces={rightMenuSurfaces}
+            quickActions={rightMenuQuickActions}
+            drilldownGroupLabel="小队"
+            drilldowns={rightMenuDrilldowns}
+            subagentsLabel="子智能体"
+            subagents={rightMenuSubagents}
+            subagentsEmptyText="暂无活跃船员，点击「派发新船员」即可创建"
+          />
+        </div>
+
+        <div className="capy-card-actions">
+          {isCrewViewActive ? crewHeaderActions : null}
+
+          {!isDrawer && onToggleExpand && (
             <button
               type="button"
-              role="tab"
-              aria-selected={false}
-              className="capy-side-tab capy-side-tab-crew"
-              title={
-                splitCrewJam
-                  ? `切回船员实时分屏（${splitCrewJam.code}${splitCrewJam.title ? ` · ${splitCrewJam.title}` : ''}）`
-                  : '切回船员实时分屏会话'
-              }
-              onClick={onSwitchToCrewSplit}
+              className="capy-header-icon-btn"
+              title={isExpanded ? '还原分屏' : '展开右侧窗格'}
+              aria-label={isExpanded ? '还原分屏' : '展开右侧窗格'}
+              onClick={onToggleExpand}
             >
-              {hasWorkingCrew ? <DotMatrix3x3 small /> : <IconThread size={13} />}
-              <span>{splitCrewJam ? splitCrewJam.code : '船员'}</span>
-              <span className="capy-side-tab-count">
-                {activeCrew.length > 0 ? activeCrew.length : crewList.length}
-              </span>
+              <IconExpand size={14} />
             </button>
           )}
 
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === 'overview'}
-            className={`capy-side-tab ${activeTab === 'overview' ? 'active' : ''}`}
-            onClick={() => requestTabChange('overview')}
+            className="capy-header-icon-btn is-active"
+            title="收起右侧面板"
+            aria-label="收起右侧面板"
+            onClick={onClose}
           >
-            <IconOverview size={13.5} />
-            <span>概览</span>
-            {liveAsks.length > 0 && (
-              <span className="capy-side-tab-badge danger">{liveAsks.length}</span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'tasks'}
-            className={`capy-side-tab ${activeTab === 'tasks' ? 'active' : ''}`}
-            onClick={() => requestTabChange('tasks')}
-          >
-            <span>任务</span>
-            {openTaskCount > 0 && <span className="capy-side-tab-count">{openTaskCount}</span>}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'drive'}
-            className={`capy-side-tab ${activeTab === 'drive' ? 'active' : ''}`}
-            onClick={() => requestTabChange('drive')}
-          >
-            <span>Drive</span>
-            {driveDirty && activeTab === 'drive' && (
-              <span className="capy-tab-alert-dot" title="有未保存修改" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'artifacts'}
-            className={`capy-side-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
-            onClick={() => requestTabChange('artifacts')}
-            title="产物中心：查看本对话交互视图与报告文件"
-          >
-            <IconSparkles size={13} />
-            <span>产物</span>
+            <IconRightPanel size={14} />
           </button>
         </div>
-
-        <button
-          type="button"
-          className="capy-header-icon-btn"
-          title="收起右侧舰桥面板"
-          aria-label="收起右侧舰桥面板"
-          onClick={onClose}
-        >
-          <IconRightPanel size={15} />
-        </button>
       </header>
 
-      {/* Unsaved Drive draft confirmation when switching tabs */}
+      {/* Unsaved Drive draft confirmation when switching/closing tabs */}
       {pendingTabSwitch && (
         <div className="capy-drive-confirm-bar" role="alert">
           <span>当前文档有未保存修改，放弃并切换标签页？</span>
@@ -556,7 +921,14 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
                 const target = pendingTabSwitch;
                 setPendingTabSwitch(null);
                 setDriveDirty(false);
-                onTabChange(target);
+                if (target.kind === 'bridge') {
+                  onTabChange(target.tab);
+                } else if (target.kind === 'crew') {
+                  if (onSelectCrewTab) onSelectCrewTab(target.crewId, target.openDiff);
+                  else onSelectCrew(target.crewId, target.openDiff);
+                } else {
+                  onCloseBridgeTab?.('drive');
+                }
               }}
             >
               放弃并切换
@@ -573,60 +945,68 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
       )}
 
       {/* Body */}
-      <div className="capy-side-body">
-        {activeTab === 'overview' && (
-          <BridgeOverviewTab
-            captainId={captain.jamId}
-            captainAlias={captain.alias}
-            workspacePath={captain.defaultWorkspacePath}
-            driveDir={captain.driveDir}
-            liveAsks={liveAsks}
-            tasks={tasks}
-            activeCrew={activeCrew}
-            worktrees={worktrees}
-            onSelectCrew={onSelectCrew}
-            onOpenDispatchCrew={onOpenDispatchCrew}
-            onRequestArchiveCrew={onRequestArchiveCrew}
-            onSwitchToTasks={handleJumpToTask}
-            onOpenDigest={(mode) => handleJumpToDriveFile('DIGEST.md', mode)}
-            onGenUiAction={handleBridgeGenUiAction}
-            onPreviewImage={onPreviewImage}
-          />
-        )}
+      {isCrewViewActive ? (
+        <div className="capy-main-card-body">{crewBody}</div>
+      ) : (
+        <div className="capy-side-body">
+          {activeTab === 'overview' && (
+            <BridgeOverviewTab
+              captainId={captain.jamId}
+              captainAlias={captain.alias}
+              captainAvatar={captain.avatar}
+              captainAccentColor={captain.accentColor}
+              driveDir={captain.driveDir}
+              liveAsks={liveAsks}
+              tasks={tasks}
+              crewList={crewList}
+              activeCrew={activeCrew}
+              onSelectCrew={handleOpenCrewInRightPane}
+              onOpenCrewStandalone={onOpenCrewStandalone}
+              onFocusMainThread={onFocusMainThread}
+              onCloseCrewTab={onCloseCrewTab}
+              onRequestArchiveCrew={onRequestArchiveCrew}
+              onSwitchToTasks={handleJumpToTask}
+              onOpenDriveTab={() => requestTabChange('drive')}
+              onOpenDriveFile={(relPath) => handleJumpToDriveFile(relPath, 'preview')}
+            />
+          )}
 
-        {activeTab === 'tasks' && (
-          <BridgeTasksTab
-            captainId={captain.jamId}
-            captainAlias={captain.alias}
-            tasks={tasks}
-            crewList={crewList}
-            focusedTask={focusedTask}
-            onSelectCrew={onSelectCrew}
-            onOpenDispatchCrew={onOpenDispatchCrew}
-          />
-        )}
+          {activeTab === 'tasks' && (
+            <BridgeTasksTab
+              captainId={captain.jamId}
+              captainAlias={captain.alias}
+              captainAvatar={captain.avatar}
+              captainAccentColor={captain.accentColor}
+              tasks={tasks}
+              crewList={crewList}
+              focusedTask={focusedTask}
+              onSelectCrew={handleOpenCrewInRightPane}
+              onOpenDispatchCrew={onOpenDispatchCrew}
+            />
+          )}
 
-        {activeTab === 'drive' && (
-          <BridgeDriveTab
-            captain={captain}
-            openRequest={driveOpenRequest}
-            onDirtyChange={setDriveDirty}
-            onGenUiAction={handleBridgeGenUiAction}
-            onPreviewImage={onPreviewImage}
-          />
-        )}
+          {activeTab === 'drive' && (
+            <BridgeDriveTab
+              captain={captain}
+              openRequest={driveOpenRequest}
+              onDirtyChange={setDriveDirty}
+              onGenUiAction={handleBridgeGenUiAction}
+              onPreviewImage={onPreviewImage}
+            />
+          )}
 
-        {activeTab === 'artifacts' && (
-          <BridgeArtifactsTab
-            captain={captain}
-            captainJam={captainJam}
-            crewList={crewList}
-            onOpenDriveFile={(relPath, mode) => handleJumpToDriveFile(relPath, mode)}
-            onGenUiAction={handleBridgeGenUiAction}
-            onPreviewImage={onPreviewImage}
-          />
-        )}
-      </div>
+          {activeTab === 'artifacts' && (
+            <BridgeArtifactsTab
+              captain={captain}
+              captainJam={captainJam}
+              crewList={crewList}
+              onOpenDriveFile={(relPath, mode) => handleJumpToDriveFile(relPath, mode)}
+              onGenUiAction={handleBridgeGenUiAction}
+              onPreviewImage={onPreviewImage}
+            />
+          )}
+        </div>
+      )}
     </aside>
   );
 };
@@ -634,88 +1014,85 @@ const BridgePanelInner: React.FC<BridgePanelProps> = ({
 export const BridgePanel = React.memo(BridgePanelInner);
 
 /* ==========================================================================
-   Tab 1: 概览 — DIGEST 摘要 + 需要你 + 进行中 + 活跃船员
+   Tab 1: 概览 — Capy 1:1 五区块布局 (需要你 / 进行中 / 会话 / 子智能体 / 云盘)
    ========================================================================== */
 
-const OVERVIEW_TASK_LIMIT = 10;
+const OVERVIEW_ROW_LIMIT = 10;
 
 const BridgeOverviewTab: React.FC<{
   captainId: string;
   captainAlias: string;
-  workspacePath?: string;
+  captainAvatar?: string | null;
+  captainAccentColor?: string | null;
   driveDir?: string;
   liveAsks: PendingAsk[];
   tasks: CaptainTask[];
+  crewList: Jam[];
   activeCrew: Jam[];
-  worktrees: WorktreeRecord[];
   onSelectCrew: (crewJamId: JamId, openDiff?: boolean) => void;
-  onOpenDispatchCrew: (defaultTaskId?: TaskId) => void;
+  onOpenCrewStandalone?: (crewJamId: JamId) => void;
+  onFocusMainThread?: () => void;
+  onCloseCrewTab?: (crewJamId: JamId) => void;
   onRequestArchiveCrew: (crewJam: Jam) => void;
   onSwitchToTasks: (taskId?: TaskId) => void;
-  onOpenDigest: (mode?: 'preview' | 'edit') => void;
-  onGenUiAction?: (action: GenUiHostAction) => void;
-  onPreviewImage?: (src: string, alt?: string) => void;
+  onOpenDriveTab: () => void;
+  onOpenDriveFile: (relPath: string) => void;
 }> = ({
   captainId,
   captainAlias,
-  workspacePath,
+  captainAvatar,
+  captainAccentColor,
   driveDir,
   liveAsks,
   tasks,
+  crewList,
   activeCrew,
-  worktrees,
   onSelectCrew,
-  onOpenDispatchCrew,
+  onOpenCrewStandalone,
+  onFocusMainThread,
+  onCloseCrewTab,
   onRequestArchiveCrew,
   onSwitchToTasks,
-  onOpenDigest,
-  onGenUiAction,
-  onPreviewImage,
+  onOpenDriveTab,
+  onOpenDriveFile,
 }) => {
-  const [busyAskId, setBusyAskId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [clarifyReplies, setClarifyReplies] = useState<Record<string, string>>({});
-  const [clarifySelections, setClarifySelections] = useState<Record<string, string | null>>({});
-  const [digestExcerpt, setDigestExcerpt] = useState<string>('');
-  const [digestExpanded, setDigestExpanded] = useState(false);
-  const [digestShowSource, setDigestShowSource] = useState(false);
-  const [digestFull, setDigestFull] = useState('');
+  const [driveFiles, setDriveFiles] = useState<DriveFileInfo[]>([]);
   const [collapsed, setCollapsed] = useState<{
     needsYou: boolean;
     inProgress: boolean;
-    crew: boolean;
-  }>({ needsYou: false, inProgress: false, crew: false });
+    sessions: boolean;
+    subagents: boolean;
+    drive: boolean;
+  }>({
+    needsYou: false,
+    inProgress: false,
+    sessions: false,
+    subagents: false,
+    drive: false,
+  });
   const [showAllInProgress, setShowAllInProgress] = useState(false);
+  const [showAllSessions, setShowAllSessions] = useState(false);
 
-  const loadDigest = useCallback(async () => {
+  const loadOverviewDrive = useCallback(async () => {
     try {
-      const res = await bridge.readDriveFile(captainId, 'DIGEST.md');
-      const raw = (res.content ?? '').trim();
-      setDigestFull(raw);
-      setDigestExcerpt(extractDigestExcerpt(raw));
+      const res = await bridge.listDriveFiles(captainId);
+      setDriveFiles((res.files ?? []).filter((f) => !f.isDir));
     } catch {
-      setDigestFull('');
-      setDigestExcerpt('');
+      setDriveFiles([]);
     }
   }, [captainId]);
 
   useEffect(() => {
-    setDigestExpanded(false);
-    void loadDigest();
-  }, [loadDigest]);
-
-  useEffect(() => {
+    void loadOverviewDrive();
     return bridge.onDriveChanged((info) => {
-      if (info.captainId !== captainId) return;
-      const norm = normalizeDrivePath(info.path).toLowerCase();
-      if (!norm || norm === 'digest.md') {
-        void loadDigest();
+      if (info.captainId === captainId) {
+        void loadOverviewDrive();
       }
     });
-  }, [captainId, loadDigest]);
+  }, [captainId, loadOverviewDrive]);
 
-  const crewById = useMemo(() => new Map(activeCrew.map((c) => [c.id, c])), [activeCrew]);
-  const worktreesById = useMemo(() => new Map(worktrees.map((w) => [w.id, w])), [worktrees]);
+  const crewById = useMemo(() => new Map(crewList.map((c) => [c.id, c])), [crewList]);
 
   const needsYouTasks = useMemo(
     () =>
@@ -747,587 +1124,439 @@ const BridgeOverviewTab: React.FC<{
       });
   }, [tasks]);
 
+  const subagentCrews = useMemo(
+    () =>
+      crewList
+        .filter(
+          (c) =>
+            c.status !== 'archived' &&
+            (Boolean(c.crewRole) || Boolean(c.taskId) || Boolean(c.worktreeId)),
+        )
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)),
+    [crewList],
+  );
+
+  const thumbDriveFiles = useMemo(() => {
+    const nonEmpty = driveFiles.filter((f) => !f.isDir);
+    if (nonEmpty.length > 0) return nonEmpty.slice(0, 12);
+    return CORE_DRIVE_FILES.map((core) => ({
+      path: core.path,
+      size: 0,
+      updatedAt: '',
+      isDir: false,
+      category: 'core',
+    })) as DriveFileInfo[];
+  }, [driveFiles]);
+
   const needsYouTotal = liveAsks.length + needsYouTasks.length;
   const visibleInProgress = showAllInProgress
     ? inProgressTasks
-    : inProgressTasks.slice(0, OVERVIEW_TASK_LIMIT);
-  const hiddenInProgressCount = Math.max(0, inProgressTasks.length - OVERVIEW_TASK_LIMIT);
+    : inProgressTasks.slice(0, OVERVIEW_ROW_LIMIT);
+  const hiddenInProgressCount = Math.max(0, inProgressTasks.length - OVERVIEW_ROW_LIMIT);
 
-  const respondQuick = async (askId: string, answer: AskAnswer) => {
-    setBusyAskId(askId);
+  const visibleSessions = showAllSessions
+    ? activeCrew
+    : activeCrew.slice(0, OVERVIEW_ROW_LIMIT);
+  const hiddenSessionCount = Math.max(0, activeCrew.length - OVERVIEW_ROW_LIMIT);
+
+  const handleDetachCrew = async (crew: Jam) => {
     setErrorMsg(null);
     try {
-      await bridge.respondAsk(askId, answer);
-      setClarifyReplies((prev) => {
-        if (!(askId in prev)) return prev;
-        const next = { ...prev };
-        delete next[askId];
-        return next;
-      });
-      setClarifySelections((prev) => {
-        if (!(askId in prev)) return prev;
-        const next = { ...prev };
-        delete next[askId];
-        return next;
-      });
+      if (crew.personActive) {
+        await bridge.releaseCrewPerson(crew.id);
+      } else {
+        onCloseCrewTab?.(crew.id);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAskId(null);
-    }
-  };
-
-  const dismissQuick = async (askId: string) => {
-    setBusyAskId(askId);
-    setErrorMsg(null);
-    try {
-      await bridge.dismissAsk(askId, '舰桥概览忽略');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAskId(null);
     }
   };
 
   return (
-    <>
+    <div className="capy-rp-overview-stack">
       {errorMsg && <div className="error-banner">{errorMsg}</div>}
 
-      {/* Top Digest Summary Card (DIGEST.md) */}
-      <section className="capy-digest-card" aria-label="阶段简报 DIGEST.md">
-        <div className="capy-digest-head">
-          <IconFile size={12.5} />
-          <span className="capy-digest-title">简报 · DIGEST.md</span>
-          <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            {digestExcerpt && (
-              <>
-                <button
-                  type="button"
-                  className="capy-rp-section-action"
-                  onClick={() => setDigestShowSource((v) => !v)}
-                  title={digestShowSource ? '切换到 Markdown 渲染视图' : '查看 Markdown 原文'}
-                >
-                  {digestShowSource ? '预览' : '源码'}
-                </button>
-                <button
-                  type="button"
-                  className="capy-rp-section-action"
-                  onClick={() => setDigestExpanded((v) => !v)}
-                >
-                  {digestExpanded ? '收起' : '展开'}
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              className="capy-rp-section-action"
-              title="在 Drive 中查看或编辑 DIGEST.md"
-              onClick={() => onOpenDigest('edit')}
-            >
-              编辑
-            </button>
-          </div>
-        </div>
-        {digestExcerpt ? (
-          digestShowSource ? (
-            <pre className={`capy-digest-body capy-digest-source ${digestExpanded ? 'is-expanded' : ''}`}>
-              {digestExpanded ? digestFull : digestExcerpt}
-            </pre>
-          ) : (
-            <div className={`capy-digest-body capy-digest-md ${digestExpanded ? 'is-expanded' : ''}`}>
-              <Markdown
-                text={digestExpanded ? digestFull : digestExcerpt}
-                workspacePath={workspacePath}
-                driveDir={driveDir}
-                onGenUiAction={onGenUiAction}
-                onPreviewImage={onPreviewImage}
-                stateScopeKey={`digest:${captainId}`}
-              />
-            </div>
-          )
-        ) : (
-          <div className="capy-digest-empty">暂无阶段简报，可点击右上角在 Drive 中查看或编辑</div>
-        )}
-      </section>
-
       {/* Section 1: 需要你 */}
+      {needsYouTotal > 0 && (
+        <section className="capy-rp-section">
+          <button
+            type="button"
+            className="capy-rp-section-bar"
+            onClick={() => setCollapsed((s) => ({ ...s, needsYou: !s.needsYou }))}
+          >
+            <span className="capy-rp-section-title">需要你</span>
+            <span className="capy-rp-section-count">{needsYouTotal}</span>
+            <span className={`capy-rp-section-chev ${collapsed.needsYou ? 'collapsed' : ''}`}>
+              <IconChevDown size={11} />
+            </span>
+          </button>
+
+          {!collapsed.needsYou && (
+            <div className="capy-rp-list">
+              {liveAsks.map((ask) => {
+                const targetCrew = crewById.get(ask.jamId);
+                const askCode =
+                  ask.kind === 'dispatch_confirm'
+                    ? '派发确认'
+                    : ask.kind === 'clarify'
+                      ? '待澄清'
+                      : '权限审批';
+                return (
+                  <CapyTaskRow
+                    key={ask.id}
+                    status="ask"
+                    priority="urgent"
+                    title={ask.title || '需要你确认'}
+                    code={askCode}
+                    captainAlias={captainAlias}
+                    captainAvatar={captainAvatar}
+                    captainAccentColor={captainAccentColor}
+                    linkedCrew={targetCrew}
+                    updatedAt={ask.createdAt}
+                    boldTitle
+                    onClick={() => {
+                      if (targetCrew) onSelectCrew(targetCrew.id, false);
+                      else onFocusMainThread?.();
+                    }}
+                  />
+                );
+              })}
+
+              {needsYouTasks.map((task) => {
+                const linkedCrew = task.assigneeCrewId
+                  ? crewById.get(task.assigneeCrewId)
+                  : undefined;
+                return (
+                  <CapyTaskRow
+                    key={task.id}
+                    status={task.status}
+                    priority={task.priority}
+                    title={task.title}
+                    code={task.code}
+                    captainAlias={captainAlias}
+                    captainAvatar={captainAvatar}
+                    captainAccentColor={captainAccentColor}
+                    linkedCrew={linkedCrew}
+                    updatedAt={task.updatedAt}
+                    boldTitle
+                    onClick={() =>
+                      linkedCrew ? onSelectCrew(linkedCrew.id, false) : onSwitchToTasks(task.id)
+                    }
+                  />
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Section 2: 进行中 */}
+      {inProgressTasks.length > 0 && (
+        <section className="capy-rp-section">
+          <button
+            type="button"
+            className="capy-rp-section-bar"
+            onClick={() => setCollapsed((s) => ({ ...s, inProgress: !s.inProgress }))}
+          >
+            <span className="capy-rp-section-title">进行中</span>
+            <span className="capy-rp-section-count">{inProgressTasks.length}</span>
+            <span className={`capy-rp-section-chev ${collapsed.inProgress ? 'collapsed' : ''}`}>
+              <IconChevDown size={11} />
+            </span>
+          </button>
+
+          {!collapsed.inProgress && (
+            <div className="capy-rp-list">
+              {visibleInProgress.map((task) => {
+                const linkedCrew = task.assigneeCrewId
+                  ? crewById.get(task.assigneeCrewId)
+                  : undefined;
+                return (
+                  <CapyTaskRow
+                    key={task.id}
+                    status={task.status}
+                    priority={task.priority}
+                    title={task.title}
+                    code={task.code}
+                    captainAlias={captainAlias}
+                    captainAvatar={captainAvatar}
+                    captainAccentColor={captainAccentColor}
+                    linkedCrew={linkedCrew}
+                    updatedAt={task.updatedAt}
+                    onClick={() =>
+                      linkedCrew ? onSelectCrew(linkedCrew.id, false) : onSwitchToTasks(task.id)
+                    }
+                  />
+                );
+              })}
+
+              {hiddenInProgressCount > 0 && (
+                <button
+                  type="button"
+                  className="capy-rp-more-btn"
+                  onClick={() => setShowAllInProgress((v) => !v)}
+                >
+                  {showAllInProgress ? '收起' : `显示还有 ${hiddenInProgressCount} 个`}
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Section 3: 会话 */}
       <section className="capy-rp-section">
         <button
           type="button"
           className="capy-rp-section-bar"
-          onClick={() => setCollapsed((s) => ({ ...s, needsYou: !s.needsYou }))}
+          onClick={() => setCollapsed((s) => ({ ...s, sessions: !s.sessions }))}
         >
-          <span className="capy-rp-section-title">需要你</span>
-          <span className="capy-rp-section-count">{needsYouTotal}</span>
-          <span className={`capy-rp-section-chev ${collapsed.needsYou ? 'collapsed' : ''}`}>
+          <span className="capy-rp-section-title">会话</span>
+          <span className="capy-rp-section-count">{activeCrew.length}</span>
+          <span className={`capy-rp-section-chev ${collapsed.sessions ? 'collapsed' : ''}`}>
             <IconChevDown size={11} />
           </span>
         </button>
 
-        {!collapsed.needsYou && (
+        {!collapsed.sessions && (
           <div className="capy-rp-list">
-            {needsYouTotal === 0 ? (
-              <div className="capy-rp-empty">暂无待你确认事项</div>
+            {visibleSessions.length === 0 ? (
+              <div className="capy-rp-empty">暂无进行中的关联会话</div>
             ) : (
-              <>
-                {liveAsks.map((ask) => {
-                  const busy = busyAskId === ask.id;
-                  const targetCrew = crewById.get(ask.jamId);
-                  const kindLabel =
-                    ask.kind === 'dispatch_confirm'
-                      ? '派发确认'
-                      : ask.kind === 'clarify'
-                        ? '澄清提问'
-                        : '权限审批';
-                  const detailLine = ask.command || ask.description || '';
-                  const clarifyText = clarifyReplies[ask.id] ?? '';
-                  const clarifyOptId = clarifySelections[ask.id] ?? null;
-                  const canSubmitClarify = Boolean(clarifyText.trim() || clarifyOptId);
-
-                  return (
-                    <div key={ask.id} className="capy-rp-row is-ask">
-                      <TaskStatusGlyph status="ask" />
-                      <div className="capy-rp-row-main">
-                        <div className="capy-rp-row-title" title={ask.title || '请求确认'}>
-                          {ask.title || '请求确认'}
-                        </div>
-                        <div className="capy-rp-row-sub" title={detailLine}>
-                          <span>{kindLabel}</span>
-                          <span>·</span>
-                          <span>{targetCrew ? targetCrew.code : captainAlias}</span>
-                          {detailLine && ask.kind !== 'clarify' && (
-                            <>
-                              <span>·</span>
-                              <span className="mask-fade-r">{detailLine}</span>
-                            </>
-                          )}
-                        </div>
-
-                        {/* Clarify: preview + option chips + reply input (strictly no empty allow/deny!) */}
-                        {ask.kind === 'clarify' ? (
-                          <div className="capy-rp-clarify-box">
-                            {ask.description && (
-                              <div className="capy-rp-clarify-preview">
-                                <Markdown
-                                  text={ask.description}
-                                  workspacePath={workspacePath}
-                                  driveDir={driveDir}
-                                  onGenUiAction={onGenUiAction}
-                                  onPreviewImage={onPreviewImage}
-                                  stateScopeKey={`ask-rp:${ask.id}`}
-                                />
-                              </div>
-                            )}
-                            {ask.options && ask.options.length > 0 && (
-                              <div className="capy-rp-clarify-opts">
-                                {ask.options.map((opt) => {
-                                  const selected = clarifyOptId === opt.optionId;
-                                  return (
-                                    <button
-                                      key={opt.optionId}
-                                      type="button"
-                                      disabled={busy}
-                                      className={`capy-rp-mini-btn ${selected ? 'primary' : ''}`}
-                                      title={opt.description || opt.name}
-                                      onClick={() =>
-                                        setClarifySelections((prev) => ({
-                                          ...prev,
-                                          [ask.id]: selected ? null : opt.optionId,
-                                        }))
-                                      }
-                                    >
-                                      {opt.name}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                            <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
-                              <input
-                                className="field-input"
-                                style={{ flex: 1, height: 24, padding: '0 7px', fontSize: 11.5 }}
-                                placeholder="输入回复或选择上方选项…"
-                                value={clarifyText}
-                                disabled={busy}
-                                onChange={(e) =>
-                                  setClarifyReplies((prev) => ({
-                                    ...prev,
-                                    [ask.id]: e.target.value,
-                                  }))
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && !e.shiftKey && canSubmitClarify && !busy) {
-                                    e.preventDefault();
-                                    void respondQuick(ask.id, {
-                                      ...(clarifyOptId ? { optionId: clarifyOptId } : {}),
-                                      ...(clarifyText.trim() ? { text: clarifyText.trim() } : {}),
-                                    });
-                                  }
-                                }}
-                              />
-                              <button
-                                type="button"
-                                className="capy-rp-mini-btn primary"
-                                disabled={busy || !canSubmitClarify}
-                                title={
-                                  canSubmitClarify
-                                    ? '提交回复并唤醒会话'
-                                    : '请先选择选项或输入回复内容'
-                                }
-                                onClick={() => {
-                                  if (!canSubmitClarify) return;
-                                  void respondQuick(ask.id, {
-                                    ...(clarifyOptId ? { optionId: clarifyOptId } : {}),
-                                    ...(clarifyText.trim() ? { text: clarifyText.trim() } : {}),
-                                  });
-                                }}
-                              >
-                                回复
-                              </button>
-                            </div>
-                            <div className="capy-rp-ask-actions" style={{ marginTop: 2 }}>
-                              {targetCrew && (
-                                <button
-                                  type="button"
-                                  className="capy-rp-mini-btn ghost"
-                                  onClick={() => onSelectCrew(targetCrew.id)}
-                                >
-                                  去对话 ({targetCrew.code})
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                className="capy-rp-mini-btn ghost"
-                                disabled={busy}
-                                onClick={() => void dismissQuick(ask.id)}
-                              >
-                                忽略
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="capy-rp-ask-actions">
-                            {ask.kind === 'permission' && ask.options.length > 0 ? (
-                              <>
-                                {ask.options.map((opt) => {
-                                  const decision = inferOptionDecision(opt);
-                                  const always = isAlwaysOption(opt);
-                                  const label = formatPermissionOptionLabel(opt, decision);
-                                  return (
-                                    <button
-                                      key={opt.optionId}
-                                      type="button"
-                                      className={`capy-rp-mini-btn ${
-                                        decision === 'deny'
-                                          ? 'danger'
-                                          : always
-                                            ? ''
-                                            : 'primary'
-                                      }`}
-                                      title={
-                                        always
-                                          ? '本次会话内自动放行同类操作'
-                                          : opt.description || label
-                                      }
-                                      disabled={busy}
-                                      onClick={() =>
-                                        void respondQuick(ask.id, {
-                                          decision,
-                                          optionId: opt.optionId,
-                                        })
-                                      }
-                                    >
-                                      {label}
-                                    </button>
-                                  );
-                                })}
-                              </>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  className="capy-rp-mini-btn danger"
-                                  disabled={busy}
-                                  onClick={() => void respondQuick(ask.id, { decision: 'deny' })}
-                                >
-                                  拒绝
-                                </button>
-                                <button
-                                  type="button"
-                                  className="capy-rp-mini-btn primary"
-                                  disabled={busy}
-                                  onClick={() => void respondQuick(ask.id, { decision: 'approve' })}
-                                >
-                                  {ask.kind === 'dispatch_confirm' ? '批准派发' : '允许一次'}
-                                </button>
-                              </>
-                            )}
-                            {targetCrew && (
-                              <button
-                                type="button"
-                                className="capy-rp-mini-btn ghost"
-                                onClick={() => onSelectCrew(targetCrew.id)}
-                              >
-                                围观 {targetCrew.code}
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      <div className="capy-rp-row-right">
-                        <PriorityGlyph priority="urgent" />
-                        <span className="capy-rp-row-time">
-                          {formatRelativeTime(ask.createdAt)}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {needsYouTasks.map((task) => {
-                  const linkedCrew = task.assigneeCrewId
-                    ? crewById.get(task.assigneeCrewId)
-                    : undefined;
-                  return (
-                    <div
-                      key={task.id}
-                      className="capy-rp-row is-clickable"
-                      onClick={() =>
-                        linkedCrew ? onSelectCrew(linkedCrew.id) : onSwitchToTasks(task.id)
-                      }
-                    >
-                      <TaskStatusGlyph status="needs_you" />
-                      <div className="capy-rp-row-main">
-                        <div className="capy-rp-row-title" title={task.title}>
-                          {task.title}
-                        </div>
-                        <div className="capy-rp-row-sub">
-                          <span>{task.code}</span>
-                          <span>·</span>
-                          <span className="mask-fade-r">
-                            {linkedCrew ? linkedCrew.code : captainAlias}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="capy-rp-row-right">
-                        <PriorityGlyph priority={task.priority} />
-                        <span className="capy-rp-row-time">
-                          {formatRelativeTime(task.updatedAt)}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* Section 2: 进行中 */}
-      <section className="capy-rp-section">
-        <div
-          className="capy-rp-section-bar"
-          role="button"
-          tabIndex={0}
-          onClick={() => setCollapsed((s) => ({ ...s, inProgress: !s.inProgress }))}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              setCollapsed((s) => ({ ...s, inProgress: !s.inProgress }));
-            }
-          }}
-        >
-          <span className="capy-rp-section-title">进行中</span>
-          <span className="capy-rp-section-count">{inProgressTasks.length}</span>
-          <span className={`capy-rp-section-chev ${collapsed.inProgress ? 'collapsed' : ''}`}>
-            <IconChevDown size={11} />
-          </span>
-          <button
-            type="button"
-            className="capy-rp-section-action"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSwitchToTasks();
-            }}
-          >
-            全部
-          </button>
-        </div>
-
-        {!collapsed.inProgress && (
-          <div className="capy-rp-list">
-            {inProgressTasks.length === 0 ? (
-              <div className="capy-rp-empty">暂无进行中任务</div>
-            ) : (
-              <>
-                {visibleInProgress.map((task) => {
-                  const linkedCrew = task.assigneeCrewId
-                    ? crewById.get(task.assigneeCrewId)
-                    : undefined;
-                  const crewWorking = linkedCrew?.status === 'working';
-                  return (
-                    <div
-                      key={task.id}
-                      className="capy-rp-row is-clickable"
-                      onClick={() =>
-                        linkedCrew ? onSelectCrew(linkedCrew.id) : onSwitchToTasks(task.id)
-                      }
-                    >
-                      <TaskStatusGlyph status={task.status} />
-                      <div className="capy-rp-row-main">
-                        <div className="capy-rp-row-title" title={task.title}>
-                          {task.title}
-                        </div>
-                        <div className="capy-rp-row-sub">
-                          <span>{task.code}</span>
-                          {linkedCrew ? (
-                            <>
-                              <span>·</span>
-                              {crewWorking && <DotMatrix3x3 small />}
-                              <span className="mask-fade-r">
-                                {linkedCrew.code}
-                                {linkedCrew.title ? ` ${linkedCrew.title}` : ''}
-                              </span>
-                            </>
-                          ) : (
-                            <span className="mask-fade-r">· {captainAlias}</span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="capy-rp-row-right">
-                        <PriorityGlyph priority={task.priority} />
-                        <span className="capy-rp-row-time">
-                          {formatRelativeTime(task.updatedAt)}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {hiddenInProgressCount > 0 && (
-                  <button
-                    type="button"
-                    className="capy-rp-more-btn"
-                    onClick={() => setShowAllInProgress((v) => !v)}
-                  >
-                    {showAllInProgress ? '收起' : `显示剩余 ${hiddenInProgressCount} 项`}
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* Section 3: 活跃船员 */}
-      <section className="capy-rp-section">
-        <div
-          className="capy-rp-section-bar"
-          role="button"
-          tabIndex={0}
-          onClick={() => setCollapsed((s) => ({ ...s, crew: !s.crew }))}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              setCollapsed((s) => ({ ...s, crew: !s.crew }));
-            }
-          }}
-        >
-          <span className="capy-rp-section-title">活跃船员</span>
-          <span className="capy-rp-section-count">{activeCrew.length}</span>
-          <span className={`capy-rp-section-chev ${collapsed.crew ? 'collapsed' : ''}`}>
-            <IconChevDown size={11} />
-          </span>
-          <button
-            type="button"
-            className="capy-rp-section-action"
-            title="手动派发船员"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenDispatchCrew();
-            }}
-          >
-            <IconPlus size={12} />
-          </button>
-        </div>
-
-        {!collapsed.crew && (
-          <div className="capy-rp-list">
-            {activeCrew.length === 0 ? (
-              <div className="capy-rp-empty">暂无活跃船员</div>
-            ) : (
-              activeCrew.map((crew) => {
-                const wt = crew.worktreeId ? worktreesById.get(crew.worktreeId) : undefined;
-                const isWorking = crew.status === 'working';
+              visibleSessions.map((crew) => {
+                const isCloud = crew.executionTarget === 'remote_ssh';
+                const visual = resolveThreadVisualStatus({
+                  status: crew.status,
+                  needsYou: crew.finalState === 'pending_user',
+                  unread: Boolean(crew.unread),
+                });
                 const crewRepo = realRepoShortName(crew.workspacePath, driveDir);
-                const subMeta = wt ? wt.branch : crewRepo || formatRelativeTime(crew.updatedAt);
-
                 return (
                   <div
                     key={crew.id}
-                    className="capy-rp-row is-clickable"
+                    className="capy-rp-row capy-rp-session-row is-clickable"
+                    title={crewRepo ? `${crew.code} · ${crewRepo}` : crew.code}
                     onClick={() => onSelectCrew(crew.id, false)}
                   >
-                    <IconThread size={13.5} className="capy-rp-row-icon" />
-                    <div className="capy-rp-row-main">
-                      <div className="capy-rp-row-title" title={crew.title || crew.code}>
+                    <div className="capy-rp-row-top">
+                      <span className="capy-rp-row-icon">
+                        {isCloud ? <IconCloud size={14} /> : <IconLaptop size={14} />}
+                      </span>
+                      <OverflowFadeText
+                        className={`capy-rp-row-title ${
+                          visual.emphasizeTitle ? 'is-strong' : ''
+                        }`}
+                      >
                         {crew.title || crew.code}
-                      </div>
-                      <div className="capy-rp-row-sub">
-                        <span>{crew.code}</span>
-                        <span>·</span>
-                        <span className="mask-fade-r">{subMeta}</span>
-                      </div>
-                    </div>
-                    <div className="capy-rp-row-right">
-                      {isWorking ? (
-                        <>
-                          <DotMatrix3x3 small />
-                          <LiveTimer startedAt={crew.activeRunStartedAt || crew.updatedAt} />
-                        </>
-                      ) : (
-                        <>
-                          <div className="capy-rp-row-hover-actions">
-                            {wt && (
-                              <button
-                                type="button"
-                                className="capy-sidebar-icon-btn"
-                                title="查看 Diff"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onSelectCrew(crew.id, true);
-                                }}
-                              >
-                                <IconDiff size={12} />
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="capy-sidebar-icon-btn"
-                              title="归档船员"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onRequestArchiveCrew(crew);
-                              }}
-                            >
-                              <IconArchive size={12} />
-                            </button>
-                          </div>
-                          <span className="capy-rp-row-time row-time-hide">
-                            {formatRelativeTime(crew.updatedAt)}
-                          </span>
-                        </>
+                      </OverflowFadeText>
+                      {(visual.dotGrid || visual.showAttentionDot) && (
+                        <span className="capy-rp-row-status">
+                          {visual.dotGrid && (
+                            <DotMatrix3x3
+                              state={visual.dotGrid}
+                              tone={visual.dotGrid === 'failed' ? 'danger' : 'muted'}
+                            />
+                          )}
+                        </span>
                       )}
+                    </div>
+                    <div className="capy-rp-row-meta">
+                      <span>{crew.code}</span>
+                      <span>·</span>
+                      <span>{formatRelativeTime(crew.updatedAt)}</span>
+                    </div>
+
+                    <div className="capy-rp-row-hover-actions mask-fade-l">
+                      <button
+                        type="button"
+                        className="capy-rp-hover-btn"
+                        title="作为独立会话打开"
+                        aria-label="作为独立会话打开"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (onOpenCrewStandalone) onOpenCrewStandalone(crew.id);
+                          else onSelectCrew(crew.id, false);
+                        }}
+                      >
+                        <IconExternalLink size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="capy-rp-hover-btn"
+                        title="发送消息"
+                        aria-label="发送消息"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectCrew(crew.id, false);
+                        }}
+                      >
+                        <IconReply size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="capy-rp-hover-btn"
+                        title="移出编队"
+                        aria-label="移出编队"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDetachCrew(crew);
+                        }}
+                      >
+                        <IconClose size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="capy-rp-hover-btn"
+                        title="归档会话"
+                        aria-label="归档会话"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRequestArchiveCrew(crew);
+                        }}
+                      >
+                        <IconArchive size={13} />
+                      </button>
                     </div>
                   </div>
                 );
               })
             )}
+
+            {hiddenSessionCount > 0 && (
+              <button
+                type="button"
+                className="capy-rp-more-btn"
+                onClick={() => setShowAllSessions((v) => !v)}
+              >
+                {showAllSessions ? '收起' : `显示还有 ${hiddenSessionCount} 个`}
+              </button>
+            )}
           </div>
         )}
       </section>
-    </>
+
+      {/* Section 4: 子智能体 */}
+      {subagentCrews.length > 0 && (
+        <section className="capy-rp-section">
+          <button
+            type="button"
+            className="capy-rp-section-bar"
+            onClick={() => setCollapsed((s) => ({ ...s, subagents: !s.subagents }))}
+          >
+            <span className="capy-rp-section-title">子智能体</span>
+            <span className="capy-rp-section-count">{subagentCrews.length}</span>
+            <span className={`capy-rp-section-chev ${collapsed.subagents ? 'collapsed' : ''}`}>
+              <IconChevDown size={11} />
+            </span>
+          </button>
+
+          {!collapsed.subagents && (
+            <div className="capy-rp-list">
+              {subagentCrews.slice(0, OVERVIEW_ROW_LIMIT).map((crew) => {
+                const visual = resolveThreadVisualStatus({
+                  status: crew.status,
+                  needsYou: crew.finalState === 'pending_user',
+                  unread: Boolean(crew.unread),
+                });
+                const modelShort = crew.model ? pathBasename(crew.model) || crew.model : '默认模型';
+                return (
+                  <button
+                    key={`sa-${crew.id}`}
+                    type="button"
+                    className="capy-rp-row capy-rp-subagent-row is-clickable"
+                    onClick={() => onSelectCrew(crew.id, false)}
+                  >
+                    <div className="capy-rp-row-top">
+                      <span className="capy-rp-row-icon">
+                        {visual.dotGrid ? (
+                          <DotMatrix3x3
+                            state={visual.dotGrid}
+                            tone={visual.dotGrid === 'failed' ? 'danger' : 'muted'}
+                          />
+                        ) : (
+                          <IconThread size={14} />
+                        )}
+                      </span>
+                      <OverflowFadeText className="capy-rp-row-title is-strong">
+                        {crew.title || crew.code}
+                      </OverflowFadeText>
+                    </div>
+                    <div className="capy-rp-row-meta">
+                      <span className="truncate">{modelShort}</span>
+                      <span>{crew.code}</span>
+                      <span className="capy-rp-row-time">{formatRelativeTime(crew.updatedAt)}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Section 5: 云盘 */}
+      <section className="capy-rp-section">
+        <div className="capy-rp-section-head">
+          <button
+            type="button"
+            className="capy-rp-section-bar"
+            onClick={() => setCollapsed((s) => ({ ...s, drive: !s.drive }))}
+          >
+            <span className="capy-rp-section-title">云盘</span>
+            <span className="capy-rp-section-count">
+              {driveFiles.length > 0 ? driveFiles.length : thumbDriveFiles.length}
+            </span>
+            <span className={`capy-rp-section-chev ${collapsed.drive ? 'collapsed' : ''}`}>
+              <IconChevDown size={11} />
+            </span>
+          </button>
+          <button
+            type="button"
+            className="capy-rp-drive-open-btn"
+            title="打开云盘"
+            aria-label="打开云盘"
+            onClick={onOpenDriveTab}
+          >
+            <IconExternalLink size={13} />
+          </button>
+        </div>
+
+        {!collapsed.drive && (
+          <div className="capy-drive-thumbs scroll-fade-x">
+            {thumbDriveFiles.map((file) => {
+              const norm = file.path.replace(/\\/g, '/');
+              const parts = norm.split('/').filter(Boolean);
+              const fileName = parts[parts.length - 1] || norm;
+              const folderLabel =
+                parts.length > 1
+                  ? parts.slice(0, -1).join('/')
+                  : file.category || 'drive';
+              return (
+                <button
+                  key={norm}
+                  type="button"
+                  className="capy-drive-thumb-card"
+                  title={norm}
+                  onClick={() => onOpenDriveFile(file.path)}
+                >
+                  <div className="capy-drive-thumb-sheet">
+                    <div className="capy-drive-thumb-lines" aria-hidden="true">
+                      <span className="is-heading">{fileName}</span>
+                      <span className="is-bar w-80" />
+                      <span className="is-bar w-65" />
+                      <span className="is-bar w-90" />
+                      <span className="is-bar w-50" />
+                    </div>
+                  </div>
+                  <div className="capy-drive-thumb-name">{fileName}</div>
+                  <div className="capy-drive-thumb-folder">{folderLabel}</div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
   );
 };
 
@@ -1338,6 +1567,8 @@ const BridgeOverviewTab: React.FC<{
 const BridgeTasksTab: React.FC<{
   captainId: string;
   captainAlias: string;
+  captainAvatar?: string | null;
+  captainAccentColor?: string | null;
   tasks: CaptainTask[];
   crewList: Jam[];
   focusedTask: { id: TaskId; seq: number } | null;
@@ -1346,6 +1577,8 @@ const BridgeTasksTab: React.FC<{
 }> = ({
   captainId,
   captainAlias,
+  captainAvatar,
+  captainAccentColor,
   tasks,
   crewList,
   focusedTask,
@@ -1639,7 +1872,7 @@ const BridgeTasksTab: React.FC<{
                       onClick={() => setNewBlockedBy((prev) => toggleDepSelection(prev, t.id))}
                     >
                       <span>{t.code}</span>
-                      <span className="mask-fade-r">{t.title}</span>
+                      <OverflowFadeText>{t.title}</OverflowFadeText>
                     </button>
                   );
                 })}
@@ -1719,57 +1952,27 @@ const BridgeTasksTab: React.FC<{
                           else taskRowRefs.current.delete(task.id);
                         }}
                       >
-                        <div
-                          className={`capy-rp-row is-clickable ${isExpanded ? 'is-expanded' : ''}`}
-                          onClick={() => {
-                            const next = isExpanded ? null : task.id;
-                            setExpandedTaskId(next);
-                            setEditingTaskId(null);
-                            setConfirmDeleteTaskId(null);
-                            setCommentDraft('');
-                          }}
-                        >
-                          <TaskStatusGlyph status={task.status} />
-                          <div className="capy-rp-row-main">
-                            <div
-                              className="capy-rp-row-title"
-                              style={
-                                task.status === 'canceled'
-                                  ? { textDecoration: 'line-through', opacity: 0.7 }
-                                  : undefined
-                              }
-                              title={task.title}
-                            >
-                              {task.title}
-                            </div>
-                            <div className="capy-rp-row-sub">
-                              <span>{task.code}</span>
-                              {parentTask && <span>↑{parentTask.code}</span>}
-                              {linkedCrew ? (
-                                <>
-                                  <span>·</span>
-                                  {linkedCrew.status === 'working' && <DotMatrix3x3 small />}
-                                  <span className="mask-fade-r">{linkedCrew.code}</span>
-                                </>
-                              ) : (
-                                <span>· {captainAlias}</span>
-                              )}
-                              {blockedCodes.length > 0 && (
-                                <span style={{ color: 'var(--warning)' }}>
-                                  阻塞:{blockedCodes.join(',')}
-                                </span>
-                              )}
-                              {(task.comments?.length ?? 0) > 0 && (
-                                <span>· {task.comments.length} 评</span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="capy-rp-row-right">
-                            <PriorityGlyph priority={task.priority} />
-                            <span className="capy-rp-row-time">
-                              {formatRelativeTime(task.updatedAt)}
-                            </span>
-                          </div>
+                        <div className={isExpanded ? 'is-expanded' : ''}>
+                          <CapyTaskRow
+                            status={task.status}
+                            priority={task.priority}
+                            title={task.title}
+                            code={task.code}
+                            captainAlias={captainAlias}
+                            captainAvatar={captainAvatar}
+                            captainAccentColor={captainAccentColor}
+                            linkedCrew={linkedCrew}
+                            updatedAt={task.updatedAt}
+                            boldTitle={task.status === 'needs_you'}
+                            canceled={task.status === 'canceled'}
+                            onClick={() => {
+                              const next = isExpanded ? null : task.id;
+                              setExpandedTaskId(next);
+                              setEditingTaskId(null);
+                              setConfirmDeleteTaskId(null);
+                              setCommentDraft('');
+                            }}
+                          />
                         </div>
 
                         {isExpanded && (
@@ -1966,7 +2169,7 @@ const BridgeTasksTab: React.FC<{
                                             }
                                           >
                                             <span>{t.code}</span>
-                                            <span className="mask-fade-r">{t.title}</span>
+                                            <OverflowFadeText>{t.title}</OverflowFadeText>
                                           </button>
                                         );
                                       })}
@@ -1999,12 +2202,12 @@ const BridgeTasksTab: React.FC<{
                                 {(parentTask || blockedCodes.length > 0) && (
                                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                                     {parentTask && (
-                                      <span className="badge" title={parentTask.title}>
+                                      <span className="capy-rp-meta-tag" title={parentTask.title}>
                                         父任务：{parentTask.code}
                                       </span>
                                     )}
                                     {blockedCodes.length > 0 && (
-                                      <span className="badge warning">
+                                      <span className="capy-rp-meta-tag is-warning">
                                         前置依赖：{blockedCodes.join(', ')}
                                       </span>
                                     )}
@@ -2333,7 +2536,12 @@ const BridgeDriveTab: React.FC<{
       if (driveView === 'files' && selectedPath === relPath && !loadError) {
         if (mode) {
           const previewable = /\.(md|markdown|mdx|html|htm)$/i.test(relPath);
-          setDocMode(previewable ? mode : 'edit');
+          const nextMode = previewable ? mode : 'edit';
+          if (isDirtyRef.current && nextMode !== docMode) {
+            setPendingNav({ type: 'file', path: relPath, mode: nextMode });
+            return;
+          }
+          setDocMode(nextMode);
         }
         return;
       }
@@ -2343,7 +2551,7 @@ const BridgeDriveTab: React.FC<{
       }
       void openFileNow(relPath, { mode });
     },
-    [driveView, selectedPath, loadError, openFileNow],
+    [driveView, selectedPath, loadError, docMode, openFileNow],
   );
 
   const requestSwitchDriveView = useCallback(
@@ -2604,10 +2812,10 @@ const BridgeDriveTab: React.FC<{
               >
                 ← 列表
               </button>
-              <span
-                className="mask-fade-r"
+              <OverflowFadeText
                 style={{
                   flex: 1,
+                  minWidth: 0,
                   fontFamily: 'var(--font-code)',
                   fontSize: 12,
                   fontWeight: 550,
@@ -2616,7 +2824,7 @@ const BridgeDriveTab: React.FC<{
               >
                 {selectedPath}
                 {isDirty ? ' •' : ''}
-              </span>
+              </OverflowFadeText>
               {isTsvFile && !loadError && !loadingFile && (
                 <button
                   type="button"
@@ -2758,14 +2966,16 @@ const BridgeDriveTab: React.FC<{
                 {loadingFile ? (
                   <div className="capy-rp-empty">读取中…</div>
                 ) : content.trim() ? (
-                  <GenerativeHtmlWidget
-                    html={content}
-                    isClosed={true}
-                    title={selectedPath}
-                    onAction={onGenUiAction}
-                    stateScopeKey={`drive-html:${captain.jamId}:${selectedPath}`}
-                    defaultExpanded={true}
-                  />
+                  <Suspense fallback={<div className="capy-rp-empty">正在加载 HTML 预览…</div>}>
+                    <LazyGenerativeHtmlWidget
+                      html={content}
+                      isClosed={true}
+                      title={selectedPath}
+                      onAction={onGenUiAction}
+                      stateScopeKey={`drive-html:${captain.jamId}:${selectedPath}`}
+                      defaultExpanded={true}
+                    />
+                  </Suspense>
                 ) : (
                   <div className="capy-rp-empty">（该 HTML 文档为空）</div>
                 )}
@@ -2816,12 +3026,12 @@ const BridgeDriveTab: React.FC<{
                           {doc.title}
                         </div>
                         <div className="capy-rp-row-sub">
-                          <span className="mask-fade-r">{doc.hint}</span>
+                          <OverflowFadeText>{doc.hint}</OverflowFadeText>
                         </div>
                       </div>
                       <div className="capy-rp-row-right">
                         <span className="capy-rp-row-time">{doc.roleTag}</span>
-                        {info && <span className="capy-rp-row-time">{formatBytes(info.size)}</span>}
+                        {info && <span className="capy-rp-row-time">{formatBytes(info.size) || '0 B'}</span>}
                       </div>
                     </div>
                   );
@@ -2894,7 +3104,7 @@ const BridgeDriveTab: React.FC<{
                           {isTsv && (
                             <span className="capy-skill-source-tag is-drive">表格</span>
                           )}
-                          <span className="capy-rp-row-time">{formatBytes(f.size)}</span>
+                          <span className="capy-rp-row-time">{formatBytes(f.size) || '0 B'}</span>
                         </div>
                       </div>
                     );
@@ -2919,10 +3129,10 @@ const BridgeDriveTab: React.FC<{
             >
               ← 技能库
             </button>
-            <span
-              className="mask-fade-r"
+            <OverflowFadeText
               style={{
                 flex: 1,
+                minWidth: 0,
                 fontFamily: 'var(--font-code)',
                 fontSize: 12,
                 fontWeight: 600,
@@ -2930,7 +3140,7 @@ const BridgeDriveTab: React.FC<{
               title={`/${activeSkill.name}`}
             >
               /{activeSkill.name}
-            </span>
+            </OverflowFadeText>
             <button
               type="button"
               className="capy-rp-mini-btn"
@@ -2962,13 +3172,13 @@ const BridgeDriveTab: React.FC<{
             {activeSkill.description && (
               <div style={{ color: 'var(--fg-primary)' }}>{activeSkill.description}</div>
             )}
-            <div
-              className="mask-fade-r"
+            <OverflowFadeText
+              as="div"
               style={{ fontFamily: 'var(--font-code)', fontSize: 10.5, color: 'var(--fg-tertiary)' }}
               title={activeSkill.path}
             >
               {activeSkill.path}
-            </div>
+            </OverflowFadeText>
           </div>
 
           {skillDocError ? (
@@ -2996,20 +3206,7 @@ const BridgeDriveTab: React.FC<{
         /* VIEW B-1: Unified Skills Catalog Browser (Drive + pstack + global) */
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minHeight: 0 }}>
           {pstackInfo?.detected && (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                fontSize: 11,
-                color: 'var(--fg-secondary)',
-                padding: '4px 8px',
-                borderRadius: 7,
-                background: 'var(--bg-secondary)',
-                border: '1px solid var(--border-secondary)',
-                flexShrink: 0,
-              }}
-            >
+            <div className="capy-rp-notice-bar">
               <IconSparkles size={11.5} />
               <span>
                 已加载本机 pstack v{pstackInfo.version || '0.9'} · 共 {skills.length} 个技能
@@ -3068,7 +3265,7 @@ const BridgeDriveTab: React.FC<{
                     </div>
                     {item.description && (
                       <div className="capy-rp-row-sub">
-                        <span className="mask-fade-r">{item.description}</span>
+                        <OverflowFadeText>{item.description}</OverflowFadeText>
                       </div>
                     )}
                   </div>
@@ -3097,12 +3294,6 @@ const BridgeDriveTab: React.FC<{
     </div>
   );
 };
-
-function formatBytes(n: number): string {
-  if (!n || n <= 0) return '0 B';
-  if (n < 1024) return `${n} B`;
-  return `${(n / 1024).toFixed(1)} KB`;
-}
 
 /* ==========================================================================
    Tab 4: 产物中心 (Artifacts Center) — OpenUI / GenUI / Widget / Embed / Reports
@@ -3501,7 +3692,8 @@ const BridgeArtifactsTab: React.FC<{
 
   const handleCopyArtifact = () => {
     if (!activeArtifact || !activeSourceText) return;
-    void navigator.clipboard?.writeText(activeSourceText).then(() => {
+    void copyTextSafe(activeSourceText).then((ok) => {
+      if (!ok) return;
       setCopiedId(activeArtifact.id);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
@@ -3742,39 +3934,47 @@ const BridgeArtifactsTab: React.FC<{
                     />
                   </Suspense>
                 ) : activeArtifact.kind === 'ui' ? (
-                  <GenerativeUiBlock
-                    raw={activeArtifact.code ?? ''}
-                    isClosed={true}
-                    onAction={onGenUiAction}
-                    stateScopeKey={`artifact:${activeArtifact.id}`}
-                  />
+                  <Suspense fallback={<div className="capy-rp-empty">正在加载交互视图…</div>}>
+                    <LazyGenerativeUiBlock
+                      raw={activeArtifact.code ?? ''}
+                      isClosed={true}
+                      onAction={onGenUiAction}
+                      stateScopeKey={`artifact:${activeArtifact.id}`}
+                    />
+                  </Suspense>
                 ) : activeArtifact.kind === 'widget' ? (
-                  <GenerativeHtmlWidget
-                    html={activeArtifact.code ?? ''}
-                    isClosed={true}
-                    title={activeArtifact.title}
-                    onAction={onGenUiAction}
-                    stateScopeKey={`artifact:${activeArtifact.id}`}
-                    defaultExpanded={true}
-                  />
+                  <Suspense fallback={<div className="capy-rp-empty">正在加载交互视图…</div>}>
+                    <LazyGenerativeHtmlWidget
+                      html={activeArtifact.code ?? ''}
+                      isClosed={true}
+                      title={activeArtifact.title}
+                      onAction={onGenUiAction}
+                      stateScopeKey={`artifact:${activeArtifact.id}`}
+                      defaultExpanded={true}
+                    />
+                  </Suspense>
                 ) : activeArtifact.kind === 'embed' ? (
-                  <AgentEmbedWidget
-                    src={activeArtifact.embedSrc ?? ''}
-                    workspacePath={captain.defaultWorkspacePath}
-                    driveDir={captain.driveDir}
-                    onAction={onGenUiAction}
-                    stateScopeKey={`artifact:${activeArtifact.id}`}
-                    defaultExpanded={true}
-                  />
+                  <Suspense fallback={<div className="capy-rp-empty">正在加载交互视图…</div>}>
+                    <LazyAgentEmbedWidget
+                      src={activeArtifact.embedSrc ?? ''}
+                      workspacePath={captain.defaultWorkspacePath}
+                      driveDir={captain.driveDir}
+                      onAction={onGenUiAction}
+                      stateScopeKey={`artifact:${activeArtifact.id}`}
+                      defaultExpanded={true}
+                    />
+                  </Suspense>
                 ) : activeArtifact.kind === 'drive-html' ? (
-                  <GenerativeHtmlWidget
-                    html={activeSourceText}
-                    isClosed={true}
-                    title={activeArtifact.title}
-                    onAction={onGenUiAction}
-                    stateScopeKey={`artifact-drive:${activeArtifact.drivePath}`}
-                    defaultExpanded={true}
-                  />
+                  <Suspense fallback={<div className="capy-rp-empty">正在加载交互视图…</div>}>
+                    <LazyGenerativeHtmlWidget
+                      html={activeSourceText}
+                      isClosed={true}
+                      title={activeArtifact.title}
+                      onAction={onGenUiAction}
+                      stateScopeKey={`artifact-drive:${activeArtifact.drivePath}`}
+                      defaultExpanded={true}
+                    />
+                  </Suspense>
                 ) : (
                   <div className="capy-artifacts-md-wrap">
                     <Markdown

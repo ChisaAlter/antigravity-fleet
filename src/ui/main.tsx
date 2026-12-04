@@ -1,7 +1,20 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { bridge } from './bridge';
 import { App } from './App';
 import './styles.css';
+import './styles/genui-openui.css';
+import './styles/avatar.css';
+import './styles/sidebar-views.css';
+import './styles/ux-polish.css';
+
+if (typeof document !== 'undefined') {
+  const syncAppHidden = () => {
+    document.documentElement.dataset.appHidden = document.hidden ? 'true' : '';
+  };
+  syncAppHidden();
+  document.addEventListener('visibilitychange', syncAppHidden);
+}
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -68,6 +81,8 @@ class AppErrorBoundary extends React.Component<
     return this.props.children;
   }
 }
+
+void bridge.init();
 
 const rootEl = document.getElementById('root');
 if (rootEl) {

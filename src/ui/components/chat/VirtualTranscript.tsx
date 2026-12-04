@@ -14,18 +14,17 @@ import {
   type JamId,
   type MessageEventPayload,
 } from '../../../shared/protocol';
-import { extractMarkdownAnchors, type MarkdownAnchorEntry } from '../Markdown';
 
 // ============================================================================
 // Constants & Incremental Minimap Anchor Index Cache
 // ============================================================================
 
-export const VIRTUAL_TRANSCRIPT_THRESHOLD = 150;
+export const VIRTUAL_TRANSCRIPT_THRESHOLD = 32;
 const DEFAULT_ITEM_GAP_PX = 16;
-const DEFAULT_OVERSCAN_PX = 720;
+const DEFAULT_OVERSCAN_PX = 240;
 const DEFAULT_ESTIMATED_HEIGHT_PX = 136;
-const MIN_OVERSCAN_ITEMS = 4;
-const TAIL_MOUNT_COUNT = 24;
+const MIN_OVERSCAN_ITEMS = 2;
+const TAIL_MOUNT_COUNT = 6;
 const MAX_MINIMAP_CACHE_ENTRIES = 6000;
 
 export interface MinimapEntry {
@@ -39,7 +38,6 @@ interface CachedTurnAnchors {
   seq: number;
   textHash: string;
   previewLabel: string;
-  subAnchors: MarkdownAnchorEntry[];
 }
 
 export interface MinimapIndexCache {
@@ -51,7 +49,7 @@ export function createMinimapIndexCache(): MinimapIndexCache {
 }
 
 /** Fast deterministic FNV-1a 32-bit hash + length fingerprint for incremental invalidation. */
-export function computeTextHash(text: string): string {
+function computeTextHash(text: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
     hash ^= text.charCodeAt(i);
@@ -120,15 +118,10 @@ export function buildIncrementalMinimapEntries(
       let cached = cache.entries.get(cacheKey);
       if (!cached || cached.seq !== first.seq || cached.textHash !== textHash) {
         const previewLabel = stripMarkdownForPreview(cleanedCombined, 44) || '助手回复';
-        const subAnchors =
-          cleanedCombined && cleanedCombined.length >= 160
-            ? extractMarkdownAnchors(cleanedCombined, turnAnchorId)
-            : [];
         cached = {
           seq: first.seq,
           textHash,
           previewLabel,
-          subAnchors,
         };
         cache.entries.set(cacheKey, cached);
       }
@@ -139,20 +132,6 @@ export function buildIncrementalMinimapEntries(
         label: cached.previewLabel,
         itemIndex,
       });
-
-      for (const sub of cached.subAnchors) {
-        entries.push({
-          id: sub.id,
-          kind: sub.kind,
-          label:
-            sub.kind === 'card'
-              ? `◆ ${sub.label}`
-              : sub.level === 3
-                ? `  ${sub.label}`
-                : sub.label,
-          itemIndex,
-        });
-      }
     } else if (item.event.type === 'message') {
       const p = item.event.payload as Partial<MessageEventPayload> | undefined;
       if (p?.actor?.type === 'user') {
@@ -167,7 +146,6 @@ export function buildIncrementalMinimapEntries(
             seq,
             textHash,
             previewLabel: stripMarkdownForPreview(rawText, 44) || '用户消息',
-            subAnchors: [],
           };
           cache.entries.set(cacheKey, cached);
         }
@@ -284,6 +262,7 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
 
   const isVirtualized = items.length > threshold;
   const listRef = useRef<HTMLDivElement>(null);
+  const nonVirtListRef = useRef<HTMLDivElement>(null);
   const heightCacheRef = useRef<Map<string, number>>(new Map());
   const nodeToKeyRef = useRef<Map<Element, string>>(new Map());
   const keyToNodeRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -301,10 +280,12 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
 
   const scrollRafRef = useRef<number | null>(null);
   const measureRafRef = useRef<number | null>(null);
+  const autoBottomRafRef = useRef<number | null>(null);
   const jumpRafRef = useRef<number | null>(null);
   const smoothTimerRef = useRef<number | null>(null);
   const pendingJumpRef = useRef<{ anchorId: string; itemIndex: number } | null>(null);
   const pendingBottomScrollRef = useRef<boolean>(false);
+  const pinBottomOnLayoutRef = useRef<boolean>(false);
 
   const itemsRef = useRef(items);
   itemsRef.current = items;
@@ -314,13 +295,33 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
       window.cancelAnimationFrame(jumpRafRef.current);
       jumpRafRef.current = null;
     }
+    if (autoBottomRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(autoBottomRafRef.current);
+      autoBottomRafRef.current = null;
+    }
     if (smoothTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(smoothTimerRef.current);
       smoothTimerRef.current = null;
     }
     pendingJumpRef.current = null;
     pendingBottomScrollRef.current = false;
+    pinBottomOnLayoutRef.current = false;
   }, []);
+
+  const scheduleAutoBottomPin = useCallback(() => {
+    if (autoBottomRafRef.current !== null || typeof window === 'undefined') return;
+    autoBottomRafRef.current = window.requestAnimationFrame(() => {
+      autoBottomRafRef.current = null;
+      const cur = scrollContainerRef.current;
+      if (
+        cur &&
+        isNearBottomRef.current &&
+        (!isProgrammaticScrollRef.current || pendingBottomScrollRef.current)
+      ) {
+        cur.scrollTop = cur.scrollHeight;
+      }
+    });
+  }, [scrollContainerRef, isNearBottomRef, isProgrammaticScrollRef]);
 
   useEffect(() => {
     return () => {
@@ -401,10 +402,20 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
 
     const total = items.length;
     if (prevMeta.length <= threshold) {
-      const initial = isNearBottomRef.current ? buildTailRange(total) : clampRange(0, TAIL_MOUNT_COUNT - 1, total);
+      const container = scrollContainerRef.current;
+      let initial: WindowRange;
+      if (isNearBottomRef.current) {
+        initial = buildTailRange(total);
+      } else {
+        const scrollTop = Math.max(0, container?.scrollTop ?? 0);
+        const viewH = Math.max(320, container?.clientHeight ?? 600);
+        const curOffsets = offsetsRef.current;
+        const startIdx = findOffsetIndex(curOffsets, Math.max(0, scrollTop - overscanPx));
+        const endIdx = findOffsetIndex(curOffsets, scrollTop + viewH + overscanPx);
+        initial = clampRange(startIdx - MIN_OVERSCAN_ITEMS, endIdx + MIN_OVERSCAN_ITEMS, total);
+      }
       rangeRef.current = initial;
       setRange(initial);
-      const container = scrollContainerRef.current;
       if (container && isNearBottomRef.current) {
         container.scrollTop = container.scrollHeight;
       }
@@ -444,7 +455,20 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
       rangeRef.current = clamped;
       setRange(clamped);
     }
-  }, [items, isVirtualized, threshold, isNearBottomRef]);
+  }, [items, isVirtualized, threshold, overscanPx, isNearBottomRef]);
+
+  useLayoutEffect(() => {
+    if (!isVirtualized || !pinBottomOnLayoutRef.current) return;
+    pinBottomOnLayoutRef.current = false;
+    const curContainer = scrollContainerRef.current;
+    if (
+      curContainer &&
+      isNearBottomRef.current &&
+      (!isProgrammaticScrollRef.current || pendingBottomScrollRef.current)
+    ) {
+      curContainer.scrollTop = curContainer.scrollHeight;
+    }
+  }, [isVirtualized, layoutVersion, scrollContainerRef, isNearBottomRef, isProgrammaticScrollRef]);
 
   // Shared ResizeObserver: caches real item heights & compensates scrollTop when above-viewport items resize
   useEffect(() => {
@@ -456,7 +480,10 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
 
     const ro = new ResizeObserver((entries) => {
       const container = scrollContainerRef.current;
-      const containerRect = container?.getBoundingClientRect();
+      const needAboveCompensate = Boolean(
+        container && !isNearBottomRef.current && !pendingJumpRef.current,
+      );
+      let containerRect: DOMRect | undefined;
       const cache = heightCacheRef.current;
       const curItems = itemsRef.current;
       let anyChanged = false;
@@ -467,9 +494,14 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
         const key = nodeToKeyRef.current.get(el);
         if (!key) continue;
 
-        const rect = el.getBoundingClientRect();
-        const measured = rect.height;
-        if (measured <= 0) continue;
+        const borderBox = Array.isArray(entry.borderBoxSize)
+          ? entry.borderBoxSize[0]
+          : entry.borderBoxSize;
+        const measured =
+          borderBox && borderBox.blockSize > 0
+            ? borderBox.blockSize
+            : entry.contentRect.height;
+        if (!Number.isFinite(measured) || measured <= 0) continue;
 
         const idxStr = el.dataset.vtIndex;
         const idx = idxStr ? Number(idxStr) : -1;
@@ -481,14 +513,14 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
           anyChanged = true;
 
           // Only compensate scrollTop if item sits strictly above viewport top and we are not sticking to bottom
-          if (
-            container &&
-            containerRect &&
-            !isNearBottomRef.current &&
-            !pendingJumpRef.current &&
-            rect.top < containerRect.top - 1
-          ) {
-            aboveViewportDelta += delta;
+          if (needAboveCompensate && container) {
+            if (containerRect === undefined) {
+              containerRect = container.getBoundingClientRect();
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.top < containerRect.top - 1) {
+              aboveViewportDelta += delta;
+            }
           }
         }
       }
@@ -502,15 +534,17 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
       if (measureRafRef.current === null) {
         measureRafRef.current = window.requestAnimationFrame(() => {
           measureRafRef.current = null;
-          setLayoutVersion((v) => v + 1);
-          const curContainer = scrollContainerRef.current;
           if (
-            curContainer &&
             isNearBottomRef.current &&
             (!isProgrammaticScrollRef.current || pendingBottomScrollRef.current)
           ) {
-            curContainer.scrollTop = curContainer.scrollHeight;
+            if (autoBottomRafRef.current !== null) {
+              window.cancelAnimationFrame(autoBottomRafRef.current);
+              autoBottomRafRef.current = null;
+            }
+            pinBottomOnLayoutRef.current = true;
           }
+          setLayoutVersion((v) => v + 1);
         });
       }
     });
@@ -528,6 +562,56 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
       }
     };
   }, [isVirtualized, scrollContainerRef, isNearBottomRef, isProgrammaticScrollRef]);
+
+  // Keep non-virtualized transcripts pinned to bottom when async Markdown/Mermaid/GenUI content grows
+  useEffect(() => {
+    if (isVirtualized || typeof ResizeObserver === 'undefined') return;
+    const el = nonVirtListRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      if (
+        isNearBottomRef.current &&
+        (!isProgrammaticScrollRef.current || pendingBottomScrollRef.current)
+      ) {
+        scheduleAutoBottomPin();
+      }
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+    };
+  }, [isVirtualized, isNearBottomRef, isProgrammaticScrollRef, scheduleAutoBottomPin]);
+
+  // Cancel programmatic/auto scroll on manual user scroll gestures (pointer, touch, wheel up, PageUp/ArrowUp)
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const interruptAutoScroll = () => {
+      cancelActiveNavigation();
+      isProgrammaticScrollRef.current = false;
+    };
+    const handleWheel = (ev: WheelEvent) => {
+      if (ev.deltaY < 0) interruptAutoScroll();
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'PageUp' || ev.key === 'ArrowUp' || ev.key === 'Home') {
+        const active = document.activeElement;
+        if (active && container.contains(active) && !(active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement)) {
+          interruptAutoScroll();
+        }
+      }
+    };
+    container.addEventListener('pointerdown', interruptAutoScroll, { passive: true });
+    container.addEventListener('touchstart', interruptAutoScroll, { passive: true });
+    container.addEventListener('wheel', handleWheel, { passive: true });
+    window.addEventListener('keydown', handleKeyDown, { passive: true });
+    return () => {
+      container.removeEventListener('pointerdown', interruptAutoScroll);
+      container.removeEventListener('touchstart', interruptAutoScroll);
+      container.removeEventListener('wheel', handleWheel);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [scrollContainerRef, cancelActiveNavigation, isProgrammaticScrollRef]);
 
   // Listen to container scroll & resize to update virtualized window cleanly
   useEffect(() => {
@@ -577,7 +661,7 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
     }
   }, []);
 
-  // Imperative scrollToBottom & scrollToAnchor (seamless with both <= 150 and > 150 modes)
+  // Imperative scrollToBottom & scrollToAnchor (seamless with both <= 32 and > 32 modes)
   useImperativeHandle(
     ref,
     () => ({
@@ -606,14 +690,17 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
         const tail = buildTailRange(total);
 
         if (behavior === 'auto') {
-          if (rangeRef.current.start !== tail.start || rangeRef.current.end !== tail.end) {
+          const needRangeChange =
+            rangeRef.current.start !== tail.start || rangeRef.current.end !== tail.end;
+          if (needRangeChange) {
             rangeRef.current = tail;
             setRange(tail);
+            scheduleAutoBottomPin();
+          } else if (measureRafRef.current !== null) {
+            pinBottomOnLayoutRef.current = true;
+          } else {
+            container.scrollTop = container.scrollHeight;
           }
-          requestAnimationFrame(() => {
-            const cur = scrollContainerRef.current;
-            if (cur) cur.scrollTop = cur.scrollHeight;
-          });
           return;
         }
 
@@ -773,9 +860,17 @@ function VirtualTranscriptInner<T extends VirtualTranscriptItemMeta>(
     ],
   );
 
-  // Short conversations (<= 150 items): render directly with zero overhead or layout wrappers
+  // Short conversations (<= 32 items): render directly with minimal wrapper for ResizeObserver auto-stick
   if (!isVirtualized) {
-    return <>{items.map((item, idx) => renderItem(item, idx))}</>;
+    return (
+      <div
+        ref={nonVirtListRef}
+        className="virtual-transcript-plain"
+        style={{ display: 'flex', flexDirection: 'column', width: '100%' }}
+      >
+        {items.map((item, idx) => renderItem(item, idx))}
+      </div>
+    );
   }
 
   const safeRange = clampRange(range.start, range.end, items.length);

@@ -1,150 +1,186 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
   <defs>
-    <linearGradient id="bgBase" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#111c3d" />
-      <stop offset="48%" stop-color="#0d1734" />
-      <stop offset="100%" stop-color="#070c1b" />
+    <!-- Matte obsidian ceramic squircle base -->
+    <linearGradient id="whObsidianBg" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272930" />
+      <stop offset="45%" stop-color="#16181d" />
+      <stop offset="100%" stop-color="#0b0c10" />
     </linearGradient>
 
-    <radialGradient id="nebulaCobalt" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(152 128) rotate(42) scale(340 280)">
-      <stop offset="0%" stop-color="#5c7cfa" stop-opacity="0.48" />
-      <stop offset="45%" stop-color="#3b5bdb" stop-opacity="0.22" />
-      <stop offset="100%" stop-color="#3b5bdb" stop-opacity="0" />
+    <radialGradient id="whBaseSheen" cx="0.5" cy="0.22" r="0.72">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09" />
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.02" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.25" />
     </radialGradient>
 
-    <radialGradient id="nebulaCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(384 372) rotate(-135) scale(290 250)">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28" />
-      <stop offset="55%" stop-color="#7950f2" stop-opacity="0.14" />
-      <stop offset="100%" stop-color="#7950f2" stop-opacity="0" />
-    </radialGradient>
-
-    <linearGradient id="rimHighlight" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#dbe4ff" stop-opacity="0.42" />
-      <stop offset="35%" stop-color="#748ffc" stop-opacity="0.16" />
-      <stop offset="100%" stop-color="#090f24" stop-opacity="0.65" />
+    <linearGradient id="whOuterBevel" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45" />
     </linearGradient>
 
-    <linearGradient id="wheelMetal" x1="176" y1="92" x2="336" y2="420" gradientUnits="userSpaceOnUse">
+    <linearGradient id="whInnerBevel" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14" />
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.03" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06" />
+    </linearGradient>
+
+    <!-- Sculptural 3D porcelain petal gradients (directional light from top-left) -->
+    <linearGradient id="whPetal0" x1="395" y1="275" x2="218" y2="416" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7f9fc" />
+      <stop offset="54%" stop-color="#dde2eb" />
+      <stop offset="100%" stop-color="#b4bcc9" />
+    </linearGradient>
+
+    <linearGradient id="whPetal1" x1="120" y1="360" x2="275" y2="268" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#eaedf3" />
+      <stop offset="52%" stop-color="#cdd4df" />
+      <stop offset="100%" stop-color="#abb4c2" />
+    </linearGradient>
+
+    <linearGradient id="whPetal2" x1="112" y1="148" x2="288" y2="225" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" />
-      <stop offset="48%" stop-color="#eef2ff" />
-      <stop offset="100%" stop-color="#bac8ff" />
+      <stop offset="55%" stop-color="#f2f5f9" />
+      <stop offset="100%" stop-color="#d4dbe5" />
     </linearGradient>
 
-    <linearGradient id="innerRingMetal" x1="256" y1="168" x2="256" y2="344" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#74c0fc" stop-opacity="0.92" />
-      <stop offset="100%" stop-color="#5c7cfa" stop-opacity="0.72" />
+    <linearGradient id="whPetal3" x1="238" y1="92" x2="395" y2="285" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="58%" stop-color="#f6f8fb" />
+      <stop offset="100%" stop-color="#d6dde7" />
     </linearGradient>
 
-    <linearGradient id="orbitStroke" x1="88" y1="308" x2="424" y2="204" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#74c0fc" stop-opacity="0.15" />
-      <stop offset="38%" stop-color="#a5d8ff" stop-opacity="0.88" />
-      <stop offset="72%" stop-color="#ffffff" stop-opacity="0.95" />
-      <stop offset="100%" stop-color="#748ffc" stop-opacity="0.2" />
-    </linearGradient>
-
-    <linearGradient id="northBeacon" x1="256" y1="84" x2="256" y2="146" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffe066" />
-      <stop offset="100%" stop-color="#f59f00" />
-    </linearGradient>
-
-    <radialGradient id="coreGem" cx="0.38" cy="0.32" r="0.72">
-      <stop offset="0%" stop-color="#a5f3fc" />
-      <stop offset="45%" stop-color="#38bdf8" />
-      <stop offset="100%" stop-color="#3b5bdb" />
+    <!-- Event horizon well & central whitehole core -->
+    <radialGradient id="whWellBg" cx="0.5" cy="0.46" r="0.56">
+      <stop offset="0%" stop-color="#1e2128" />
+      <stop offset="68%" stop-color="#17191f" />
+      <stop offset="100%" stop-color="#0d0e13" />
     </radialGradient>
 
-    <filter id="wheelShadow" x="-15%" y="-15%" width="130%" height="135%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#030712" flood-opacity="0.58" />
+    <radialGradient id="whCoreLight" cx="0.44" cy="0.4" r="0.65">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="78%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#edf2f7" />
+    </radialGradient>
+
+    <radialGradient id="whCoreBloom" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.55" />
+      <stop offset="60%" stop-color="#e0f2fe" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#e0f2fe" stop-opacity="0" />
+    </radialGradient>
+
+    <filter id="whDiskShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.62" />
     </filter>
 
-    <filter id="orbGlow" x="-60%" y="-60%" width="220%" height="220%">
-      <feGaussianBlur stdDeviation="5" result="blur" />
-      <feMerge>
-        <feMergeNode in="blur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
+    <filter id="whBladeShadow" x="-22%" y="-22%" width="144%" height="144%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0a0c10" flood-opacity="0.34" />
     </filter>
 
-    <clipPath id="squircleClip">
-      <rect x="24" y="24" width="464" height="464" rx="108" />
+    <clipPath id="whSquircleClip">
+      <rect x="24" y="24" width="464" height="464" rx="112" />
     </clipPath>
+
+    <clipPath id="whRotorDiskClip">
+      <circle cx="256" cy="256" r="164" />
+    </clipPath>
+
+    <!-- Local seam clip so petal 0 overlaps petal 1 while petal 3 still overlaps petal 0 -->
+    <clipPath id="whPetal0SeamClip">
+      <path d="M 256 256 L 352 256 L 352 436 L 180 436 Z" />
+    </clipPath>
+
+    <!-- Single sculptural crescent blade (0 deg = bottom-right quadrant) -->
+    <path
+      id="whBladeShape"
+      d="M 256 170 A 160 160 0 0 1 413.49 301.76 A 164 164 0 0 1 210.24 413.49 A 160 160 0 0 0 342 256 A 86 86 0 0 0 256 170 Z"
+    />
   </defs>
 
   <!-- Squircle container with clean transparent outer margin -->
-  <g clip-path="url(#squircleClip)">
-    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgBase)" />
-    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#nebulaCobalt)" />
-    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#nebulaCyan)" />
+  <g clip-path="url(#whSquircleClip)">
+    <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#whObsidianBg)" />
+    <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#whBaseSheen)" />
 
-    <!-- Subtle starfield points -->
-    <circle cx="114" cy="118" r="2.2" fill="#e0e7ff" fill-opacity="0.45" />
-    <circle cx="386" cy="108" r="1.8" fill="#a5f3fc" fill-opacity="0.5" />
-    <circle cx="102" cy="378" r="1.8" fill="#bac8ff" fill-opacity="0.35" />
-    <circle cx="406" cy="396" r="2.4" fill="#91a7ff" fill-opacity="0.4" />
+    <!-- Subtle inner machined bezel -->
+    <rect
+      x="33"
+      y="33"
+      width="446"
+      height="446"
+      rx="103"
+      stroke="url(#whInnerBevel)"
+      stroke-width="1.5"
+    />
 
-    <!-- Back half of orbital ring -->
-    <g transform="rotate(-24 256 256)">
-      <path
-        d="M 78 256 A 178 58 0 0 1 434 256"
-        stroke="url(#orbitStroke)"
-        stroke-width="6"
-        stroke-opacity="0.32"
-        stroke-linecap="round"
-      />
-    </g>
+    <!-- Soft drop shadow under sculpted white aperture rotor -->
+    <circle cx="256" cy="264" r="162" fill="#000000" fill-opacity="0.48" filter="url(#whDiskShadow)" />
 
-    <!-- Helm Wheel -->
-    <g filter="url(#wheelShadow)">
-      <!-- Diagonal minor spokes -->
-      <g stroke="url(#wheelMetal)" stroke-width="14" stroke-linecap="round">
-        <line x1="150" y1="150" x2="362" y2="362" />
-        <line x1="362" y1="150" x2="150" y2="362" />
+    <!-- 4-petal interleaved white ceramic vortex -->
+    <g clip-path="url(#whRotorDiskClip)">
+      <!-- Subtle dark base ring behind seams -->
+      <circle cx="256" cy="256" r="164" fill="#cfd5df" />
+
+      <g filter="url(#whBladeShadow)">
+        <use href="#whBladeShape" fill="url(#whPetal0)" />
+        <path
+          d="M 256 170 A 160 160 0 0 1 413.49 301.76"
+          stroke="#ffffff"
+          stroke-opacity="0.65"
+          stroke-width="1.5"
+          fill="none"
+        />
       </g>
-      <circle cx="150" cy="150" r="11.5" fill="url(#wheelMetal)" />
-      <circle cx="362" cy="150" r="11.5" fill="url(#wheelMetal)" />
-      <circle cx="150" cy="362" r="11.5" fill="url(#wheelMetal)" />
-      <circle cx="362" cy="362" r="11.5" fill="url(#wheelMetal)" />
 
-      <!-- Cardinal primary spokes (East, South, West) -->
-      <g stroke="url(#wheelMetal)" stroke-width="18" stroke-linecap="round">
-        <line x1="256" y1="256" x2="256" y2="412" />
-        <line x1="100" y1="256" x2="412" y2="256" />
+      <g transform="rotate(270 256 256)" filter="url(#whBladeShadow)">
+        <use href="#whBladeShape" fill="url(#whPetal3)" />
+        <path
+          d="M 256 170 A 160 160 0 0 1 413.49 301.76"
+          stroke="#ffffff"
+          stroke-opacity="0.88"
+          stroke-width="1.6"
+          fill="none"
+        />
       </g>
-      <circle cx="412" cy="256" r="14" fill="url(#wheelMetal)" />
-      <circle cx="256" cy="412" r="14" fill="url(#wheelMetal)" />
-      <circle cx="100" cy="256" r="14" fill="url(#wheelMetal)" />
 
-      <!-- Outer primary helm ring -->
-      <circle cx="256" cy="256" r="106" stroke="url(#wheelMetal)" stroke-width="25" />
+      <g transform="rotate(180 256 256)" filter="url(#whBladeShadow)">
+        <use href="#whBladeShape" fill="url(#whPetal2)" />
+        <path
+          d="M 256 170 A 160 160 0 0 1 413.49 301.76"
+          stroke="#ffffff"
+          stroke-opacity="0.85"
+          stroke-width="1.6"
+          fill="none"
+        />
+      </g>
 
-      <!-- Precision inner orbital ring -->
-      <circle cx="256" cy="256" r="64" stroke="url(#innerRingMetal)" stroke-width="6" />
+      <g transform="rotate(90 256 256)" filter="url(#whBladeShadow)">
+        <use href="#whBladeShape" fill="url(#whPetal1)" />
+        <path
+          d="M 256 170 A 160 160 0 0 1 413.49 301.76"
+          stroke="#ffffff"
+          stroke-opacity="0.58"
+          stroke-width="1.5"
+          fill="none"
+        />
+      </g>
 
-      <!-- North beacon spoke & tip (gold commander handle) -->
-      <line x1="256" y1="256" x2="256" y2="146" stroke="url(#wheelMetal)" stroke-width="18" stroke-linecap="round" />
-      <path d="M 247 150 L 244 102 C 244 93 268 93 268 102 L 265 150 Z" fill="url(#northBeacon)" />
-      <circle cx="256" cy="100" r="15.5" fill="url(#northBeacon)" />
+      <!-- Re-layer blade 0 over blade 1 along the bottom seam for seamless cyclic weave -->
+      <g clip-path="url(#whPetal0SeamClip)" filter="url(#whBladeShadow)">
+        <use href="#whBladeShape" fill="url(#whPetal0)" />
+      </g>
     </g>
 
-    <!-- Front half of orbital ring wrapping over the helm -->
-    <g transform="rotate(-24 256 256)">
-      <path
-        d="M 434 256 A 178 58 0 0 1 78 256"
-        stroke="url(#orbitStroke)"
-        stroke-width="7.5"
-        stroke-linecap="round"
-      />
-      <!-- Satellite node -->
-      <circle cx="408" cy="226" r="10.5" fill="#e0f2fe" filter="url(#orbGlow)" />
-      <circle cx="408" cy="226" r="6" fill="#ffffff" />
-    </g>
+    <!-- Cool ice-white inner rim reflection & deep event horizon well -->
+    <circle cx="256" cy="256" r="88.5" stroke="#e0f2fe" stroke-opacity="0.45" stroke-width="4" />
+    <circle cx="256" cy="256" r="86" fill="url(#whWellBg)" />
+    <circle cx="256" cy="256" r="85.5" stroke="#000000" stroke-opacity="0.45" stroke-width="2" />
 
-    <!-- Center hub bezel & opaque glowing crystal core -->
-    <circle cx="256" cy="256" r="36" fill="#0c152e" stroke="url(#wheelMetal)" stroke-width="10" />
-    <circle cx="256" cy="256" r="24" fill="url(#coreGem)" />
-    <ellipse cx="249" cy="248" rx="8" ry="5" transform="rotate(-30 249 248)" fill="#ffffff" fill-opacity="0.65" />
+    <!-- Radiant white singularity core -->
+    <circle cx="256" cy="256" r="74" fill="url(#whCoreBloom)" />
+    <circle cx="256" cy="256" r="56" fill="url(#whCoreLight)" />
   </g>
 
-  <!-- Crisp outer glass border -->
-  <rect x="25" y="25" width="462" height="462" rx="107" stroke="url(#rimHighlight)" stroke-width="2" />
+  <!-- Crisp outer glass edge -->
+  <rect x="25" y="25" width="462" height="462" rx="111" stroke="url(#whOuterBevel)" stroke-width="2" />
 </svg>

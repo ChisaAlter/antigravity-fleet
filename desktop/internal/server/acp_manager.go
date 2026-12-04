@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -33,13 +34,13 @@ var (
 	_ acpLoadSessionClient = (*piagent.Client)(nil)
 	_ serverBus            = (*Server)(nil)
 	_ crewMCPBus           = (*Server)(nil)
-	_ driveChangeBus       = (*Server)(nil)
+	_ skillsCatalogBus     = (*Server)(nil)
 )
 
 const (
 	authRequiredGuideZH      = "Antigravity CLI 尚未登录认证（-32000 Authentication required），请先在本机终端运行 agy acp --login（或 antigravity.exe acp --login）登录账号后再点击重新检测。"
-	shutdownDrainTimeout     = 4 * time.Second
-	closeSessionRPCTimeout   = 1200 * time.Millisecond
+	shutdownDrainTimeout     = 2500 * time.Millisecond
+	closeSessionRPCTimeout   = 800 * time.Millisecond
 	cancelWaitTimeout        = 2500 * time.Millisecond
 	flushUpdatesTimeout      = 2 * time.Second
 	defaultWakeDebounce      = 3 * time.Second
@@ -84,6 +85,10 @@ type acpLoadSessionClient interface {
 	LoadSessionWithOptions(ctx context.Context, sessionID string, opts acp.SessionOptions) (*acp.SessionNewResult, error)
 }
 
+type acpPromptDispatchHookClient interface {
+	PromptBlocksWithDispatchHook(ctx context.Context, sessionID string, blocks []acp.ContentBlock, onDispatched func()) (*acp.PromptResult, error)
+}
+
 // ClientFactory creates ACPClient instances for live or mocked ACP communication.
 type ClientFactory interface {
 	NewClient(opts acp.ClientOptions) (ACPClient, error)
@@ -125,23 +130,30 @@ type crewMCPBus interface {
 	CrewMCPToken(crewJamID string) string
 }
 
-type driveChangeBus interface {
-	broadcastDriveChanged(captainID, relPath string)
+type skillsCatalogBus interface {
+	listSkillsCached(captainID string) ([]store.SkillCatalogItem, store.PstackStatus, error)
 }
 
 // PromptRequest describes one queued or immediate prompt turn for a Jam.
 type PromptRequest struct {
-	Text          string
-	Blocks        []acp.ContentBlock
-	Delivery      string // "queue" | "interrupt" (legacy "steer" normalized to "queue")
-	IsAutoWake    bool
-	WakeCrewJamID string
-	WakeKey       string
+	Text            string
+	Blocks          []acp.ContentBlock
+	Attachments     []store.QueueAttachment
+	Delivery        string // "queue" | "interrupt" (legacy "steer" normalized to "queue")
+	EmitUserMessage bool
+	MessageActor    map[string]any
+	IsAutoWake      bool
+	WakeCrewJamID   string
+	WakeKey         string
+	Model           string
+	AcpThoughtLevel string
+	AcpMode         string
 }
 
 type queuedPromptItem struct {
 	id        string
 	createdAt string
+	emitted   bool
 	req       PromptRequest
 }
 
@@ -181,6 +193,7 @@ type turnState struct {
 	startedAt  time.Time
 	cancel     context.CancelFunc
 	cancelled  atomic.Bool
+	finished   atomic.Bool
 	failedOnce atomic.Bool
 
 	mu            sync.Mutex
@@ -235,33 +248,47 @@ func (t *turnState) recordToolBlockLocked(toolCallID string) {
 }
 
 type permissionDecision struct {
-	optionID  string
-	cancelled bool
+	optionID      string
+	cancelled     bool
+	versionChecks []store.JamVersionCheck
 }
 
 type pendingPermission struct {
-	askID   string
-	jamID   string
-	client  ACPClient
-	rawID   json.RawMessage
-	options []store.AskOption
-	respCh  chan permissionDecision
+	askID             string
+	jamID             string
+	toolKey           string
+	sessionGen        uint64
+	allowSessionGrant bool
+	evalInput         PermissionEvalInput
+	workspaceChecks   []store.JamVersionCheck
+	versionChecks     []store.JamVersionCheck
+	client            ACPClient
+	rawID             json.RawMessage
+	options           []store.AskOption
+	respCh            chan permissionDecision
 }
 
 type jamSession struct {
-	jamID          string
-	client         ACPClient
-	sessionID      string
-	cwd            string
-	engineKey      string // "official" or "custom:<id>"
-	appliedMode    string
-	appliedModel   string
-	appliedThought string
+	jamID                string
+	client               ACPClient
+	sessionID            string
+	cwd                  string
+	workspaceVersion     uint64
+	workspaceSig         string
+	engineKey            string // "official" or "custom:<id>"
+	appliedMode          string
+	modeExplicitlySynced bool
+	appliedModel         string
+	appliedThought       string
 
+	configSyncMu           sync.Mutex
 	mu                     sync.Mutex
+	desiredConfigGen       uint64
 	turnGen                uint64
 	activeTurn             *turnState
+	activeCancelGates      map[chan struct{}]struct{}
 	syncingConfig          bool
+	pendingConfigOpts      []acp.ConfigOption
 	replaying              bool
 	closed                 bool
 	lastDriveHashes        map[string]string
@@ -273,6 +300,40 @@ type jamSession struct {
 
 func (s *jamSession) isCustomEngine() bool {
 	return s != nil && store.IsCustomModelID(s.engineKey)
+}
+
+func (s *jamSession) recordDesiredConfigVersion(v uint64) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	if v > s.desiredConfigGen {
+		s.desiredConfigGen = v
+	}
+	gen := s.desiredConfigGen
+	s.mu.Unlock()
+	return gen
+}
+
+func (s *jamSession) bumpConfigGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	s.desiredConfigGen++
+	gen := s.desiredConfigGen
+	s.mu.Unlock()
+	return gen
+}
+
+func (s *jamSession) currentConfigGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	gen := s.desiredConfigGen
+	s.mu.Unlock()
+	return gen
 }
 
 func engineKeyForModel(model string) string {
@@ -291,14 +352,32 @@ func (s *jamSession) setSyncingConfig(v bool) {
 	s.mu.Unlock()
 }
 
-func (s *jamSession) isSyncingConfig() bool {
+func (s *jamSession) recordPendingConfigOptsIfSyncing(opts []acp.ConfigOption) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
-	v := s.syncingConfig
+	if !s.syncingConfig {
+		s.mu.Unlock()
+		return false
+	}
+	if len(opts) > 0 {
+		s.pendingConfigOpts = append(s.pendingConfigOpts, opts...)
+	}
 	s.mu.Unlock()
-	return v
+	return true
+}
+
+func (s *jamSession) finishSyncingConfig() []acp.ConfigOption {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.syncingConfig = false
+	out := s.pendingConfigOpts
+	s.pendingConfigOpts = nil
+	s.mu.Unlock()
+	return out
 }
 
 func (s *jamSession) setReplaying(v bool) {
@@ -308,16 +387,6 @@ func (s *jamSession) setReplaying(v bool) {
 	s.mu.Lock()
 	s.replaying = v
 	s.mu.Unlock()
-}
-
-func (s *jamSession) isReplaying() bool {
-	if s == nil {
-		return false
-	}
-	s.mu.Lock()
-	v := s.replaying
-	s.mu.Unlock()
-	return v
 }
 
 func (s *jamSession) stopIdleTimer() {
@@ -362,10 +431,32 @@ type ensureCall struct {
 }
 
 type jamQueue struct {
-	mu      sync.Mutex
-	items   []queuedPromptItem
-	running bool
-	closed  bool
+	syncMu     sync.Mutex
+	mu         sync.Mutex
+	items      []queuedPromptItem
+	running    bool
+	closed     bool
+	stopGen    uint64
+	enqueueGen uint64
+}
+
+func pendingQueueItemFromEntry(it queuedPromptItem) store.PendingQueueItem {
+	var atts []store.QueueAttachment
+	if len(it.req.Attachments) > 0 {
+		atts = make([]store.QueueAttachment, len(it.req.Attachments))
+		copy(atts, it.req.Attachments)
+	}
+	return store.PendingQueueItem{
+		ID:                  it.id,
+		Text:                fullQueueItemText(it.req),
+		Delivery:            it.req.Delivery,
+		SkipEmitUserMessage: !it.req.EmitUserMessage,
+		Attachments:         atts,
+		Model:               it.req.Model,
+		AcpThoughtLevel:     it.req.AcpThoughtLevel,
+		AcpMode:             it.req.AcpMode,
+		CreatedAt:           it.createdAt,
+	}
 }
 
 func (q *jamQueue) pendingSnapshotLocked() []store.PendingQueueItem {
@@ -374,12 +465,7 @@ func (q *jamQueue) pendingSnapshotLocked() []store.PendingQueueItem {
 		if it.req.IsAutoWake {
 			continue
 		}
-		out = append(out, store.PendingQueueItem{
-			ID:        it.id,
-			Text:      summarizeQueueItemText(it.req),
-			Delivery:  it.req.Delivery,
-			CreatedAt: it.createdAt,
-		})
+		out = append(out, pendingQueueItemFromEntry(it))
 	}
 	return out
 }
@@ -437,16 +523,26 @@ type ACPManager struct {
 
 	mu                   sync.Mutex
 	sessions             map[string]*jamSession
+	sessionGen           map[string]uint64
 	ensuring             map[string]*ensureCall
 	turnCancels          map[string]*inFlightTurnCancel
 	queues               map[string]*jamQueue
 	permissions          map[string]*pendingPermission
+	permissionGrants     map[string]map[string]bool
 	wakeSeen             map[string]struct{}
 	wakeBuffers          map[string]*captainWakeBuffer
 	autoWakeStreak       map[string]int
 	lastUserSendAt       map[string]time.Time
 	rehydrateNextSession map[string]bool
-	shutting             bool
+	worktreeLocks        map[string]string
+	shutting             atomic.Bool
+
+	onBeforeSetConfigSideEffect       func(stage, jamID, value string)
+	onBeforeDrainExecuteTurn          func(jamID string)
+	onBeforeApproveResolveAsk         func(jamID, askID string)
+	onBeforeResolvePermissionGrant    func(jamID, askID string)
+	onBeforeFastPathPermissionRespond func(jamID string)
+	onBeforePostWaitPermissionRespond func(jamID, askID string)
 
 	activeWG sync.WaitGroup
 }
@@ -467,23 +563,23 @@ func newACPManager(st *store.Store, factory ClientFactory, bus serverBus) *ACPMa
 		lightweightIdleHibernateAfter: lightweightCrewIdleHibernate,
 		maxConsecutiveAutoWakes:       defaultMaxConsecutiveAutoWakes,
 		sessions:                      make(map[string]*jamSession),
+		sessionGen:                    make(map[string]uint64),
 		ensuring:                      make(map[string]*ensureCall),
 		turnCancels:                   make(map[string]*inFlightTurnCancel),
 		queues:                        make(map[string]*jamQueue),
 		permissions:                   make(map[string]*pendingPermission),
+		permissionGrants:              make(map[string]map[string]bool),
 		wakeSeen:                      make(map[string]struct{}),
 		wakeBuffers:                   make(map[string]*captainWakeBuffer),
 		autoWakeStreak:                make(map[string]int),
 		lastUserSendAt:                make(map[string]time.Time),
 		rehydrateNextSession:          make(map[string]bool),
+		worktreeLocks:                 make(map[string]string),
 	}
 }
 
 func (m *ACPManager) WarmPiHostIfNeeded() {
 	if m == nil || m.piHost == nil || m.store == nil || m.isShuttingDown() {
-		return
-	}
-	if !piagent.DetectPiHostRuntime().Available {
 		return
 	}
 	settings := m.store.GetSettings()
@@ -498,7 +594,7 @@ func (m *ACPManager) WarmPiHostIfNeeded() {
 		return
 	}
 	go func() {
-		if m.isShuttingDown() {
+		if m.isShuttingDown() || !piagent.DetectPiHostRuntime().Available {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -551,11 +647,23 @@ func (m *ACPManager) getCrewIdleHibernateAfterForJam(jam store.Jam) time.Duratio
 	return m.getCrewIdleHibernateAfter()
 }
 
+func (m *ACPManager) listSkillsCatalogCached(captainID string) ([]store.SkillCatalogItem, store.PstackStatus, error) {
+	if m != nil && m.bus != nil {
+		if sb, ok := m.bus.(skillsCatalogBus); ok {
+			return sb.listSkillsCached(captainID)
+		}
+	}
+	if m == nil || m.store == nil {
+		return nil, store.PstackStatus{}, nil
+	}
+	return m.store.ScanAllSkillsCatalog(captainID)
+}
+
 func (m *ACPManager) populateRuntimeCapabilities(status *store.RuntimeEnvironmentStatus) {
 	if status == nil {
 		return
 	}
-	if _, pstack, err := m.store.ScanAllSkillsCatalog(""); err == nil {
+	if _, pstack, err := m.listSkillsCatalogCached(""); err == nil {
 		status.PstackDetected = pstack.Detected
 		status.PstackVersion = pstack.Version
 		status.PstackSkillCount = pstack.SkillCount
@@ -575,13 +683,20 @@ func (m *ACPManager) populateRuntimeCapabilities(status *store.RuntimeEnvironmen
 	status.PiPath = piInfo.Path
 }
 
-func (m *ACPManager) notifyDriveChanged(captainID, relPath string) {
-	if m.bus == nil {
-		return
+func (m *ACPManager) persistRuntimeStatusIfChanged(prev, next store.RuntimeEnvironmentStatus) {
+	if next != prev {
+		m.store.SetRuntimeStatus(next)
 	}
-	if db, ok := m.bus.(driveChangeBus); ok {
-		db.broadcastDriveChanged(captainID, relPath)
-	}
+}
+
+// RefreshCapabilitiesStatus populates lightweight runtime capability fields without spawning external CLI probes.
+func (m *ACPManager) RefreshCapabilitiesStatus() store.RuntimeEnvironmentStatus {
+	prev := m.store.GetRuntimeStatus()
+	next := prev
+	next.Transport = "acp-stdio"
+	m.populateRuntimeCapabilities(&next)
+	m.persistRuntimeStatusIfChanged(prev, next)
+	return next
 }
 
 // CurrentRuntimeStatus returns the latest cached runtime environment status.
@@ -610,13 +725,23 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 	}
 
 	if !fullACP {
-		m.store.SetRuntimeStatus(status)
+		// Preserve concurrent session/logout discoveries if a real session updated auth or tier mid-probe.
+		latest := m.store.GetRuntimeStatus()
+		if latest.AcpTier != "" && status.AcpTier == "" {
+			status.AcpTier = latest.AcpTier
+		}
+		if latest.AuthRequired && status.AcpReady {
+			status.AcpReady = false
+			status.AuthRequired = true
+			status.Error = latest.Error
+		}
+		m.persistRuntimeStatusIfChanged(latest, status)
 		return status, binErr
 	}
 
 	if binErr != nil && m.isDefaultFactory() {
 		status.AcpReady = false
-		m.store.SetRuntimeStatus(status)
+		m.persistRuntimeStatusIfChanged(prev, status)
 		return status, binErr
 	}
 
@@ -628,7 +753,7 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 	if err != nil {
 		status.AcpReady = false
 		status.Error = err.Error()
-		m.store.SetRuntimeStatus(status)
+		m.persistRuntimeStatusIfChanged(prev, status)
 		return status, err
 	}
 	defer func() {
@@ -641,7 +766,7 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 	if err := client.Start(probeCtx); err != nil {
 		status.AcpReady = false
 		status.Error = err.Error()
-		m.store.SetRuntimeStatus(status)
+		m.persistRuntimeStatusIfChanged(prev, status)
 		return status, err
 	}
 
@@ -654,7 +779,7 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 		} else {
 			status.Error = err.Error()
 		}
-		m.store.SetRuntimeStatus(status)
+		m.persistRuntimeStatusIfChanged(prev, status)
 		return status, err
 	}
 
@@ -683,7 +808,7 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 				status.AcpReady = false
 				status.AuthRequired = true
 				status.Error = authRequiredGuideZH
-				m.store.SetRuntimeStatus(status)
+				m.persistRuntimeStatusIfChanged(prev, status)
 				return status, sessErr
 			}
 			// Non-auth session probe error: record diagnostic message without masking binary readiness.
@@ -692,8 +817,19 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 			if tier := acp.ExtractAntigravityTier(sessRes.Meta); tier != "" {
 				status.AcpTier = tier
 			}
-			if discovered := extractDiscoveredModels(sessRes.ConfigOptions); len(discovered) > 0 {
+			if discovered := extractDiscoveredModelsFromSession(sessRes.Models, sessRes.ConfigOptions, m.store.Models()); len(discovered) > 0 {
 				m.store.SetDiscoveredModels(discovered)
+			}
+			if m.isDefaultFactory() && m.store.GetSettings().OrchestratorConfig == nil {
+				if cfgPath, pathErr := ResolveAntigravitySettingsPath(); pathErr == nil {
+					if diskCfg, readErr := ReadAntigravityOrchestratorConfig(cfgPath, m.store.Models()); readErr == nil && diskCfg != nil {
+						_, _ = m.store.UpdateSettings(func(st *store.AppSettings) {
+							if st.OrchestratorConfig == nil {
+								st.OrchestratorConfig = diskCfg
+							}
+						})
+					}
+				}
 			}
 			if strings.TrimSpace(sessRes.SessionID) != "" {
 				closeCtx, closeCancel := context.WithTimeout(context.Background(), closeSessionRPCTimeout)
@@ -703,7 +839,7 @@ func (m *ACPManager) ProbeRuntime(ctx context.Context, fullACP bool) (store.Runt
 		}
 	}
 
-	m.store.SetRuntimeStatus(status)
+	m.persistRuntimeStatusIfChanged(prev, status)
 	return status, nil
 }
 
@@ -774,15 +910,13 @@ func (m *ACPManager) isDefaultFactory() bool {
 }
 
 func (m *ACPManager) isShuttingDown() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.shutting
+	return m != nil && m.shutting.Load()
 }
 
 func (m *ACPManager) getOrCreateQueue(jamID string) (*jamQueue, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.shutting {
+	if m.shutting.Load() {
 		return nil, errors.New("服务正在关闭")
 	}
 	q, ok := m.queues[jamID]
@@ -793,31 +927,45 @@ func (m *ACPManager) getOrCreateQueue(jamID string) (*jamQueue, error) {
 	return q, nil
 }
 
-func (m *ACPManager) syncPendingQueue(jamID string, items []store.PendingQueueItem) {
+func (m *ACPManager) syncPendingQueue(jamID string, items []store.PendingQueueItem) error {
 	updatedJam, err := m.store.SetJamPendingQueue(jamID, items)
 	if err != nil {
-		return
+		return err
 	}
 	if m.bus != nil {
 		m.bus.BroadcastStatePatch(store.StatePatch{
 			Jams: []store.Jam{updatedJam},
 		})
 	}
+	return nil
 }
 
-func summarizeQueueItemText(req PromptRequest) string {
-	if t := strings.TrimSpace(req.Text); t != "" {
-		return compactSummary(t, 200)
+func fullQueueItemText(req PromptRequest) string {
+	if strings.TrimSpace(req.Text) != "" {
+		return req.Text
 	}
 	for _, b := range req.Blocks {
 		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-			return compactSummary(b.Text, 200)
+			return b.Text
 		}
 	}
 	if len(req.Blocks) > 0 {
 		return "[附件消息]"
 	}
 	return ""
+}
+
+func (m *ACPManager) isQueueWorkerRunning(jamID string) bool {
+	m.mu.Lock()
+	q := m.queues[jamID]
+	m.mu.Unlock()
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	running := q.running
+	q.mu.Unlock()
+	return running
 }
 
 // ListPendingQueue returns the currently queued (undelivered) user prompts for jamID.
@@ -836,15 +984,25 @@ func (m *ACPManager) ListPendingQueue(jamID string) []store.PendingQueueItem {
 // CancelPendingQueueItem removes one queued prompt by itemID from jamID's pending queue,
 // persists the updated queue to store, and broadcasts a StatePatch.
 func (m *ACPManager) CancelPendingQueueItem(jamID, itemID string) (bool, []store.PendingQueueItem) {
+	removed, snap, _ := m.CancelPendingQueueItemE(jamID, itemID)
+	return removed, snap
+}
+
+// CancelPendingQueueItemE removes one queued prompt by itemID from jamID's pending queue,
+// rolling back memory if persisting state.json fails and returning any persistence error.
+func (m *ACPManager) CancelPendingQueueItemE(jamID, itemID string) (bool, []store.PendingQueueItem, error) {
 	targetID := strings.TrimSpace(itemID)
 	m.mu.Lock()
 	q := m.queues[jamID]
 	m.mu.Unlock()
 	if q == nil {
-		return false, []store.PendingQueueItem{}
+		return false, []store.PendingQueueItem{}, nil
 	}
 
+	q.syncMu.Lock()
 	q.mu.Lock()
+	prevItems := make([]queuedPromptItem, len(q.items))
+	copy(prevItems, q.items)
 	removed := false
 	for i, it := range q.items {
 		if it.id == targetID && targetID != "" {
@@ -857,9 +1015,17 @@ func (m *ACPManager) CancelPendingQueueItem(jamID, itemID string) (bool, []store
 	q.mu.Unlock()
 
 	if removed {
-		m.syncPendingQueue(jamID, snapshot)
+		if err := m.syncPendingQueue(jamID, snapshot); err != nil {
+			q.mu.Lock()
+			q.items = prevItems
+			rollbackSnap := q.pendingSnapshotLocked()
+			q.mu.Unlock()
+			q.syncMu.Unlock()
+			return false, rollbackSnap, err
+		}
 	}
-	return removed, snapshot
+	q.syncMu.Unlock()
+	return removed, snapshot, nil
 }
 
 // PromotePendingQueueItemToInterrupt removes itemID from jamID's pending queue and immediately
@@ -870,7 +1036,7 @@ func (m *ACPManager) PromotePendingQueueItemToInterrupt(jamID, itemID string) (b
 		return false, nil
 	}
 	m.mu.Lock()
-	if m.shutting {
+	if m.shutting.Load() {
 		m.mu.Unlock()
 		return false, errors.New("服务正在关闭")
 	}
@@ -880,17 +1046,27 @@ func (m *ACPManager) PromotePendingQueueItemToInterrupt(jamID, itemID string) (b
 		return false, nil
 	}
 
-	var found queuedPromptItem
-	foundOK := false
 	needCancelCurrent := false
 	startWorker := false
 	var snapshot []store.PendingQueueItem
 
+	q.syncMu.Lock()
+	if m.isJamWorktreeLocked(jamID) {
+		q.syncMu.Unlock()
+		return false, ErrWorktreeBusy
+	}
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
+		q.syncMu.Unlock()
 		return false, errors.New("会话队列已关闭")
 	}
+	prevItems := make([]queuedPromptItem, len(q.items))
+	copy(prevItems, q.items)
+	prevRunning := q.running
+
+	var found queuedPromptItem
+	foundOK := false
 	for i, it := range q.items {
 		if it.id == targetID {
 			found = it
@@ -901,6 +1077,7 @@ func (m *ACPManager) PromotePendingQueueItemToInterrupt(jamID, itemID string) (b
 	}
 	if !foundOK {
 		q.mu.Unlock()
+		q.syncMu.Unlock()
 		return false, nil
 	}
 
@@ -914,10 +1091,28 @@ func (m *ACPManager) PromotePendingQueueItemToInterrupt(jamID, itemID string) (b
 	snapshot = q.pendingSnapshotLocked()
 	q.mu.Unlock()
 
-	m.syncPendingQueue(jamID, snapshot)
+	if err := m.syncPendingQueue(jamID, snapshot); err != nil {
+		q.mu.Lock()
+		q.items = prevItems
+		q.running = prevRunning
+		q.mu.Unlock()
+		q.syncMu.Unlock()
+		return false, err
+	}
+	var (
+		cancelTarget     turnCancelTarget
+		cancelledConnect bool
+	)
+	if needCancelCurrent {
+		m.mu.Lock()
+		cancelTarget = m.claimTurnCancelTargetLocked(jamID, false)
+		m.mu.Unlock()
+		cancelledConnect = cancelClaimedContextsSync(cancelTarget)
+	}
+	q.syncMu.Unlock()
 
 	if needCancelCurrent {
-		m.CancelTurn(jamID)
+		_ = m.finishClaimedTurnCancel(cancelTarget, cancelledConnect)
 	}
 	if startWorker {
 		m.activeWG.Add(1)
@@ -1059,12 +1254,61 @@ func (m *ACPManager) TriggerCompact(jamID string) error {
 	})
 }
 
+func buildUserMessageEventPayload(queueItemID string, req PromptRequest) map[string]any {
+	actor := req.MessageActor
+	if len(actor) == 0 {
+		actor = map[string]any{"type": "user"}
+	}
+	delivery := strings.ToLower(strings.TrimSpace(req.Delivery))
+	if delivery != "interrupt" {
+		delivery = "queue"
+	}
+	msgPayload := map[string]any{
+		"actor":    actor,
+		"text":     req.Text,
+		"delivery": delivery,
+	}
+	if len(req.Attachments) > 0 {
+		msgPayload["attachments"] = req.Attachments
+	}
+	if qid := strings.TrimSpace(queueItemID); qid != "" {
+		msgPayload["queueItemId"] = qid
+	}
+	return msgPayload
+}
+
+func (m *ACPManager) markJamWorking(jamID string, isAutoWake bool, resetStartedAt bool) {
+	now := nowISO()
+	updatedJam, ok := m.store.UpdateJam(jamID, func(j *store.Jam) {
+		j.Status = store.JamStatusWorking
+		if resetStartedAt || strings.TrimSpace(j.ActiveRunStartedAt) == "" {
+			j.ActiveRunStartedAt = now
+		}
+		j.FinalState = ""
+		if !isAutoWake {
+			j.Unread = false
+		}
+		j.UpdatedAt = now
+	})
+	if ok {
+		m.emitJamAndCardPatch(updatedJam)
+		m.syncTaskbar()
+	}
+}
+
 // EnqueuePrompt schedules a prompt turn on jamID's per-jam serial queue using honest
 // "queue" or "interrupt" delivery (legacy "steer" is treated as "queue"). Returns immediately.
 func (m *ACPManager) EnqueuePrompt(jamID string, req PromptRequest) error {
+	_, _, err := m.EnqueuePromptWithResult(jamID, req)
+	return err
+}
+
+// EnqueuePromptWithResult schedules a prompt turn and reports whether it entered the pending queue
+// (so message events for queued prompts are emitted atomically when dispatched, never before).
+func (m *ACPManager) EnqueuePromptWithResult(jamID string, req PromptRequest) (bool, int64, error) {
 	q, err := m.getOrCreateQueue(jamID)
 	if err != nil {
-		return err
+		return false, 0, err
 	}
 
 	delivery := strings.ToLower(strings.TrimSpace(req.Delivery))
@@ -1091,13 +1335,25 @@ func (m *ACPManager) EnqueuePrompt(jamID string, req PromptRequest) error {
 
 	needCancelCurrent := false
 	startWorker := false
-	var pendingSnapshot []store.PendingQueueItem
-	syncPending := false
+	var eventSeq int64
+	queued := false
 
+	q.syncMu.Lock()
+	if m.isJamWorktreeLocked(jamID) {
+		q.syncMu.Unlock()
+		return false, 0, ErrWorktreeBusy
+	}
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		return errors.New("会话队列已关闭")
+		q.syncMu.Unlock()
+		return false, 0, errors.New("会话队列已关闭")
+	}
+
+	q.enqueueGen++
+	hadExisting := len(q.items) > 0
+	if !q.running && !hadExisting && entry.req.EmitUserMessage {
+		entry.emitted = true
 	}
 
 	if delivery == "interrupt" {
@@ -1108,50 +1364,241 @@ func (m *ACPManager) EnqueuePrompt(jamID string, req PromptRequest) error {
 		q.items = append(q.items, entry)
 	}
 
-	if !q.running {
+	var (
+		cancelTarget     turnCancelTarget
+		cancelledConnect bool
+	)
+	if !q.running && !hadExisting {
 		q.running = true
 		startWorker = true
-	} else if !req.IsAutoWake {
-		pendingSnapshot = q.pendingSnapshotLocked()
-		syncPending = true
-	}
-	q.mu.Unlock()
-
-	if syncPending {
-		m.syncPendingQueue(jamID, pendingSnapshot)
+		headSnap := pendingQueueItemFromEntry(entry)
+		q.mu.Unlock()
+		if !entry.req.IsAutoWake {
+			eventType := ""
+			var msgPayload any
+			if entry.emitted {
+				eventType = "message"
+				msgPayload = buildUserMessageEventPayload(entry.id, entry.req)
+			}
+			updatedJam, ev, emitted, evErr := m.store.DequeueAndAppendEvent(jamID, &headSnap, nil, eventType, msgPayload)
+			if emitted && m.bus != nil {
+				m.bus.BroadcastEvent(ev)
+			}
+			if evErr != nil {
+				q.mu.Lock()
+				for i, it := range q.items {
+					if it.id == entry.id {
+						q.items = append(q.items[:i], q.items[i+1:]...)
+						break
+					}
+				}
+				if len(q.items) == 0 {
+					q.running = false
+					startWorker = false
+				} else {
+					startWorker = true
+				}
+				q.mu.Unlock()
+				if startWorker {
+					m.markJamWorking(jamID, entry.req.IsAutoWake, true)
+					m.activeWG.Add(1)
+					go m.drainJamQueue(jamID, q)
+				}
+				q.syncMu.Unlock()
+				return false, 0, evErr
+			}
+			if entry.emitted {
+				eventSeq = ev.Seq
+			}
+			if strings.TrimSpace(entry.req.Model) != "" || strings.TrimSpace(entry.req.AcpThoughtLevel) != "" || strings.TrimSpace(entry.req.AcpMode) != "" {
+				_ = m.applyQueuedPromptConfig(context.Background(), jamID, &updatedJam, entry.req)
+			}
+			m.emitJamAndCardPatch(updatedJam)
+		}
+		m.markJamWorking(jamID, entry.req.IsAutoWake, true)
+		m.activeWG.Add(1)
+		go m.drainJamQueue(jamID, q)
+		q.syncMu.Unlock()
+	} else if !q.running && hadExisting {
+		q.running = true
+		queued = delivery != "interrupt"
+		pendingSnapshot := q.pendingSnapshotLocked()
+		q.mu.Unlock()
+		if err := m.syncPendingQueue(jamID, pendingSnapshot); err != nil {
+			q.mu.Lock()
+			for i, it := range q.items {
+				if it.id == entry.id {
+					q.items = append(q.items[:i], q.items[i+1:]...)
+					break
+				}
+			}
+			q.running = false
+			q.mu.Unlock()
+			q.syncMu.Unlock()
+			return false, 0, err
+		}
+		m.markJamWorking(jamID, entry.req.IsAutoWake, true)
+		m.activeWG.Add(1)
+		go m.drainJamQueue(jamID, q)
+		q.syncMu.Unlock()
+	} else {
+		queued = true
+		if !req.IsAutoWake {
+			pendingSnapshot := q.pendingSnapshotLocked()
+			q.mu.Unlock()
+			if err := m.syncPendingQueue(jamID, pendingSnapshot); err != nil {
+				q.mu.Lock()
+				for i, it := range q.items {
+					if it.id == entry.id {
+						q.items = append(q.items[:i], q.items[i+1:]...)
+						break
+					}
+				}
+				q.mu.Unlock()
+				q.syncMu.Unlock()
+				return false, 0, err
+			}
+		} else {
+			q.mu.Unlock()
+		}
+		if needCancelCurrent {
+			m.mu.Lock()
+			cancelTarget = m.claimTurnCancelTargetLocked(jamID, false)
+			m.mu.Unlock()
+			cancelledConnect = cancelClaimedContextsSync(cancelTarget)
+		}
+		q.syncMu.Unlock()
 	}
 
 	if needCancelCurrent {
 		// Interrupt ONLY this jamID — never affects any crew or sibling jams!
-		m.CancelTurn(jamID)
+		_ = m.finishClaimedTurnCancel(cancelTarget, cancelledConnect)
 	}
+	return queued, eventSeq, nil
+}
 
-	if startWorker {
-		m.activeWG.Add(1)
-		go m.drainJamQueue(jamID, q)
+func (m *ACPManager) setJamIdleIfWorking(jamID string) {
+	if curJam, ok := m.store.GetJam(jamID); ok && curJam.Status == store.JamStatusWorking {
+		idleJam, updatedOK := m.store.UpdateJam(jamID, func(j *store.Jam) {
+			j.Status = store.JamStatusIdle
+			j.ActiveRunStartedAt = ""
+			j.UpdatedAt = nowISO()
+		})
+		if updatedOK {
+			m.emitJamAndCardPatch(idleJam)
+			m.syncTaskbar()
+		}
 	}
-	return nil
 }
 
 func (m *ACPManager) drainJamQueue(jamID string, q *jamQueue) {
 	defer m.activeWG.Done()
 	for {
+		q.syncMu.Lock()
 		q.mu.Lock()
 		if q.closed || len(q.items) == 0 || m.isShuttingDown() {
+			shutting := q.closed || m.isShuttingDown()
 			q.running = false
 			q.mu.Unlock()
-			m.syncPendingQueue(jamID, nil)
+			m.setJamIdleIfWorking(jamID)
+			if !shutting {
+				_ = m.syncPendingQueue(jamID, nil)
+			}
+			q.syncMu.Unlock()
 			m.onJamQueueDrained(jamID)
 			return
 		}
+
+		// Atomically pop head, persist user message + dequeue under syncMu, and register turn cancellation control
+		// BEFORE releasing syncMu so StopJam shares exact dispatch ownership with zero race gap.
+		prevItems := make([]queuedPromptItem, len(q.items))
+		copy(prevItems, q.items)
 		item := q.items[0]
 		q.items = q.items[1:]
-		pendingSnapshot := q.pendingSnapshotLocked()
+		snap := q.pendingSnapshotLocked()
+		dispatchStopGen := q.stopGen
 		q.mu.Unlock()
 
-		m.syncPendingQueue(jamID, pendingSnapshot)
+		var claimedPtr *store.PendingQueueItem
+		if !item.req.IsAutoWake {
+			cp := pendingQueueItemFromEntry(item)
+			claimedPtr = &cp
+		}
 
-		_ = m.executeTurn(jamID, item.req)
+		if item.req.EmitUserMessage && !item.emitted {
+			msgPayload := buildUserMessageEventPayload(item.id, item.req)
+			updatedJam, ev, emitted, err := m.store.DequeueAndAppendEvent(jamID, claimedPtr, snap, "message", msgPayload)
+			if emitted && m.bus != nil {
+				m.bus.BroadcastEvent(ev)
+			}
+			if err != nil {
+				if emitted {
+					item.emitted = true
+					prevItems[0] = item
+				}
+				q.mu.Lock()
+				q.items = prevItems
+				q.running = false
+				q.mu.Unlock()
+				q.syncMu.Unlock()
+				m.setJamIdleIfWorking(jamID)
+				m.onJamQueueDrained(jamID)
+				return
+			}
+			item.emitted = true
+			m.emitJamAndCardPatch(updatedJam)
+		} else if claimedPtr != nil {
+			updatedJam, _, _, err := m.store.DequeueAndAppendEvent(jamID, claimedPtr, snap, "", nil)
+			if err != nil {
+				q.mu.Lock()
+				q.items = prevItems
+				q.running = false
+				q.mu.Unlock()
+				q.syncMu.Unlock()
+				m.setJamIdleIfWorking(jamID)
+				m.onJamQueueDrained(jamID)
+				return
+			}
+			m.emitJamAndCardPatch(updatedJam)
+		} else {
+			if err := m.syncPendingQueue(jamID, snap); err != nil {
+				q.mu.Lock()
+				q.items = prevItems
+				q.running = false
+				q.mu.Unlock()
+				q.syncMu.Unlock()
+				m.setJamIdleIfWorking(jamID)
+				m.onJamQueueDrained(jamID)
+				return
+			}
+		}
+
+		q.mu.Lock()
+		stoppedNow := q.closed || q.stopGen != dispatchStopGen || m.isShuttingDown()
+		q.mu.Unlock()
+
+		turnCtx, turnCancel := context.WithCancel(context.Background())
+		if stoppedNow {
+			turnCancel()
+		}
+		tc := &inFlightTurnCancel{cancel: turnCancel}
+		m.mu.Lock()
+		if m.turnCancels == nil {
+			m.turnCancels = make(map[string]*inFlightTurnCancel)
+		}
+		m.turnCancels[jamID] = tc
+		m.mu.Unlock()
+		q.syncMu.Unlock()
+
+		if m.onBeforeDrainExecuteTurn != nil {
+			m.onBeforeDrainExecuteTurn(jamID)
+		}
+
+		workerStopped, _ := m.executeTurnWithContext(jamID, item.req, q, turnCtx, turnCancel, tc, claimedPtr)
+		if workerStopped {
+			m.onJamQueueDrained(jamID)
+			return
+		}
 	}
 }
 
@@ -1193,8 +1640,64 @@ func extractPromptPlainText(req PromptRequest) string {
 	return ""
 }
 
-func (m *ACPManager) settleAbortedTurn(jamID string, req PromptRequest) {
-	finalJam, _ := m.store.UpdateJam(jamID, func(j *store.Jam) {
+func (m *ACPManager) finalizeQueueTurn(
+	jamID string,
+	q *jamQueue,
+	tc *inFlightTurnCancel,
+	turnCancel context.CancelFunc,
+	updateFn func(*store.Jam),
+) (store.Jam, bool, bool) {
+	if turnCancel != nil {
+		turnCancel()
+	}
+	if tc != nil {
+		m.mu.Lock()
+		if m.turnCancels[jamID] == tc {
+			delete(m.turnCancels, jamID)
+		}
+		m.mu.Unlock()
+	}
+	if q != nil {
+		q.syncMu.Lock()
+		q.mu.Lock()
+		shouldStop := q.closed || len(q.items) == 0 || m.isShuttingDown()
+		if shouldStop {
+			q.running = false
+		}
+		q.mu.Unlock()
+
+		var (
+			finalJam store.Jam
+			ok       bool
+		)
+		if updateFn != nil || shouldStop {
+			finalJam, ok = m.store.UpdateJam(jamID, func(j *store.Jam) {
+				if updateFn != nil {
+					updateFn(j)
+				}
+				shutting := m.isShuttingDown()
+				if !shutting {
+					j.InFlightQueueItem = nil
+				}
+				if !shouldStop {
+					j.Status = store.JamStatusWorking
+				} else if !shutting && !q.closed {
+					j.PendingQueue = nil
+				}
+			})
+		}
+		q.syncMu.Unlock()
+		return finalJam, ok, shouldStop
+	}
+	if updateFn == nil {
+		return store.Jam{}, false, false
+	}
+	finalJam, ok := m.store.UpdateJam(jamID, updateFn)
+	return finalJam, ok, false
+}
+
+func (m *ACPManager) settleAbortedQueueTurn(jamID string, q *jamQueue, tc *inFlightTurnCancel, turnCancel context.CancelFunc, req PromptRequest) bool {
+	finalJam, ok, workerStopped := m.finalizeQueueTurn(jamID, q, tc, turnCancel, func(j *store.Jam) {
 		if j.Status == store.JamStatusWorking || j.Status == store.JamStatusWaiting {
 			j.Status = store.JamStatusIdle
 		}
@@ -1202,15 +1705,82 @@ func (m *ACPManager) settleAbortedTurn(jamID string, req PromptRequest) {
 		j.ActiveRunStartedAt = ""
 		j.UpdatedAt = nowISO()
 	})
-	m.emitJamAndCardPatch(finalJam)
+	if ok {
+		m.emitJamAndCardPatch(finalJam)
+	}
 	m.syncTaskbar()
 	m.notifyCrewTurnEnded(jamID, "aborted", "", req)
+	return workerStopped
+}
+
+func (m *ACPManager) failQueueTurn(jamID string, q *jamQueue, tc *inFlightTurnCancel, turnCancel context.CancelFunc, turn *turnState, code string, err error) bool {
+	errCode := code
+	msg := err.Error()
+	if acp.IsAuthRequiredError(err) {
+		m.recordAuthErrorIfNeeded(err)
+		errCode = "AUTH_REQUIRED"
+		msg = authRequiredGuideZH
+	}
+	if turn == nil || turn.failedOnce.CompareAndSwap(false, true) {
+		if _, gOk := m.store.GetJam(jamID); gOk {
+			ev, evErr := m.store.AppendEvent(jamID, "error", map[string]any{
+				"code":        errCode,
+				"message":     msg,
+				"recoverable": true,
+			})
+			if evErr == nil && m.bus != nil {
+				m.bus.BroadcastEvent(ev)
+			}
+		}
+	}
+	finalJam, ok, workerStopped := m.finalizeQueueTurn(jamID, q, tc, turnCancel, func(j *store.Jam) {
+		j.Status = store.JamStatusError
+		j.FinalState = "error"
+		j.ActiveRunStartedAt = ""
+		j.LastSummary = compactSummary(msg, 160)
+	})
+	if ok {
+		m.emitJamAndCardPatch(finalJam)
+	}
+	m.syncTaskbar()
+	return workerStopped
 }
 
 func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
+	_, err := m.executeTurnWithContext(jamID, req, nil, nil, nil, nil, nil)
+	return err
+}
+
+func (m *ACPManager) executeTurnWithContext(jamID string, req PromptRequest, q *jamQueue, turnCtx context.Context, turnCancel context.CancelFunc, tc *inFlightTurnCancel, inFlightItem *store.PendingQueueItem) (bool, error) {
+	if turnCtx == nil {
+		turnCtx, turnCancel = context.WithCancel(context.Background())
+		tc = &inFlightTurnCancel{cancel: turnCancel}
+		m.mu.Lock()
+		if m.turnCancels == nil {
+			m.turnCancels = make(map[string]*inFlightTurnCancel)
+		}
+		m.turnCancels[jamID] = tc
+		m.mu.Unlock()
+	}
+	defer func() {
+		if turnCancel != nil {
+			turnCancel()
+		}
+		m.mu.Lock()
+		if m.turnCancels[jamID] == tc {
+			delete(m.turnCancels, jamID)
+		}
+		m.mu.Unlock()
+	}()
+
+	if turnCtx.Err() != nil {
+		return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+	}
+
 	jam, ok := m.store.GetJam(jamID)
 	if !ok {
-		return fmt.Errorf("会话不存在: %s", jamID)
+		_, _, workerStopped := m.finalizeQueueTurn(jamID, q, tc, turnCancel, nil)
+		return workerStopped, fmt.Errorf("会话不存在: %s", jamID)
 	}
 
 	// Auto-generate a concise title (<=28 runes) from the first user message for standalone sessions
@@ -1234,33 +1804,34 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		}
 	}
 
-	turnCtx, turnCancel := context.WithCancel(context.Background())
-	tc := &inFlightTurnCancel{cancel: turnCancel}
-	m.mu.Lock()
-	if m.turnCancels == nil {
-		m.turnCancels = make(map[string]*inFlightTurnCancel)
-	}
-	m.turnCancels[jamID] = tc
-	m.mu.Unlock()
-	defer func() {
-		turnCancel()
-		m.mu.Lock()
-		if m.turnCancels[jamID] == tc {
-			delete(m.turnCancels, jamID)
+	if cfgErr := m.applyQueuedPromptConfig(turnCtx, jamID, &jam, req); cfgErr != nil {
+		if errors.Is(cfgErr, context.Canceled) || turnCtx.Err() != nil {
+			return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
 		}
-		m.mu.Unlock()
-	}()
+		workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "CONFIG_SAVE_FAILED", cfgErr)
+		m.notifyCrewTurnEnded(jamID, "launch_error", compactSummary(cfgErr.Error(), 180), req)
+		return workerStopped, cfgErr
+	}
+	if turnCtx.Err() != nil {
+		return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+	}
+	if wtErr := m.validateIsolatedWorktreeReady(jam); wtErr != nil {
+		workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "WORKTREE_UNAVAILABLE", wtErr)
+		m.notifyCrewTurnEnded(jamID, "launch_error", compactSummary(wtErr.Error(), 180), req)
+		return workerStopped, wtErr
+	}
+
+	m.markJamWorking(jamID, req.IsAutoWake, true)
 
 	sess, err := m.ensureSession(turnCtx, jam)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
 			// Cancelled while connecting/starting session — settle cleanly as aborted without error noise.
-			m.settleAbortedTurn(jamID, req)
-			return nil
+			return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
 		}
-		m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_START_FAILED", err)
-		m.notifyCrewTurnEnded(jamID, "error", compactSummary(err.Error(), 180), req)
-		return err
+		workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "ACP_START_FAILED", err)
+		m.notifyCrewTurnEnded(jamID, "launch_error", compactSummary(err.Error(), 180), req)
+		return workerStopped, err
 	}
 
 	sess.stopIdleTimer()
@@ -1269,14 +1840,13 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		jam = latest
 	}
 
-	if err := m.syncSessionConfigs(turnCtx, sess, &jam); err != nil {
+	if err := m.syncSessionConfigs(turnCtx, sess, &jam, 0); err != nil {
 		if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
-			m.settleAbortedTurn(jamID, req)
-			return nil
+			return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
 		}
-		m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_CONFIG_FAILED", err)
-		m.notifyCrewTurnEnded(jamID, "error", compactSummary(err.Error(), 180), req)
-		return err
+		workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "ACP_CONFIG_FAILED", err)
+		m.notifyCrewTurnEnded(jamID, "launch_error", compactSummary(err.Error(), 180), req)
+		return workerStopped, err
 	}
 
 	blocks := make([]acp.ContentBlock, len(req.Blocks))
@@ -1284,9 +1854,9 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 	if len(blocks) == 0 {
 		if strings.TrimSpace(req.Text) == "" {
 			emptyErr := errors.New("prompt 内容不能为空")
-			m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_PROMPT_ERROR", emptyErr)
+			workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "ACP_PROMPT_ERROR", emptyErr)
 			m.notifyCrewTurnEnded(jamID, "error", emptyErr.Error(), req)
-			return emptyErr
+			return workerStopped, emptyErr
 		}
 		blocks = []acp.ContentBlock{{Type: "text", Text: req.Text}}
 	}
@@ -1309,42 +1879,138 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		steps:      make(map[string]*toolStepState),
 	}
 
+	if curJam, curOK := m.store.GetJam(jamID); !curOK ||
+		curJam.WorkspaceVersion != sess.workspaceVersion ||
+		m.effectiveWorkspaceSignature(curJam) != sess.workspaceSig ||
+		!strings.EqualFold(m.resolveJamCwd(curJam), sess.cwd) ||
+		engineKeyForModel(curJam.Model) != sess.engineKey {
+		m.mu.Lock()
+		if m.sessions[jamID] == sess {
+			delete(m.sessions, jamID)
+		}
+		m.mu.Unlock()
+		sess.closeWithSessionClose()
+		return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+	}
+
+	if m.isShuttingDown() || turnCtx.Err() != nil {
+		return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+	}
+
 	sess.mu.Lock()
-	if turnCtx.Err() != nil {
+	for len(sess.activeCancelGates) > 0 {
+		var gate chan struct{}
+		for g := range sess.activeCancelGates {
+			gate = g
+			break
+		}
 		sess.mu.Unlock()
-		m.settleAbortedTurn(jamID, req)
-		return nil
+		select {
+		case <-gate:
+		case <-turnCtx.Done():
+			return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+		}
+		sess.mu.Lock()
+	}
+	if m.isShuttingDown() || turnCtx.Err() != nil {
+		sess.mu.Unlock()
+		return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
 	}
 	if sess.closed {
 		sess.mu.Unlock()
 		closedErr := errors.New("ACP 会话已关闭")
-		m.handleAuthOrTurnFailureForTurn(jamID, nil, "ACP_SESSION_CLOSED", closedErr)
+		workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "ACP_SESSION_CLOSED", closedErr)
 		m.notifyCrewTurnEnded(jamID, "error", closedErr.Error(), req)
-		return closedErr
+		return workerStopped, closedErr
+	}
+	sess.mu.Unlock()
+
+	markedDispatching := false
+	if inFlightItem != nil && m.store != nil {
+		if markErr := m.store.SetJamInFlightDispatchState(jamID, inFlightItem.ID, "dispatching"); markErr != nil {
+			if m.isShuttingDown() {
+				return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+			}
+			workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "STORE_ERROR", markErr)
+			m.notifyCrewTurnEnded(jamID, "error", compactSummary(markErr.Error(), 180), req)
+			return workerStopped, markErr
+		}
+		inFlightItem.DispatchState = "dispatching"
+		markedDispatching = true
+	}
+
+	restoreInFlightOnShutdown := func() {
+		if markedDispatching && inFlightItem != nil && m.store != nil && m.isShuttingDown() {
+			reset := *inFlightItem
+			reset.DispatchState = ""
+			_ = m.store.RestoreJamInFlightQueueItem(jamID, reset)
+		}
+	}
+
+	sess.mu.Lock()
+	for len(sess.activeCancelGates) > 0 {
+		var gate chan struct{}
+		for g := range sess.activeCancelGates {
+			gate = g
+			break
+		}
+		sess.mu.Unlock()
+		select {
+		case <-gate:
+		case <-turnCtx.Done():
+			restoreInFlightOnShutdown()
+			return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+		}
+		sess.mu.Lock()
+	}
+	if m.isShuttingDown() || turnCtx.Err() != nil {
+		sess.mu.Unlock()
+		restoreInFlightOnShutdown()
+		return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+	}
+	if sess.closed {
+		sess.mu.Unlock()
+		if m.isShuttingDown() {
+			restoreInFlightOnShutdown()
+			return m.settleAbortedQueueTurn(jamID, q, tc, turnCancel, req), nil
+		}
+		closedErr := errors.New("ACP 会话已关闭")
+		workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, nil, "ACP_SESSION_CLOSED", closedErr)
+		m.notifyCrewTurnEnded(jamID, "error", closedErr.Error(), req)
+		return workerStopped, closedErr
 	}
 	sess.turnGen++
 	turn.gen = sess.turnGen
 	sess.activeTurn = turn
 	sess.mu.Unlock()
 
-	now := nowISO()
-	updatedJam, _ := m.store.UpdateJam(jamID, func(j *store.Jam) {
-		j.Status = store.JamStatusWorking
-		j.ActiveRunStartedAt = now
-		j.FinalState = ""
-		if !req.IsAutoWake {
-			j.Unread = false
+	onDispatched := func() {
+		if inFlightItem != nil && m.store != nil {
+			if err := m.store.SetJamInFlightDispatchState(jamID, inFlightItem.ID, "dispatched"); err == nil {
+				inFlightItem.DispatchState = "dispatched"
+			}
 		}
-		j.UpdatedAt = now
-	})
-	m.emitJamAndCardPatch(updatedJam)
-	m.syncTaskbar()
-
-	promptRes, promptErr := sess.client.PromptBlocks(turnCtx, sess.sessionID, blocks)
+	}
+	var (
+		promptRes *acp.PromptResult
+		promptErr error
+	)
+	if dhc, ok := sess.client.(acpPromptDispatchHookClient); ok {
+		promptRes, promptErr = dhc.PromptBlocksWithDispatchHook(turnCtx, sess.sessionID, blocks, onDispatched)
+	} else {
+		onDispatched()
+		promptRes, promptErr = sess.client.PromptBlocks(turnCtx, sess.sessionID, blocks)
+	}
+	turn.finished.Store(true)
+	if promptErr != nil && errors.Is(promptErr, acp.ErrPromptNotDispatched) {
+		restoreInFlightOnShutdown()
+	} else if inFlightItem != nil && m.store != nil {
+		_ = m.store.ClearJamInFlightQueueItem(jamID, inFlightItem.ID)
+	}
 
 	// Drain any queued updates from the transport before detaching activeTurn so no trailing
 	// chunks are lost and no stale chunks bleed into the next turn.
-	flushClientUpdatesBestEffort(sess.client)
+	flushClientUpdates(context.Background(), sess.client)
 
 	// Cancel any dangling live permission asks belonging to this turn after PromptBlocks returns.
 	m.cancelPendingPermissionsForJam(jamID)
@@ -1360,8 +2026,9 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 	durationMs := time.Since(turn.startedAt).Milliseconds()
 	latestJam, exists := m.store.GetJam(jamID)
 	if !exists {
+		_, _, workerStopped := m.finalizeQueueTurn(jamID, q, tc, turnCancel, nil)
 		m.syncTaskbar()
-		return nil
+		return workerStopped, nil
 	}
 
 	if promptErr != nil {
@@ -1370,7 +2037,7 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 			// Preserve any partially streamed thinking / tool steps / text before marking aborted!
 			partialSummary, _ := m.persistTurnAssistantEvent(latestJam, turn, "aborted", nil, durationMs, true)
 
-			finalJam, _ := m.store.UpdateJam(jamID, func(j *store.Jam) {
+			finalJam, okUpd, workerStopped := m.finalizeQueueTurn(jamID, q, tc, turnCancel, func(j *store.Jam) {
 				j.Status = store.JamStatusIdle
 				j.FinalState = "aborted"
 				j.ActiveRunStartedAt = ""
@@ -1379,15 +2046,17 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 				}
 				j.UpdatedAt = nowISO()
 			})
-			m.emitJamAndCardPatch(finalJam)
+			if okUpd {
+				m.emitJamAndCardPatch(finalJam)
+			}
 			m.syncTaskbar()
 			m.notifyCrewTurnEnded(jamID, "aborted", partialSummary, req)
-			return nil
+			return workerStopped, nil
 		}
 
-		m.handleAuthOrTurnFailureForTurn(jamID, turn, "ACP_PROMPT_ERROR", promptErr)
+		workerStopped := m.failQueueTurn(jamID, q, tc, turnCancel, turn, "ACP_PROMPT_ERROR", promptErr)
 		m.notifyCrewTurnEnded(jamID, "error", compactSummary(promptErr.Error(), 180), req)
-		return promptErr
+		return workerStopped, promptErr
 	}
 
 	var usagePayload *store.TokenUsage
@@ -1417,7 +2086,7 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		finalState = "aborted"
 	}
 
-	finalJam, _ := m.store.UpdateJam(jamID, func(j *store.Jam) {
+	finalJam, okUpd, workerStopped := m.finalizeQueueTurn(jamID, q, tc, turnCancel, func(j *store.Jam) {
 		if j.Role == store.RoleCrew && finalState == "final" {
 			j.Status = store.JamStatusDone
 			if !isSilent {
@@ -1446,7 +2115,9 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		}
 		j.UpdatedAt = nowISO()
 	})
-	m.emitJamAndCardPatch(finalJam)
+	if okUpd {
+		m.emitJamAndCardPatch(finalJam)
+	}
 	m.syncTaskbar()
 
 	if finalJam.Role == store.RoleCrew {
@@ -1454,7 +2125,11 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		if finalState == "aborted" {
 			outcome = "aborted"
 		}
-		m.notifyCrewTurnEnded(jamID, outcome, summary, req)
+		notifySummary := summary
+		if strings.TrimSpace(notifySummary) == "" && strings.TrimSpace(finalJam.ReviewTargetWorktreeID) == "" {
+			notifySummary = finalJam.LastSummary
+		}
+		m.notifyCrewTurnEnded(jamID, outcome, notifySummary, req)
 	}
 
 	// Auto-compact check: if usage crossed AutoCompactAt during this turn (and this wasn't already /compact),
@@ -1471,7 +2146,7 @@ func (m *ACPManager) executeTurn(jamID string, req PromptRequest) error {
 		_ = m.TriggerCompact(jamID)
 	}
 
-	return nil
+	return workerStopped, nil
 }
 
 func (m *ACPManager) hasPendingUserPrompts(jamID string) bool {
@@ -1724,17 +2399,22 @@ func (m *ACPManager) handleCrewTurnCompleted(crew store.Jam, outcome, summary st
 	diffFilesCount := 0
 	if crew.WorktreeID != "" {
 		if wt, ok := m.store.GetWorktree(crew.WorktreeID); ok && wt.Status == "active" {
-			if diff, err := worktree.Diff(&wt, false); err == nil && diff != nil {
-				diffFilesCount = len(diff.Files)
+			if cnt, err := worktree.ChangedFileCount(&wt); err == nil {
+				diffFilesCount = cnt
 			}
 		}
+	}
+
+	completionOutcome := outcome
+	if completionOutcome == "launch_error" {
+		completionOutcome = "error"
 	}
 
 	completionPayload := map[string]any{
 		"crewJamId":      crew.ID,
 		"crewCode":       crew.Code,
 		"title":          crew.Title,
-		"outcome":        outcome,
+		"outcome":        completionOutcome,
 		"summary":        summary,
 		"diffFilesCount": diffFilesCount,
 		"taskId":         crew.TaskID,
@@ -1757,7 +2437,7 @@ func (m *ACPManager) handleCrewTurnCompleted(crew store.Jam, outcome, summary st
 		return
 	}
 	// If the user took over this Crew thread (PersonActive == true), do NOT auto-wake Captain!
-	if capMeta.Paused || outcome == "aborted" || crew.PersonActive || m.isShuttingDown() {
+	if capMeta.Paused || completionOutcome == "aborted" || crew.PersonActive || m.isShuttingDown() {
 		return
 	}
 
@@ -1780,13 +2460,13 @@ func (m *ACPManager) handleCrewTurnCompleted(crew store.Jam, outcome, summary st
 	m.wakeSeen[wakeKey] = struct{}{}
 	m.mu.Unlock()
 
-	urgent := outcome == "error" || outcome == "needs_you" || strings.Contains(strings.ToLower(summary), "needs_you")
+	urgent := completionOutcome == "error" || completionOutcome == "needs_you" || strings.Contains(strings.ToLower(summary), "needs_you")
 	m.enqueueWakeItem(captainID, wakeEventItem{
 		kind:      "crew_completed",
 		crewJamID: crew.ID,
 		crewCode:  crew.Code,
 		title:     crew.Title,
-		outcome:   outcome,
+		outcome:   completionOutcome,
 		summary:   summary,
 		taskID:    strings.TrimSpace(crew.TaskID),
 		diffFiles: diffFilesCount,
@@ -1798,7 +2478,7 @@ func (m *ACPManager) handleCrewTurnCompleted(crew store.Jam, outcome, summary st
 
 func (m *ACPManager) enqueueWakeItem(targetJamID string, item wakeEventItem) {
 	m.mu.Lock()
-	if m.shutting {
+	if m.shutting.Load() {
 		m.mu.Unlock()
 		return
 	}
@@ -1844,7 +2524,7 @@ func (m *ACPManager) rescheduleDeferredWake(targetJamID string, delay time.Durat
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.shutting {
+	if m.shutting.Load() {
 		return
 	}
 	buf, ok := m.wakeBuffers[targetJamID]
@@ -2091,71 +2771,208 @@ func isCodeDigit(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
-// CancelTurn cancels ONLY the in-flight ACP prompt turn (or in-progress session connect) for jamID.
-// Never affects crew or sibling jams.
-func (m *ACPManager) CancelTurn(jamID string) bool {
-	m.mu.Lock()
-	ens := m.ensuring[jamID]
-	tc := m.turnCancels[jamID]
-	sess := m.sessions[jamID]
-	m.mu.Unlock()
+type turnCancelTarget struct {
+	tc         *inFlightTurnCancel
+	ens        *ensureCall
+	turn       *turnState
+	sess       *jamSession
+	cancelGate chan struct{}
+	sessionID  string
+	client     ACPClient
+	perms      []*pendingPermission
+}
 
+func (m *ACPManager) claimTurnCancelTargetLocked(jamID string, clearAutoWake bool) turnCancelTarget {
+	if clearAutoWake && m.autoWakeStreak != nil {
+		delete(m.autoWakeStreak, jamID)
+	}
+	target := turnCancelTarget{
+		tc:  m.turnCancels[jamID],
+		ens: m.ensuring[jamID],
+	}
+	if target.tc != nil {
+		delete(m.turnCancels, jamID)
+	}
+	for id, p := range m.permissions {
+		if p.jamID == jamID {
+			target.perms = append(target.perms, p)
+			delete(m.permissions, id)
+		}
+	}
+	if sess := m.sessions[jamID]; sess != nil {
+		sess.mu.Lock()
+		target.turn = sess.activeTurn
+		target.sessionID = sess.sessionID
+		target.client = sess.client
+		if sess.activeTurn != nil && !sess.activeTurn.finished.Load() && sess.client != nil && sess.sessionID != "" {
+			gate := make(chan struct{})
+			if sess.activeCancelGates == nil {
+				sess.activeCancelGates = make(map[chan struct{}]struct{})
+			}
+			sess.activeCancelGates[gate] = struct{}{}
+			target.sess = sess
+			target.cancelGate = gate
+		}
+		sess.mu.Unlock()
+	}
+	return target
+}
+
+func cancelClaimedContextsSync(target turnCancelTarget) bool {
 	cancelledConnect := false
-	if tc != nil && tc.cancel != nil {
-		tc.cancel()
+	if target.tc != nil && target.tc.cancel != nil {
+		target.tc.cancel()
 		cancelledConnect = true
 	}
-	if ens != nil && ens.cancel != nil {
-		ens.cancel()
+	if target.ens != nil && target.ens.cancel != nil {
+		target.ens.cancel()
 		cancelledConnect = true
 	}
+	if target.turn != nil {
+		target.turn.cancelNow()
+	}
+	return cancelledConnect
+}
 
-	if sess == nil {
-		m.cancelPendingPermissionsForJam(jamID)
+func (m *ACPManager) finishClaimedTurnCancel(target turnCancelTarget, cancelledConnect bool) bool {
+	if target.cancelGate != nil && target.sess != nil {
+		defer func() {
+			target.sess.mu.Lock()
+			delete(target.sess.activeCancelGates, target.cancelGate)
+			target.sess.mu.Unlock()
+			close(target.cancelGate)
+		}()
+	}
+	if len(target.perms) > 0 {
+		m.dismissClaimedPermissions(target.perms, "回合已中止")
+	}
+	if target.turn == nil {
 		return cancelledConnect
 	}
-
-	sess.mu.Lock()
-	turn := sess.activeTurn
-	sessionID := sess.sessionID
-	client := sess.client
-	sess.mu.Unlock()
-
-	if turn == nil {
-		m.cancelPendingPermissionsForJam(jamID)
-		return cancelledConnect
+	shouldSendCancel := !target.turn.finished.Load() && target.client != nil && target.sessionID != ""
+	if shouldSendCancel && target.sess != nil {
+		target.sess.mu.Lock()
+		shouldSendCancel = target.sess.activeTurn == target.turn && !target.turn.finished.Load()
+		target.sess.mu.Unlock()
 	}
-
-	turn.cancelNow()
-	m.cancelPendingPermissionsForJam(jamID)
-
-	if client != nil && sessionID != "" {
-		if cw, ok := client.(acpCancelWaitClient); ok {
+	if shouldSendCancel {
+		if cw, ok := target.client.(acpCancelWaitClient); ok {
 			waitCtx, cancel := context.WithTimeout(context.Background(), cancelWaitTimeout)
-			_ = cw.CancelAndWait(waitCtx, sessionID)
+			_ = cw.CancelAndWait(waitCtx, target.sessionID)
 			cancel()
 		} else {
-			_ = client.Cancel(sessionID)
+			_ = target.client.Cancel(target.sessionID)
 		}
 	}
 	return true
 }
 
+// CancelTurn cancels ONLY the in-flight ACP prompt turn (or in-progress session connect) for jamID.
+// Never affects crew or sibling jams.
+func (m *ACPManager) CancelTurn(jamID string) bool {
+	m.mu.Lock()
+	target := m.claimTurnCancelTargetLocked(jamID, false)
+	m.mu.Unlock()
+	cancelledConnect := cancelClaimedContextsSync(target)
+	return m.finishClaimedTurnCancel(target, cancelledConnect)
+}
+
 // StopJam clears queued pending prompts for jamID and cancels its in-flight turn (never touches crew).
 func (m *ACPManager) StopJam(jamID string) bool {
-	m.mu.Lock()
-	q := m.queues[jamID]
-	if m.autoWakeStreak != nil {
-		delete(m.autoWakeStreak, jamID)
-	}
-	m.mu.Unlock()
+	stopped, _, _ := m.StopJamWithError(jamID)
+	return stopped
+}
+
+// StopJamWithError durably clears both store-only and in-memory queues for jamID and cancels its active turn,
+// returning any persistence error and the queue enqueueGen observed at stop time so callers can settle status safely.
+func (m *ACPManager) StopJamWithError(jamID string) (bool, uint64, error) {
+	q, qErr := m.getOrCreateQueue(jamID)
+	var (
+		target           turnCancelTarget
+		cancelledConnect bool
+		enqueueGenAtStop uint64
+		persistErr       error
+	)
 	if q != nil {
+		// Claim queue state, durable clear, and active turn under q.syncMu -> m.mu -> sess.mu -> Store.mu
+		// BEFORE releasing q.syncMu so a newly admitted turn cannot race with this stop generation.
+		q.syncMu.Lock()
 		q.mu.Lock()
+		q.stopGen++
+		enqueueGenAtStop = q.enqueueGen
+		prevItems := append([]queuedPromptItem(nil), q.items...)
 		q.items = nil
 		q.mu.Unlock()
-		m.syncPendingQueue(jamID, nil)
+		if m.store != nil {
+			clearedJam, changed, cErr := m.store.ClearJamPendingAndInFlight(jamID)
+			if cErr != nil {
+				persistErr = cErr
+				if len(prevItems) > 0 {
+					q.mu.Lock()
+					q.items = append(prevItems, q.items...)
+					q.mu.Unlock()
+				}
+			} else if changed && m.bus != nil {
+				m.bus.BroadcastStatePatch(store.StatePatch{Jams: []store.Jam{clearedJam}})
+			}
+		}
+		m.mu.Lock()
+		target = m.claimTurnCancelTargetLocked(jamID, true)
+		m.mu.Unlock()
+		cancelledConnect = cancelClaimedContextsSync(target)
+		q.syncMu.Unlock()
+	} else {
+		persistErr = qErr
+		if m.store != nil {
+			if _, _, cErr := m.store.ClearJamPendingAndInFlight(jamID); cErr != nil && persistErr == nil {
+				persistErr = cErr
+			}
+		}
+		m.mu.Lock()
+		target = m.claimTurnCancelTargetLocked(jamID, true)
+		m.mu.Unlock()
+		cancelledConnect = cancelClaimedContextsSync(target)
 	}
-	return m.CancelTurn(jamID)
+	stopped := m.finishClaimedTurnCancel(target, cancelledConnect)
+	return stopped, enqueueGenAtStop, persistErr
+}
+
+// SettleStoppedJamIfUnchanged updates jamID to idle/aborted ONLY if no new prompt or turn was admitted
+// after enqueueGenAtStop while cancellation was settling.
+func (m *ACPManager) SettleStoppedJamIfUnchanged(jamID string, enqueueGenAtStop uint64) (store.Jam, bool, error) {
+	if m == nil || m.store == nil {
+		return store.Jam{}, false, errors.New("acp manager store unavailable")
+	}
+	q, qErr := m.getOrCreateQueue(jamID)
+	if q == nil {
+		cur, _ := m.store.GetJam(jamID)
+		return cur, false, qErr
+	}
+	q.syncMu.Lock()
+	defer q.syncMu.Unlock()
+
+	m.mu.Lock()
+	q.mu.Lock()
+	canSettle := !q.closed && !q.running && len(q.items) == 0 && q.enqueueGen == enqueueGenAtStop && m.turnCancels[jamID] == nil
+	q.mu.Unlock()
+	m.mu.Unlock()
+
+	if !canSettle {
+		cur, _ := m.store.GetJam(jamID)
+		return cur, false, nil
+	}
+	updatedJam, err := m.store.UpdateJamE(jamID, func(j *store.Jam) error {
+		if j.Status == store.JamStatusWorking || j.Status == store.JamStatusWaiting {
+			j.Status = store.JamStatusIdle
+			j.FinalState = "aborted"
+			j.ActiveRunStartedAt = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return store.Jam{}, false, err
+	}
+	return updatedJam, true, nil
 }
 
 func (m *ACPManager) markRehydrateNextSession(jamID string) {
@@ -2191,12 +3008,35 @@ func (m *ACPManager) ClearRehydrateNextSession(jamID string) {
 // HandleCrossEngineModelChange safely closes the active live session, clears AcpSessionID
 // (preserving all persisted history events), and schedules concise context rehydration on the next turn.
 func (m *ACPManager) HandleCrossEngineModelChange(jamID string) (store.Jam, bool) {
+	return m.resetSessionForCrossEngineSwitch(jamID, true)
+}
+
+func (m *ACPManager) resetSessionForCrossEngineSwitch(jamID string, cancelCurrent bool) (store.Jam, bool) {
+	if cancelCurrent {
+		m.CancelTurn(jamID)
+	}
 	m.InvalidateSession(jamID)
 	m.markRehydrateNextSession(jamID)
 	return m.store.UpdateJam(jamID, func(j *store.Jam) {
 		j.AcpSessionID = ""
 		j.ConfigOptions = []store.ConfigOptionSnapshot{}
 	})
+}
+
+// InvalidateIdleOfficialSessions closes idle official ACP sessions (skipping any with an active turn)
+// so updated CLI settings such as Orchestrator planner/executor take effect on the next turn.
+func (m *ACPManager) InvalidateIdleOfficialSessions() {
+	m.mu.Lock()
+	var affected []string
+	for jamID, sess := range m.sessions {
+		if sess != nil && !sess.isClosed() && sess.engineKey == "official" && !sess.hasActiveTurn() {
+			affected = append(affected, jamID)
+		}
+	}
+	m.mu.Unlock()
+	for _, jamID := range affected {
+		m.InvalidateSession(jamID)
+	}
 }
 
 // InvalidateSessionsForEngine closes any active live sessions currently running on engineKey
@@ -2222,9 +3062,9 @@ func (m *ACPManager) InvalidateSessionsForEngine(engineKey string) {
 // ReleaseWorktreeSessions stops queued/in-flight turns and closes active ACP/Pi
 // sessions for all Jams bound to wt or operating inside wt.WtPath so Windows can
 // remove the worktree directory without file-lock errors.
-func (m *ACPManager) ReleaseWorktreeSessions(wt store.WorktreeRecord) {
+func (m *ACPManager) collectWorktreeJamIDs(wt store.WorktreeRecord) []string {
 	if m == nil {
-		return
+		return nil
 	}
 	wtID := strings.TrimSpace(wt.ID)
 	wtPath := strings.TrimSpace(wt.WtPath)
@@ -2249,17 +3089,17 @@ func (m *ACPManager) ReleaseWorktreeSessions(wt store.WorktreeRecord) {
 	if m.store != nil {
 		for _, j := range m.store.ListJams() {
 			if (wtID != "" && (strings.TrimSpace(j.WorktreeID) == wtID || strings.TrimSpace(j.ReviewTargetWorktreeID) == wtID)) ||
-				isSameOrSubPath(wtPath, j.WorkspacePath) {
+				isInsideDirTree(wtPath, j.WorkspacePath) {
 				addID(j.ID)
 			}
 		}
 	}
 
+	m.mu.Lock()
 	type sessionEntry struct {
 		jamID string
 		sess  *jamSession
 	}
-	m.mu.Lock()
 	sessionEntries := make([]sessionEntry, 0, len(m.sessions))
 	for jamID, sess := range m.sessions {
 		if sess != nil {
@@ -2269,32 +3109,199 @@ func (m *ACPManager) ReleaseWorktreeSessions(wt store.WorktreeRecord) {
 	m.mu.Unlock()
 
 	for _, entry := range sessionEntries {
-		if !entry.sess.isClosed() && isSameOrSubPath(wtPath, entry.sess.cwd) {
+		if !entry.sess.isClosed() && isInsideDirTree(wtPath, entry.sess.cwd) {
 			addID(entry.jamID)
 		}
 	}
+	return targetJamIDs
+}
 
+// HasActiveWorkForWorktree reports whether any Jam bound to or running inside wt has
+// an in-flight turn, pending session startup, working store status, or queued prompts.
+func (m *ACPManager) HasActiveWorkForWorktree(wt store.WorktreeRecord) bool {
+	if m == nil {
+		return false
+	}
+	targetJamIDs := m.collectWorktreeJamIDs(wt)
 	for _, id := range targetJamIDs {
+		if m.store != nil {
+			if j, ok := m.store.GetJam(id); ok && j.Status == store.JamStatusWorking {
+				return true
+			}
+		}
+		m.mu.Lock()
+		sess := m.sessions[id]
+		_, isEnsuring := m.ensuring[id]
+		m.mu.Unlock()
+		if isEnsuring || (sess != nil && !sess.isClosed() && sess.hasActiveTurn()) {
+			return true
+		}
+		if len(m.ListPendingQueue(id)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ErrWorktreeBusy indicates an active turn, queued prompt, or concurrent lifecycle op on the worktree.
+var ErrWorktreeBusy = errors.New("worktree 关联会话仍在运行或存在待发消息，已中止操作")
+
+func (m *ACPManager) validateIsolatedWorktreeReady(jam store.Jam) error {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	isRemote := isRemoteSSHJam(jam)
+	checkID := func(wtID, roleLabel string) error {
+		trimmed := strings.TrimSpace(wtID)
+		if trimmed == "" {
+			return nil
+		}
+		wt, wtOk := m.store.GetWorktree(trimmed)
+		if !wtOk {
+			return fmt.Errorf("%w: %s关联 Worktree (%s) 记录已不存在，禁止回退主仓库运行", ErrWorktreeBusy, roleLabel, trimmed)
+		}
+		if wt.Status != "active" {
+			return fmt.Errorf("%w: %s关联 Worktree (%s) 已处于 %s 状态，禁止回退主仓库运行", ErrWorktreeBusy, roleLabel, trimmed, wt.Status)
+		}
+		if strings.TrimSpace(wt.PendingOp) != "" {
+			return fmt.Errorf("%w: %s关联 Worktree (%s) 正在执行 %s 收尾", ErrWorktreeBusy, roleLabel, trimmed, wt.PendingOp)
+		}
+		if !isRemote {
+			wtPath := strings.TrimSpace(wt.WtPath)
+			if wtPath == "" {
+				return fmt.Errorf("%w: %s关联 Worktree (%s) 路径为空，禁止回退主仓库运行", ErrWorktreeBusy, roleLabel, trimmed)
+			}
+			if store.IsRestrictedSystemDir(wtPath) {
+				return fmt.Errorf("%w: %s关联 Worktree 路径受限 (%s)", ErrWorktreeBusy, roleLabel, wtPath)
+			}
+			absPath, absErr := filepath.Abs(wtPath)
+			if absErr != nil {
+				return fmt.Errorf("%w: %s关联 Worktree 路径无效 (%s): %v", ErrWorktreeBusy, roleLabel, wtPath, absErr)
+			}
+			absPath = filepath.Clean(absPath)
+			if store.IsRestrictedSystemDir(absPath) {
+				return fmt.Errorf("%w: %s关联 Worktree 路径受限 (%s)", ErrWorktreeBusy, roleLabel, absPath)
+			}
+			info, err := os.Stat(absPath)
+			if err != nil || !info.IsDir() {
+				return fmt.Errorf("%w: %s关联 Worktree 目录不存在 (%s)，已阻止回退主仓库运行", ErrWorktreeBusy, roleLabel, absPath)
+			}
+		}
+		return nil
+	}
+	if err := checkID(jam.WorktreeID, ""); err != nil {
+		return err
+	}
+	if err := checkID(jam.ReviewTargetWorktreeID, "待审查 "); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (m *ACPManager) isJamWorktreeLocked(jamID string) bool {
+	if m == nil || jamID == "" {
+		return false
+	}
+	m.mu.Lock()
+	locked := m.worktreeLocks[jamID] != ""
+	st := m.store
+	m.mu.Unlock()
+	if locked {
+		return true
+	}
+	if st != nil {
+		if j, ok := st.GetJam(jamID); ok {
+			if m.validateIsolatedWorktreeReady(j) != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// BeginWorktreeLifecycleOp acquires an exclusive lifecycle lock for all Jams associated with wt,
+// preventing new prompt enqueues and session launches until release() runs. When requireIdle is true,
+// it verifies under per-jam queue serialization locks that no Jam has in-flight or queued work without
+// interrupting running turns.
+func (m *ACPManager) BeginWorktreeLifecycleOp(wt store.WorktreeRecord, requireIdle bool) (func(), error) {
+	if m == nil {
+		return func() {}, nil
+	}
+	targetJamIDs := m.collectWorktreeJamIDs(wt)
+	lockTok := "wtlock_" + randomHexID(6)
+
+	m.mu.Lock()
+	if m.worktreeLocks == nil {
+		m.worktreeLocks = make(map[string]string)
+	}
+	for _, id := range targetJamIDs {
+		if m.worktreeLocks[id] != "" {
+			m.mu.Unlock()
+			return nil, ErrWorktreeBusy
+		}
+	}
+	for _, id := range targetJamIDs {
+		m.worktreeLocks[id] = lockTok
+	}
+	m.mu.Unlock()
+
+	release := func() {
+		m.mu.Lock()
+		for _, id := range targetJamIDs {
+			if m.worktreeLocks[id] == lockTok {
+				delete(m.worktreeLocks, id)
+			}
+		}
+		m.mu.Unlock()
+	}
+
+	if requireIdle {
+		for _, id := range targetJamIDs {
+			m.mu.Lock()
+			q := m.queues[id]
+			sess := m.sessions[id]
+			_, isEnsuring := m.ensuring[id]
+			m.mu.Unlock()
+
+			if q != nil {
+				// Respect q.syncMu -> m.mu lock order: hold q.syncMu briefly so any concurrent
+				// EnqueuePromptWithResult that already entered before worktreeLocks finishes cleanly.
+				q.syncMu.Lock()
+				q.mu.Lock()
+				busyQueue := q.running || len(q.items) > 0
+				q.mu.Unlock()
+				q.syncMu.Unlock()
+				if busyQueue {
+					release()
+					return nil, ErrWorktreeBusy
+				}
+			}
+			if isEnsuring || (sess != nil && !sess.isClosed() && sess.hasActiveTurn()) {
+				release()
+				return nil, ErrWorktreeBusy
+			}
+			if m.store != nil {
+				if j, ok := m.store.GetJam(id); ok && j.Status == store.JamStatusWorking {
+					release()
+					return nil, ErrWorktreeBusy
+				}
+			}
+		}
+	}
+
+	return release, nil
+}
+
+// ReleaseWorktreeSessions closes all runtime ACP/Pi subprocess handles whose CWD
+// or binding points inside wt.WtPath so Windows directory handles are freed cleanly.
+func (m *ACPManager) ReleaseWorktreeSessions(wt store.WorktreeRecord) {
+	if m == nil {
+		return
+	}
+	for _, id := range m.collectWorktreeJamIDs(wt) {
 		m.StopJam(id)
 		m.InvalidateSession(id)
 	}
-}
-
-func isSameOrSubPath(root, target string) bool {
-	trimmedRoot := strings.TrimSpace(root)
-	trimmedTarget := strings.TrimSpace(target)
-	if trimmedRoot == "" || trimmedTarget == "" {
-		return false
-	}
-	if isPathInside(trimmedRoot, trimmedTarget) {
-		return true
-	}
-	realRoot, err1 := filepath.EvalSymlinks(trimmedRoot)
-	realTarget, err2 := filepath.EvalSymlinks(trimmedTarget)
-	if err1 == nil && err2 == nil {
-		return isPathInside(realRoot, realTarget)
-	}
-	return false
 }
 
 // SetConfig updates a jam's ACP config option (mode, model, thought_level) and,
@@ -2304,19 +3311,448 @@ func isSameOrSubPath(root, target string) bool {
 // When switching model across engine boundaries (official ACP <-> custom Pi, or custom:A <-> custom:B),
 // the live session is safely closed, AcpSessionID is cleared (preserving history), and the next turn
 // automatically starts on the new engine with concise context rehydration.
-func (m *ACPManager) SetConfig(ctx context.Context, jamID, configID, value string) (store.Jam, error) {
-	jam, ok := m.store.GetJam(jamID)
-	if !ok {
-		return store.Jam{}, fmt.Errorf("会话不存在: %s", jamID)
+func cloneConfigOptionSnapshots(src []store.ConfigOptionSnapshot) []store.ConfigOptionSnapshot {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]store.ConfigOptionSnapshot, len(src))
+	for i, opt := range src {
+		cp := opt
+		if len(opt.Options) > 0 {
+			cp.Options = append([]store.ConfigOptionChoice(nil), opt.Options...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func (m *ACPManager) resolveEffectiveMode(jam store.Jam, hasJam bool) string {
+	if hasJam {
+		if md := strings.TrimSpace(jam.AcpMode); md != "" {
+			return md
+		}
+	}
+	if m != nil && m.store != nil {
+		if md := strings.TrimSpace(m.store.GetSettings().DefaultMode); md != "" {
+			return md
+		}
+	}
+	return store.DefaultMode
+}
+
+func modePrivilegeRank(mode string) int {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "plan":
+		return 0
+	case "accept-edits":
+		return 2
+	case "auto":
+		return 3
+	default:
+		return 1
+	}
+}
+
+func shouldClearGrantsOnModeChange(prevMode, nextMode string) bool {
+	nextNorm := strings.ToLower(strings.TrimSpace(nextMode))
+	if nextNorm == "plan" || nextNorm == "default" {
+		return true
+	}
+	return modePrivilegeRank(nextMode) < modePrivilegeRank(prevMode)
+}
+
+func (m *ACPManager) clearPermissionGrants(jamID string) {
+	if m == nil || jamID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.permissionGrants != nil {
+		delete(m.permissionGrants, jamID)
+	}
+	m.mu.Unlock()
+}
+
+func (m *ACPManager) hasSessionToolPermission(jamID, toolKey string) bool {
+	if m == nil || jamID == "" || toolKey == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.permissionGrants == nil {
+		return false
+	}
+	return m.permissionGrants[jamID][toolKey]
+}
+
+func (m *ACPManager) resolveEffectiveAdditionalDirs(jam store.Jam) []string {
+	return m.resolveEffectiveAdditionalDirsForCwd(jam, m.resolveJamCwd(jam))
+}
+
+func (m *ACPManager) resolveEffectiveAdditionalDirsForCwd(jam store.Jam, cwd string) []string {
+	if isRemoteSSHJam(jam) {
+		return nil
+	}
+	seenDir := make(map[string]bool)
+	if cwd != "" {
+		if absCwd, err := filepath.Abs(cwd); err == nil {
+			seenDir[strings.ToLower(filepath.Clean(absCwd))] = true
+		}
+	}
+	var addDirs []string
+	addDir := func(d string) {
+		trimmed := strings.TrimSpace(d)
+		if trimmed == "" || store.IsRestrictedSystemDir(trimmed) {
+			return
+		}
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return
+		}
+		abs = filepath.Clean(abs)
+		if store.IsRestrictedSystemDir(abs) {
+			return
+		}
+		key := strings.ToLower(abs)
+		if seenDir[key] {
+			return
+		}
+		if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			return
+		}
+		seenDir[key] = true
+		addDirs = append(addDirs, abs)
 	}
 
-	oldModel := jam.Model
+	if jam.Role != store.RoleCrew || jam.ExplicitAdditionalDirs {
+		for _, d := range jam.AdditionalDirs {
+			addDir(d)
+		}
+	}
+	captainID := captainIDForJam(jam)
+	if captainID != "" && m != nil && m.store != nil {
+		if capMeta, hasCap := m.store.GetCaptain(captainID); hasCap {
+			for _, d := range capMeta.AdditionalDirs {
+				addDir(d)
+			}
+			if strings.TrimSpace(capMeta.DriveDir) != "" {
+				addDir(capMeta.DriveDir)
+			}
+		}
+	}
+	return addDirs
+}
+
+func canonicalLowerDirs(dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(dirs))
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		trimmed := strings.TrimSpace(d)
+		if trimmed == "" {
+			continue
+		}
+		norm := strings.ToLower(filepath.Clean(trimmed))
+		if abs, err := filepath.Abs(trimmed); err == nil {
+			norm = strings.ToLower(filepath.Clean(abs))
+		}
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+func (m *ACPManager) effectiveWorkspaceSignature(jam store.Jam) string {
+	cwd := strings.ToLower(strings.TrimSpace(m.resolveJamCwd(jam)))
+	var b strings.Builder
+	var jamDirs []string
+	if jam.Role != store.RoleCrew || jam.ExplicitAdditionalDirs {
+		jamDirs = jam.AdditionalDirs
+	}
+	fmt.Fprintf(&b, "v=%d|cwd=%s|dirs=%s", jam.WorkspaceVersion, cwd, strings.Join(canonicalLowerDirs(jamDirs), ","))
+	captainID := captainIDForJam(jam)
+	if captainID != "" && captainID != jam.ID && m != nil && m.store != nil {
+		var capVer uint64
+		if capJam, ok := m.store.GetJam(captainID); ok {
+			capVer = capJam.WorkspaceVersion
+		}
+		var capDirs []string
+		var driveDir string
+		if capMeta, ok := m.store.GetCaptain(captainID); ok {
+			capDirs = canonicalLowerDirs(capMeta.AdditionalDirs)
+			driveDir = strings.ToLower(strings.TrimSpace(capMeta.DriveDir))
+		}
+		fmt.Fprintf(&b, "|capv=%d|capdirs=%s|drive=%s", capVer, strings.Join(capDirs, ","), driveDir)
+	}
+	return b.String()
+}
+
+func (m *ACPManager) buildWorkspaceVersionChecks(jam store.Jam) []store.JamVersionCheck {
+	var capPtr *store.Jam
+	if m != nil && m.store != nil {
+		if capID := captainIDForJam(jam); capID != "" && capID != jam.ID {
+			if capJam, ok := m.store.GetJam(capID); ok {
+				capPtr = &capJam
+			}
+		}
+	}
+	return buildWorkspaceVersionChecksFromSnapshot(jam, capPtr)
+}
+
+func buildWorkspaceVersionChecksFromSnapshot(jam store.Jam, capJam *store.Jam) []store.JamVersionCheck {
+	checks := []store.JamVersionCheck{
+		{
+			JamID:                    jam.ID,
+			ExpectedWorkspaceVersion: jam.WorkspaceVersion,
+			CheckWorkspaceVersion:    true,
+		},
+	}
+	if capJam != nil && capJam.ID != "" && capJam.ID != jam.ID {
+		checks = append(checks, store.JamVersionCheck{
+			JamID:                    capJam.ID,
+			ExpectedWorkspaceVersion: capJam.WorkspaceVersion,
+			CheckWorkspaceVersion:    true,
+		})
+	}
+	return checks
+}
+
+func buildPermissionVersionChecks(jam store.Jam, capJam *store.Jam) []store.JamVersionCheck {
+	checks := []store.JamVersionCheck{
+		{
+			JamID:                    jam.ID,
+			ExpectedConfigVersion:    jam.ConfigVersion,
+			CheckConfigVersion:       true,
+			ExpectedWorkspaceVersion: jam.WorkspaceVersion,
+			CheckWorkspaceVersion:    true,
+		},
+	}
+	if capJam != nil && capJam.ID != "" && capJam.ID != jam.ID {
+		checks = append(checks, store.JamVersionCheck{
+			JamID:                    capJam.ID,
+			ExpectedConfigVersion:    capJam.ConfigVersion,
+			CheckConfigVersion:       true,
+			ExpectedWorkspaceVersion: capJam.WorkspaceVersion,
+			CheckWorkspaceVersion:    true,
+		})
+	}
+	return checks
+}
+
+func extractWorkspaceOnlyChecks(checks []store.JamVersionCheck) []store.JamVersionCheck {
+	if len(checks) == 0 {
+		return nil
+	}
+	out := make([]store.JamVersionCheck, 0, len(checks))
+	for _, chk := range checks {
+		if !chk.CheckWorkspaceVersion {
+			continue
+		}
+		out = append(out, store.JamVersionCheck{
+			JamID:                    chk.JamID,
+			ExpectedWorkspaceVersion: chk.ExpectedWorkspaceVersion,
+			CheckWorkspaceVersion:    true,
+		})
+	}
+	return out
+}
+
+func (m *ACPManager) approvePendingMatchesIfVersions(jamID, toolKey, note string, versionChecks []store.JamVersionCheck) {
+	if m == nil || jamID == "" {
+		return
+	}
+	var curJam store.Jam
+	hasCurJam := false
+	var curAuthDirs []string
+	var allChecks []store.JamVersionCheck
+	if len(versionChecks) > 0 {
+		allChecks = append(allChecks, versionChecks...)
+	}
+	if m.store != nil {
+		if j, capJam, ok := m.store.GetJamAndCaptainSnapshot(jamID); ok {
+			curJam = j
+			hasCurJam = true
+			curAuthDirs = m.resolveEffectiveAdditionalDirs(j)
+			if toolKey != "" {
+				allChecks = append(allChecks, buildPermissionVersionChecks(j, capJam)...)
+			} else {
+				allChecks = append(allChecks, buildWorkspaceVersionChecksFromSnapshot(j, capJam)...)
+			}
+		}
+	}
+
+	var resolvedAsks []store.PendingAsk
+	m.mu.Lock()
+	for id, p := range m.permissions {
+		if p.jamID != jamID {
+			continue
+		}
+		if toolKey != "" {
+			if !p.allowSessionGrant || p.toolKey != toolKey {
+				continue
+			}
+			eval := p.evalInput
+			if hasCurJam {
+				eval.Jam = curJam
+				eval.AuthorizedDirs = curAuthDirs
+				eval.IsRemote = isRemoteSSHJam(curJam)
+			}
+			if !canUseSessionToolGrant(eval) {
+				continue
+			}
+		}
+		optID := pickAutoAllowOptionID(p.options)
+		cancelled := optID == ""
+		ans := store.AskAnswer{
+			OptionID: optID,
+			Decision: "approve",
+			Note:     note,
+		}
+		if cancelled {
+			ans.Decision = "deny"
+		}
+		if m.store == nil {
+			continue
+		}
+		if m.onBeforeApproveResolveAsk != nil {
+			m.onBeforeApproveResolveAsk(jamID, p.askID)
+		}
+		var peerChecks []store.JamVersionCheck
+		if toolKey != "" {
+			peerChecks = p.versionChecks
+		} else if len(p.workspaceChecks) > 0 {
+			peerChecks = p.workspaceChecks
+		} else {
+			peerChecks = extractWorkspaceOnlyChecks(p.versionChecks)
+		}
+		itemChecks := allChecks
+		if len(peerChecks) > 0 {
+			itemChecks = make([]store.JamVersionCheck, 0, len(allChecks)+len(peerChecks))
+			itemChecks = append(itemChecks, allChecks...)
+			itemChecks = append(itemChecks, peerChecks...)
+		}
+		var (
+			resolved store.PendingAsk
+			err      error
+		)
+		if len(itemChecks) > 0 {
+			resolved, err = m.store.ResolveAskIfJamVersions(p.askID, ans, itemChecks)
+		} else {
+			resolved, err = m.store.ResolveAsk(p.askID, ans)
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrStaleConfigVersion) {
+				break
+			}
+			continue
+		}
+		delete(m.permissions, id)
+		resolvedAsks = append(resolvedAsks, resolved)
+		select {
+		case p.respCh <- permissionDecision{
+			optionID:      optID,
+			cancelled:     cancelled,
+			versionChecks: append([]store.JamVersionCheck(nil), itemChecks...),
+		}:
+		default:
+		}
+	}
+	m.mu.Unlock()
+
+	if len(resolvedAsks) == 0 {
+		return
+	}
+
+	var (
+		updatedJam store.Jam
+		updOK      bool
+	)
+	if len(allChecks) > 0 {
+		if uj, uErr := m.store.UpdateJamIfVersions(jamID, allChecks, func(j *store.Jam) error {
+			if j.Status == store.JamStatusWaiting {
+				j.Status = store.JamStatusWorking
+			}
+			j.FinalState = ""
+			return nil
+		}); uErr == nil {
+			updatedJam = uj
+			updOK = true
+		}
+	} else {
+		updatedJam, updOK = m.store.UpdateJam(jamID, func(j *store.Jam) {
+			if j.Status == store.JamStatusWaiting {
+				j.Status = store.JamStatusWorking
+			}
+			j.FinalState = ""
+		})
+	}
+	if updOK {
+		var cards []store.ThreadCard
+		if c, cOk := m.store.BuildThreadCard(updatedJam.ID); cOk {
+			cards = append(cards, c)
+		}
+		if updatedJam.Role == store.RoleCrew && updatedJam.CaptainID != "" {
+			if cc, ccOk := m.store.BuildThreadCard(updatedJam.CaptainID); ccOk {
+				cards = append(cards, cc)
+			}
+		}
+		if m.bus != nil {
+			m.bus.BroadcastStatePatch(store.StatePatch{
+				Asks:  resolvedAsks,
+				Jams:  []store.Jam{updatedJam},
+				Cards: cards,
+			})
+		}
+	} else if m.bus != nil {
+		m.bus.BroadcastStatePatch(store.StatePatch{Asks: resolvedAsks})
+	}
+	m.syncTaskbar()
+}
+
+// SetConfig updates a jam's ACP config option (mode, model, thought_level) and,
+// if an active session exists, propagates it immediately to ACP via session/set_config_option.
+// Even when no live session exists yet (lazy session), j.ConfigOptions[].CurrentValue is kept
+// strictly in sync and broadcast so subsequent chat.send calls never revert to stale values.
+// When switching model across engine boundaries (official ACP <-> custom Pi, or custom:A <-> custom:B),
+// the live session is safely closed, AcpSessionID is cleared (preserving history), and the next turn
+// automatically starts on the new engine with concise context rehydration.
+var errStaleConfigRollback = errors.New("stale config rollback skipped")
+
+// RecordDesiredConfigVersion updates an active runtime session's desiredConfigGen
+// after an RPC caller updates jam config fields in store.
+func (m *ACPManager) RecordDesiredConfigVersion(jamID string, version uint64) {
+	if m == nil || version == 0 {
+		return
+	}
+	m.mu.Lock()
+	sess := m.sessions[jamID]
+	m.mu.Unlock()
+	if sess != nil && !sess.isClosed() {
+		sess.recordDesiredConfigVersion(version)
+	}
+}
+
+func (m *ACPManager) SetConfig(ctx context.Context, jamID, configID, value string) (store.Jam, error) {
 	val := strings.TrimSpace(value)
-	var updateErr error
-	jam, _ = m.store.UpdateJam(jamID, func(j *store.Jam) {
+	var (
+		oldModel          string
+		prevMode          string
+		prevThought       string
+		prevConfigOptions []store.ConfigOptionSnapshot
+	)
+	jam, updateErr := m.store.UpdateJamE(jamID, func(j *store.Jam) error {
+		oldModel = j.Model
+		prevMode = j.AcpMode
+		prevThought = j.AcpThoughtLevel
+		prevConfigOptions = cloneConfigOptionSnapshots(j.ConfigOptions)
 		switch configID {
 		case "mode":
 			j.AcpMode = val
+			j.ConfigVersion++
 			syncConfigOptionsSnapshotValues(j)
 		case "model":
 			if store.IsCustomModelID(val) {
@@ -2332,6 +3768,7 @@ func (m *ACPManager) SetConfig(ctx context.Context, jamID, configID, value strin
 					j.Model = acp.JoinModelAndThought(family, normTL)
 				}
 			}
+			j.ConfigVersion++
 			syncConfigOptionsSnapshotValues(j)
 		case "thought_level":
 			normTL := normalizeThoughtLevel(val)
@@ -2342,13 +3779,19 @@ func (m *ACPManager) SetConfig(ctx context.Context, jamID, configID, value strin
 					j.Model = acp.JoinModelAndThought(family, normTL)
 				}
 			}
+			j.ConfigVersion++
 			syncConfigOptionsSnapshotValues(j)
 		default:
-			updateErr = fmt.Errorf("不支持的配置项: %s", configID)
+			return fmt.Errorf("不支持的配置项: %s", configID)
 		}
+		return nil
 	})
 	if updateErr != nil {
 		return store.Jam{}, updateErr
+	}
+	targetVersion := jam.ConfigVersion
+	if configID == "mode" && shouldClearGrantsOnModeChange(prevMode, val) {
+		m.clearPermissionGrants(jamID)
 	}
 
 	if configID == "model" && engineKeyForModel(oldModel) != engineKeyForModel(jam.Model) {
@@ -2362,46 +3805,150 @@ func (m *ACPManager) SetConfig(ctx context.Context, jamID, configID, value strin
 	m.mu.Lock()
 	sess := m.sessions[jamID]
 	m.mu.Unlock()
+	wasActiveTurn := sess != nil && !sess.isClosed() && sess.sessionID != "" && sess.hasActiveTurn()
+
+	isCurrentTargetVersion := func() bool {
+		cur, okCur := m.store.GetJam(jamID)
+		return okCur && cur.ConfigVersion == targetVersion
+	}
+
+	capChecks := []store.JamVersionCheck{{JamID: jamID, ExpectedConfigVersion: targetVersion}}
+	if configID == "mode" && strings.EqualFold(val, "auto") && isCurrentTargetVersion() {
+		if m.onBeforeSetConfigSideEffect != nil {
+			m.onBeforeSetConfigSideEffect("before_captain_approve", jamID, val)
+		}
+		m.approvePendingMatchesIfVersions(jamID, "", "已切换至全自动模式自动放行", capChecks)
+	}
 
 	if sess != nil && !sess.isClosed() && sess.sessionID != "" {
-		if err := m.syncSessionConfigs(ctx, sess, &jam); err != nil {
-			return store.Jam{}, err
+		gen := sess.recordDesiredConfigVersion(targetVersion)
+		if gen == 0 {
+			gen = sess.bumpConfigGen()
 		}
-		if latest, ok := m.store.GetJam(jamID); ok {
-			jam = latest
+		if wasActiveTurn || sess.hasActiveTurn() {
+			// During an active turn ACP stdio servers often queue SetConfigOption behind prompt completion;
+			// HandlePermissionRequest enforces jam.AcpMode immediately, so sync ACP in background without 30s timeout.
+			m.syncActiveTurnModeAsync(sess, jam, gen)
+		} else {
+			if err := m.syncSessionConfigs(ctx, sess, &jam, gen); err != nil {
+				reverted, revertErr := m.store.UpdateJamE(jamID, func(j *store.Jam) error {
+					if targetVersion > 0 && j.ConfigVersion != targetVersion {
+						return errStaleConfigRollback
+					}
+					j.AcpMode = prevMode
+					j.Model = oldModel
+					j.AcpThoughtLevel = prevThought
+					j.ConfigOptions = cloneConfigOptionSnapshots(prevConfigOptions)
+					j.ConfigVersion++
+					return nil
+				})
+				if revertErr == nil {
+					sess.recordDesiredConfigVersion(reverted.ConfigVersion)
+					m.emitJamAndCardPatch(reverted)
+				}
+				return store.Jam{}, err
+			}
+			if latest, ok := m.store.GetJam(jamID); ok {
+				jam = latest
+			}
 		}
 	}
 
-	m.emitJamAndCardPatch(jam)
+	if isCurrentTargetVersion() {
+		m.emitJamAndCardPatch(jam)
+	}
 
 	// When the user changes a Captain's permission mode, propagate it to active Crew under this Captain
-	// so switching Captain to "auto" immediately takes effect for running/idle Crew too.
-	if configID == "mode" && jam.Role == store.RoleCaptain && val != "" {
+	// so switching Captain to "auto" immediately takes effect for running/idle Crew too,
+	// strictly stopping if a newer config change has superseded targetVersion.
+	if configID == "mode" && jam.Role == store.RoleCaptain && val != "" && isCurrentTargetVersion() {
+		if m.onBeforeSetConfigSideEffect != nil {
+			m.onBeforeSetConfigSideEffect("before_crew_propagate", jamID, val)
+		}
 		for _, crew := range m.store.ListCrewByCaptain(jam.ID) {
+			if !isCurrentTargetVersion() {
+				break
+			}
 			if crew.Status == store.JamStatusArchived || crew.SettledAt != "" {
 				continue
 			}
-			updatedCrew, ok := m.store.UpdateJam(crew.ID, func(cj *store.Jam) {
+			var prevCrewMode string
+			updatedCrew, crewErr := m.store.UpdateJamIfVersions(crew.ID, capChecks, func(cj *store.Jam) error {
+				prevCrewMode = cj.AcpMode
 				cj.AcpMode = val
+				cj.ConfigVersion++
 				syncConfigOptionsSnapshotValues(cj)
+				return nil
 			})
-			if !ok {
+			if crewErr != nil {
+				if errors.Is(crewErr, store.ErrStaleConfigVersion) {
+					break
+				}
 				continue
+			}
+			if shouldClearGrantsOnModeChange(prevCrewMode, val) {
+				m.clearPermissionGrants(crew.ID)
+			}
+			crewTargetVer := updatedCrew.ConfigVersion
+			crewAndCapChecks := []store.JamVersionCheck{
+				{JamID: jam.ID, ExpectedConfigVersion: targetVersion},
+				{JamID: crew.ID, ExpectedConfigVersion: crewTargetVer},
 			}
 			m.mu.Lock()
 			crewSess := m.sessions[crew.ID]
 			m.mu.Unlock()
+			crewWasActive := crewSess != nil && !crewSess.isClosed() && crewSess.sessionID != "" && crewSess.hasActiveTurn()
+			if strings.EqualFold(val, "auto") && isCurrentTargetVersion() {
+				m.approvePendingMatchesIfVersions(crew.ID, "", "船长已切换至全自动模式自动放行", crewAndCapChecks)
+			}
 			if crewSess != nil && !crewSess.isClosed() && crewSess.sessionID != "" {
-				_ = m.syncSessionConfigs(ctx, crewSess, &updatedCrew)
-				if latestCrew, ok2 := m.store.GetJam(crew.ID); ok2 {
-					updatedCrew = latestCrew
+				crewGen := crewSess.recordDesiredConfigVersion(crewTargetVer)
+				if crewGen == 0 {
+					crewGen = crewSess.bumpConfigGen()
+				}
+				if crewWasActive || crewSess.hasActiveTurn() {
+					m.syncActiveTurnModeAsync(crewSess, updatedCrew, crewGen)
+				} else {
+					_ = m.syncSessionConfigs(ctx, crewSess, &updatedCrew, crewGen)
+					if latestCrew, ok2 := m.store.GetJam(crew.ID); ok2 {
+						updatedCrew = latestCrew
+					}
 				}
 			}
-			m.emitJamAndCardPatch(updatedCrew)
+			if latestCrew, ok2 := m.store.GetJam(crew.ID); ok2 && latestCrew.ConfigVersion == crewTargetVer {
+				m.emitJamAndCardPatch(latestCrew)
+			}
 		}
 	}
 
+	if latest, ok := m.store.GetJam(jamID); ok {
+		jam = latest
+	}
 	return jam, nil
+}
+
+func (m *ACPManager) syncActiveTurnModeAsync(sess *jamSession, jam store.Jam, gen uint64) {
+	if sess == nil {
+		return
+	}
+	go func() {
+		syncCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := m.syncSessionConfigs(syncCtx, sess, &jam, gen); err != nil {
+			sess.mu.Lock()
+			isLatest := sess.desiredConfigGen == gen
+			if isLatest {
+				sess.appliedMode = ""
+				sess.modeExplicitlySynced = false
+			}
+			sess.mu.Unlock()
+		}
+		if sess.currentConfigGen() == gen {
+			if latest, ok := m.store.GetJam(jam.ID); ok {
+				m.emitJamAndCardPatch(latest)
+			}
+		}
+	}()
 }
 
 // ResolvePermission delivers the user's permission response back to the blocked ACP request.
@@ -2416,30 +3963,89 @@ func (m *ACPManager) ResolvePermission(askID string, ans store.AskAnswer) bool {
 		return false
 	}
 
-	optionID := strings.TrimSpace(ans.OptionID)
-	cancelled := false
-	decision := strings.ToLower(strings.TrimSpace(ans.Decision))
-
-	if optionID == "" {
-		if decision == "deny" || decision == "reject" || decision == "cancel" {
-			optionID = pickPermissionOption(pending.options, "reject")
-			if optionID == "" {
-				cancelled = true
-			}
+	optionID, cancelled, grantSession, _, normErr := normalizePermissionAnswer(ans, pending.options, pending.allowSessionGrant)
+	if normErr != nil {
+		optionID = ""
+		cancelled = true
+		grantSession = false
+	}
+	alwaysGranted := grantSession && pending.toolKey != ""
+	checksToVerify := append([]store.JamVersionCheck(nil), pending.versionChecks...)
+	if alwaysGranted && m.store != nil {
+		curJam, curCapJam, jamOK := m.store.GetJamAndCaptainSnapshot(pending.jamID)
+		if !jamOK {
+			alwaysGranted = false
 		} else {
-			optionID = pickPermissionOption(pending.options, "allow")
-			if optionID == "" && len(pending.options) > 0 {
-				optionID = pending.options[0].OptionID
-			}
-			if optionID == "" {
-				cancelled = true
+			eval := pending.evalInput
+			eval.Jam = curJam
+			eval.AuthorizedDirs = m.resolveEffectiveAdditionalDirs(curJam)
+			eval.IsRemote = isRemoteSSHJam(curJam)
+			if !canUseSessionToolGrant(eval) {
+				alwaysGranted = false
+			} else if len(checksToVerify) == 0 {
+				checksToVerify = buildPermissionVersionChecks(curJam, curCapJam)
 			}
 		}
 	}
+	if alwaysGranted && m.onBeforeResolvePermissionGrant != nil {
+		m.onBeforeResolvePermissionGrant(pending.jamID, askID)
+	}
+	decision := permissionDecision{
+		optionID:      optionID,
+		cancelled:     cancelled,
+		versionChecks: append([]store.JamVersionCheck(nil), checksToVerify...),
+	}
+	delivered := false
+	if !cancelled && (alwaysGranted || len(checksToVerify) > 0) {
+		m.mu.Lock()
+		stale := m.shutting.Load() || (alwaysGranted && m.sessionGen[pending.jamID] != pending.sessionGen)
+		if !stale {
+			recordAndDeliver := func() {
+				if alwaysGranted {
+					if m.permissionGrants == nil {
+						m.permissionGrants = make(map[string]map[string]bool)
+					}
+					set := m.permissionGrants[pending.jamID]
+					if set == nil {
+						set = make(map[string]bool)
+						m.permissionGrants[pending.jamID] = set
+					}
+					set[pending.toolKey] = true
+				}
+				select {
+				case pending.respCh <- decision:
+				default:
+				}
+				delivered = true
+			}
+			if m.store != nil && len(checksToVerify) > 0 {
+				if err := m.store.WithReadLockIfVersions(checksToVerify, recordAndDeliver); err != nil {
+					stale = true
+				}
+			} else {
+				recordAndDeliver()
+			}
+		}
+		if stale {
+			alwaysGranted = false
+			optionID = ""
+			cancelled = true
+		}
+		m.mu.Unlock()
+	}
+	if !delivered {
+		select {
+		case pending.respCh <- permissionDecision{
+			optionID:      optionID,
+			cancelled:     cancelled,
+			versionChecks: append([]store.JamVersionCheck(nil), checksToVerify...),
+		}:
+		default:
+		}
+	}
 
-	select {
-	case pending.respCh <- permissionDecision{optionID: optionID, cancelled: cancelled}:
-	default:
+	if alwaysGranted {
+		m.approvePendingMatchesIfVersions(pending.jamID, pending.toolKey, "已记住本会话同类工具始终允许", checksToVerify)
 	}
 	return true
 }
@@ -2467,6 +4073,10 @@ func (m *ACPManager) InvalidateSession(jamID string) {
 	m.cancelPendingPermissionsForJam(jamID)
 
 	m.mu.Lock()
+	m.sessionGen[jamID]++
+	if m.permissionGrants != nil {
+		delete(m.permissionGrants, jamID)
+	}
 	if ens := m.ensuring[jamID]; ens != nil && ens.cancel != nil {
 		ens.cancel()
 	}
@@ -2486,7 +4096,7 @@ func (m *ACPManager) InvalidateSession(jamID string) {
 // ACP session via session/close + Close(), and sweeps any lingering working state so zero zombies remain.
 func (m *ACPManager) Shutdown() {
 	m.mu.Lock()
-	m.shutting = true
+	m.shutting.Store(true)
 	queues := make([]*jamQueue, 0, len(m.queues))
 	for _, q := range m.queues {
 		queues = append(queues, q)
@@ -2513,6 +4123,9 @@ func (m *ACPManager) Shutdown() {
 	for id, p := range m.permissions {
 		perms = append(perms, p)
 		delete(m.permissions, id)
+	}
+	if m.permissionGrants != nil {
+		clear(m.permissionGrants)
 	}
 	sessions := make([]*jamSession, 0, len(m.sessions))
 	for _, s := range m.sessions {
@@ -2564,6 +4177,23 @@ func (m *ACPManager) Shutdown() {
 	case <-time.After(shutdownDrainTimeout):
 	}
 
+	// Zero-zombie sweep in store BEFORE closing slow stdio processes so bounded host exit never leaves stuck working/running state.
+	for _, j := range m.store.ListJams() {
+		if j.Status == store.JamStatusWorking {
+			_, _ = m.store.UpdateJam(j.ID, func(cur *store.Jam) {
+				if cur.Status == store.JamStatusWorking {
+					cur.Status = store.JamStatusIdle
+					cur.ActiveRunStartedAt = ""
+				}
+			})
+		}
+	}
+	for _, wt := range m.store.ListWorktrees() {
+		if wt.ReviewStatus == store.WorktreeReviewRunning {
+			_, _ = m.store.UpdateWorktreeReview(wt.ID, store.WorktreeReviewNone, "", "服务退出时独立审查中断，请重新发起审查")
+		}
+	}
+
 	// 5. Close all active sessions concurrently so parallel shutdown fits within host drain budget.
 	m.mu.Lock()
 	remaining := make([]*jamSession, 0, len(m.sessions))
@@ -2592,23 +4222,6 @@ func (m *ACPManager) Shutdown() {
 		_ = m.piHost.Close()
 	}
 
-	// 6. Zero-zombie sweep in store: ensure no jam stays stuck in working and no worktree review stays stuck running.
-	for _, j := range m.store.ListJams() {
-		if j.Status == store.JamStatusWorking || len(j.PendingQueue) > 0 {
-			_, _ = m.store.UpdateJam(j.ID, func(cur *store.Jam) {
-				if cur.Status == store.JamStatusWorking {
-					cur.Status = store.JamStatusIdle
-					cur.ActiveRunStartedAt = ""
-				}
-				cur.PendingQueue = nil
-			})
-		}
-	}
-	for _, wt := range m.store.ListWorktrees() {
-		if wt.ReviewStatus == store.WorktreeReviewRunning {
-			_, _ = m.store.UpdateWorktreeReview(wt.ID, store.WorktreeReviewNone, "", "服务退出时独立审查中断，请重新发起审查")
-		}
-	}
 	m.syncTaskbar()
 }
 
@@ -2661,7 +4274,14 @@ func (m *ACPManager) finalizeWorktreeReviewIfNeeded(crew store.Jam, outcome, sum
 
 	verdict := store.WorktreeReviewIssues
 	revSummary := strings.TrimSpace(summary)
-	if outcome == "error" {
+	if outcome == "launch_error" {
+		verdict = store.WorktreeReviewIssues
+		if revSummary == "" {
+			revSummary = "独立审查启动失败，请检查运行环境后重新发起审查"
+		} else {
+			revSummary = "独立审查启动失败：" + revSummary
+		}
+	} else if outcome == "error" {
 		verdict = store.WorktreeReviewIssues
 		if revSummary == "" {
 			revSummary = "独立审查执行异常"
@@ -2853,6 +4473,208 @@ func (m *ACPManager) hibernateIdleCrewSession(jamID string, target *jamSession) 
 	target.closeWithSessionClose()
 }
 
+func (m *ACPManager) applyQueuedPromptConfig(turnCtx context.Context, jamID string, jam *store.Jam, req PromptRequest) error {
+	if m == nil || m.store == nil || jam == nil {
+		return nil
+	}
+	if turnCtx != nil && turnCtx.Err() != nil {
+		return turnCtx.Err()
+	}
+	if strings.TrimSpace(req.Model) == "" && strings.TrimSpace(req.AcpThoughtLevel) == "" && strings.TrimSpace(req.AcpMode) == "" {
+		return nil
+	}
+	configChanged := false
+	crossEngine := false
+	updatedJam, err := m.store.UpdateJamE(jamID, func(j *store.Jam) error {
+		prevModel := j.Model
+		if applyJamConfigSelectionLocked(j, req.Model, req.AcpThoughtLevel, req.AcpMode) {
+			configChanged = true
+			if strings.TrimSpace(req.Model) != "" && engineKeyForModel(prevModel) != engineKeyForModel(j.Model) {
+				crossEngine = true
+				j.AcpSessionID = ""
+				j.ConfigOptions = []store.ConfigOptionSnapshot{}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !configChanged {
+		return nil
+	}
+	m.RecordDesiredConfigVersion(jamID, updatedJam.ConfigVersion)
+	if crossEngine {
+		m.InvalidateSession(jamID)
+		m.markRehydrateNextSession(jamID)
+	}
+	*jam = updatedJam
+	m.emitJamAndCardPatch(updatedJam)
+	return nil
+}
+
+// RecoverPendingQueues restores persisted PendingQueue (and any unsubmitted InFlightQueueItem) from state.json
+// across restarts and kicks off serial drain workers with queueItemId dedupe on user message emission.
+// Items whose DispatchState shows they had already begun/completed wire dispatch are NOT replayed automatically;
+// instead they emit a timeline interruption notice and clear InFlightQueueItem.
+func (m *ACPManager) RecoverPendingQueues() {
+	if m == nil || m.store == nil || m.isShuttingDown() {
+		return
+	}
+	for _, j := range m.store.ListJams() {
+		if j.InFlightQueueItem == nil && len(j.PendingQueue) == 0 {
+			continue
+		}
+		if j.Role == store.RoleCaptain {
+			if capMeta, ok := m.store.GetCaptain(j.ID); ok && capMeta.Paused {
+				continue
+			}
+		}
+		if strings.TrimSpace(j.WorktreeID) != "" {
+			wt, ok := m.store.GetWorktree(j.WorktreeID)
+			if !ok || strings.TrimSpace(wt.PendingOp) != "" {
+				continue
+			}
+		}
+		combined := make([]store.PendingQueueItem, 0, len(j.PendingQueue)+1)
+		seenIDs := make(map[string]bool)
+		appendUnique := func(pq store.PendingQueueItem) {
+			trimmedID := strings.TrimSpace(pq.ID)
+			if trimmedID != "" {
+				if seenIDs[trimmedID] {
+					return
+				}
+				seenIDs[trimmedID] = true
+			}
+			combined = append(combined, pq)
+		}
+		skippedDispatchedInFlight := false
+		if j.InFlightQueueItem != nil {
+			if ds := strings.TrimSpace(j.InFlightQueueItem.DispatchState); ds != "" {
+				skippedDispatchedInFlight = true
+				itemID := j.InFlightQueueItem.ID
+				summary := fmt.Sprintf("上次异常中断时消息已进入发送阶段（%s），为避免重复执行未自动重发：%s", ds, compactSummary(j.InFlightQueueItem.Text, 80))
+				_ = m.store.ClearJamInFlightQueueItem(j.ID, itemID)
+				ev, evErr := m.store.AppendEvent(j.ID, "notification", map[string]any{
+					"key":     "queue.interrupted",
+					"summary": summary,
+					"data": map[string]any{
+						"queueItemId":   itemID,
+						"dispatchState": ds,
+					},
+				})
+				if evErr == nil && m.bus != nil {
+					m.bus.BroadcastEvent(ev)
+				}
+			} else {
+				appendUnique(*j.InFlightQueueItem)
+			}
+		}
+		for _, pq := range j.PendingQueue {
+			appendUnique(pq)
+		}
+		recovered := make([]queuedPromptItem, 0, len(combined))
+		for _, pq := range combined {
+			if strings.TrimSpace(pq.Text) == "" && len(pq.Attachments) == 0 {
+				continue
+			}
+			itemID := strings.TrimSpace(pq.ID)
+			if itemID == "" {
+				itemID = "qitem_" + randomHexID(8)
+			}
+			createdAt := strings.TrimSpace(pq.CreatedAt)
+			if createdAt == "" {
+				createdAt = time.Now().UTC().Format(time.RFC3339Nano)
+			}
+			delivery := strings.ToLower(strings.TrimSpace(pq.Delivery))
+			if delivery != "interrupt" {
+				delivery = "queue"
+			}
+			var atts []store.QueueAttachment
+			if len(pq.Attachments) > 0 {
+				atts = make([]store.QueueAttachment, len(pq.Attachments))
+				copy(atts, pq.Attachments)
+			}
+			var blocks []acp.ContentBlock
+			if len(atts) > 0 {
+				if built, buildErr := buildPromptBlocksWithPolicy(context.Background(), m.store, pq.Text, fromStoreQueueAttachments(atts)); buildErr == nil {
+					blocks = built
+				}
+			} else if strings.TrimSpace(pq.Text) != "" {
+				blocks = []acp.ContentBlock{{Type: "text", Text: pq.Text}}
+			}
+			recovered = append(recovered, queuedPromptItem{
+				id:        itemID,
+				createdAt: createdAt,
+				emitted:   false,
+				req: PromptRequest{
+					Text:            pq.Text,
+					Blocks:          blocks,
+					Attachments:     atts,
+					Delivery:        delivery,
+					EmitUserMessage: !pq.SkipEmitUserMessage,
+					Model:           pq.Model,
+					AcpThoughtLevel: pq.AcpThoughtLevel,
+					AcpMode:         pq.AcpMode,
+				},
+			})
+		}
+		if len(recovered) == 0 {
+			if skippedDispatchedInFlight && (j.Status == store.JamStatusWorking || j.Status == store.JamStatusWaiting) {
+				if idleJam, updOK := m.store.UpdateJam(j.ID, func(uj *store.Jam) {
+					uj.Status = store.JamStatusIdle
+					uj.FinalState = "aborted"
+					uj.ActiveRunStartedAt = ""
+					uj.UpdatedAt = nowISO()
+				}); updOK {
+					m.emitJamAndCardPatch(idleJam)
+				}
+			}
+			continue
+		}
+		q, qErr := m.getOrCreateQueue(j.ID)
+		if qErr != nil || q == nil {
+			continue
+		}
+		q.syncMu.Lock()
+		if m.isJamWorktreeLocked(j.ID) {
+			q.syncMu.Unlock()
+			continue
+		}
+		q.mu.Lock()
+		if !q.closed && !q.running && len(q.items) == 0 && !m.isShuttingDown() {
+			q.items = recovered
+			q.enqueueGen++
+			q.running = true
+			q.mu.Unlock()
+			m.markJamWorking(j.ID, false, true)
+			m.activeWG.Add(1)
+			go m.drainJamQueue(j.ID, q)
+		} else {
+			q.mu.Unlock()
+		}
+		q.syncMu.Unlock()
+	}
+}
+
+func (m *ACPManager) dismissClaimedPermissions(matching []*pendingPermission, reason string) {
+	if len(matching) == 0 {
+		return
+	}
+	for _, p := range matching {
+		if dismissed, err := m.store.DismissAsk(p.askID, reason); err == nil && m.bus != nil {
+			m.bus.BroadcastStatePatch(store.StatePatch{
+				Asks: []store.PendingAsk{dismissed},
+			})
+		}
+		select {
+		case p.respCh <- permissionDecision{cancelled: true}:
+		default:
+		}
+	}
+	m.syncTaskbar()
+}
+
 func (m *ACPManager) cancelPendingPermissionsForJam(jamID string) {
 	m.mu.Lock()
 	var matching []*pendingPermission
@@ -2863,35 +4685,40 @@ func (m *ACPManager) cancelPendingPermissionsForJam(jamID string) {
 		}
 	}
 	m.mu.Unlock()
-
-	for _, p := range matching {
-		if dismissed, err := m.store.DismissAsk(p.askID, "回合已中止"); err == nil && m.bus != nil {
-			m.bus.BroadcastStatePatch(store.StatePatch{
-				Asks: []store.PendingAsk{dismissed},
-			})
-		}
-		select {
-		case p.respCh <- permissionDecision{cancelled: true}:
-		default:
-		}
-	}
-	if len(matching) > 0 {
-		m.syncTaskbar()
-	}
+	m.dismissClaimedPermissions(matching, "回合已中止")
 }
 
 func (m *ACPManager) ensureSession(ctx context.Context, jam store.Jam) (*jamSession, error) {
-	cwd := m.resolveJamCwd(jam)
-	wantEngine := engineKeyForModel(jam.Model)
-
 	// Singleflight per jamID: prevent duplicate subprocess launches on concurrent calls.
 	for {
+		if latest, ok := m.store.GetJam(jam.ID); ok {
+			jam = latest
+		}
+		if err := m.validateIsolatedWorktreeReady(jam); err != nil {
+			return nil, err
+		}
+		cwd := m.resolveJamCwd(jam)
+		if strings.TrimSpace(cwd) == "" {
+			return nil, fmt.Errorf("%w: 会话隔离工作目录不可用，已阻止启动会话", ErrWorktreeBusy)
+		}
+		wantEngine := engineKeyForModel(jam.Model)
+		wantWorkspaceVer := jam.WorkspaceVersion
+		wantWorkspaceSig := m.effectiveWorkspaceSignature(jam)
+
 		m.mu.Lock()
-		if m.shutting {
+		if m.shutting.Load() {
 			m.mu.Unlock()
 			return nil, errors.New("服务正在关闭")
 		}
-		if existing := m.sessions[jam.ID]; existing != nil && !existing.isClosed() && strings.EqualFold(existing.cwd, cwd) && existing.engineKey == wantEngine {
+		if m.worktreeLocks[jam.ID] != "" {
+			m.mu.Unlock()
+			return nil, ErrWorktreeBusy
+		}
+		if existing := m.sessions[jam.ID]; existing != nil && !existing.isClosed() &&
+			existing.workspaceVersion == wantWorkspaceVer &&
+			existing.workspaceSig == wantWorkspaceSig &&
+			strings.EqualFold(existing.cwd, cwd) &&
+			existing.engineKey == wantEngine {
 			m.mu.Unlock()
 			return existing, nil
 		}
@@ -2902,7 +4729,24 @@ func (m *ACPManager) ensureSession(ctx context.Context, jam store.Jam) (*jamSess
 				if inflight.err != nil {
 					return nil, inflight.err
 				}
-				if inflight.sess != nil && !inflight.sess.isClosed() && strings.EqualFold(inflight.sess.cwd, cwd) && inflight.sess.engineKey == wantEngine {
+				latestVer := wantWorkspaceVer
+				latestSig := wantWorkspaceSig
+				latestCwd := cwd
+				latestEngine := wantEngine
+				if latest, ok2 := m.store.GetJam(jam.ID); ok2 {
+					latestVer = latest.WorkspaceVersion
+					latestSig = m.effectiveWorkspaceSignature(latest)
+					latestCwd = m.resolveJamCwd(latest)
+					latestEngine = engineKeyForModel(latest.Model)
+				}
+				if m.isJamWorktreeLocked(jam.ID) {
+					return nil, ErrWorktreeBusy
+				}
+				if inflight.sess != nil && !inflight.sess.isClosed() &&
+					inflight.sess.workspaceVersion == latestVer &&
+					inflight.sess.workspaceSig == latestSig &&
+					strings.EqualFold(inflight.sess.cwd, latestCwd) &&
+					inflight.sess.engineKey == latestEngine {
 					return inflight.sess, nil
 				}
 				continue
@@ -2922,23 +4766,34 @@ func (m *ACPManager) ensureSession(ctx context.Context, jam store.Jam) (*jamSess
 			cancel: connectCancel,
 		}
 		m.ensuring[jam.ID] = call
+		startGen := m.sessionGen[jam.ID]
 		m.mu.Unlock()
 
 		if stale != nil {
-			if stale.engineKey != "" && stale.engineKey != wantEngine {
+			engineChanged := stale.engineKey != "" && stale.engineKey != wantEngine
+			workspaceChanged := stale.workspaceVersion != wantWorkspaceVer ||
+				(stale.workspaceSig != "" && stale.workspaceSig != wantWorkspaceSig) ||
+				!strings.EqualFold(stale.cwd, cwd)
+			if engineChanged || workspaceChanged {
+				hadAcpSession := strings.TrimSpace(jam.AcpSessionID) != ""
 				if cleared, ok := m.store.UpdateJam(jam.ID, func(j *store.Jam) {
+					if j.AcpSessionID != "" {
+						hadAcpSession = true
+					}
 					j.AcpSessionID = ""
 				}); ok {
 					jam = cleared
 				} else {
 					jam.AcpSessionID = ""
 				}
-				m.markRehydrateNextSession(jam.ID)
+				if engineChanged || hadAcpSession {
+					m.markRehydrateNextSession(jam.ID)
+				}
 			}
 			stale.closeWithSessionClose()
 		}
 
-		sess, err := m.startSession(connectCtx, jam, cwd)
+		sess, err := m.startSession(connectCtx, jam, cwd, startGen)
 		connectCancel()
 
 		m.mu.Lock()
@@ -2965,10 +4820,6 @@ func flushClientUpdates(ctx context.Context, client ACPClient) {
 	flushCtx, cancel := context.WithTimeout(ctx, flushUpdatesTimeout)
 	defer cancel()
 	_ = flusher.FlushUpdates(flushCtx)
-}
-
-func flushClientUpdatesBestEffort(client ACPClient) {
-	flushClientUpdates(context.Background(), client)
 }
 
 func isRemoteSSHJam(jam store.Jam) bool {
@@ -3002,9 +4853,12 @@ func (m *ACPManager) createClientForJam(jam store.Jam, opts acp.ClientOptions) (
 	return m.factory.NewClient(opts)
 }
 
-func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string) (*jamSession, error) {
+func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string, startGen uint64) (*jamSession, error) {
 	isCustom := store.IsCustomModelID(jam.Model)
 	engineKey := engineKeyForModel(jam.Model)
+	startWorkspaceVersion := jam.WorkspaceVersion
+	startWorkspacePath := jam.WorkspacePath
+	startWorkspaceSig := m.effectiveWorkspaceSignature(jam)
 	clientOpts := acp.ClientOptions{}
 	var settings store.AppSettings
 	if !isCustom {
@@ -3034,9 +4888,11 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 	}
 
 	sess := &jamSession{
-		jamID:     jam.ID,
-		cwd:       cwd,
-		engineKey: engineKey,
+		jamID:            jam.ID,
+		cwd:              cwd,
+		workspaceVersion: startWorkspaceVersion,
+		workspaceSig:     startWorkspaceSig,
+		engineKey:        engineKey,
 	}
 
 	clientOpts.OnUpdate = func(sessionID string, update acp.SessionUpdate) {
@@ -3076,7 +4932,8 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 		return nil, err
 	}
 
-	rt := m.store.GetRuntimeStatus()
+	prevRt := m.store.GetRuntimeStatus()
+	rt := prevRt
 	if !isCustom {
 		rt.AcpReady = true
 		rt.AuthRequired = false
@@ -3152,6 +5009,7 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 		// configOptions in the response; clear applied values so syncSessionConfigs ALWAYS re-applies them!
 		sess.mu.Lock()
 		sess.appliedMode = ""
+		sess.modeExplicitlySynced = false
 		sess.appliedModel = ""
 		sess.appliedThought = ""
 		sess.mu.Unlock()
@@ -3176,44 +5034,55 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 		}
 	}
 
-	var discoveredModels []store.AntigravityModelInfo
 	if !isCustom {
 		if tier := acp.ExtractAntigravityTier(sessRes.Meta); tier != "" {
 			rt.AcpTier = tier
 		}
-		m.store.SetRuntimeStatus(rt)
-
-		if discovered := extractDiscoveredModels(sessRes.ConfigOptions); len(discovered) > 0 {
-			m.store.SetDiscoveredModels(discovered)
-			discoveredModels = m.store.Models()
-		}
+		m.persistRuntimeStatusIfChanged(prevRt, rt)
 	}
 
 	m.mu.Lock()
-	if m.shutting || ctx.Err() != nil {
+	if m.shutting.Load() || ctx.Err() != nil || m.sessionGen[jam.ID] != startGen {
 		m.mu.Unlock()
 		sess.closeWithSessionClose()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("服务正在关闭")
+		if m.shutting.Load() {
+			return nil, errors.New("服务正在关闭")
+		}
+		return nil, context.Canceled
+	}
+	m.mu.Unlock()
+
+	curJam, okCur := m.store.GetJam(jam.ID)
+	if !okCur || curJam.WorkspaceVersion != startWorkspaceVersion || !strings.EqualFold(curJam.WorkspacePath, startWorkspacePath) || m.effectiveWorkspaceSignature(curJam) != startWorkspaceSig {
+		sess.closeWithSessionClose()
+		return nil, context.Canceled
+	}
+	jam = curJam
+
+	m.mu.Lock()
+	if m.shutting.Load() || ctx.Err() != nil || m.sessionGen[jam.ID] != startGen {
+		m.mu.Unlock()
+		sess.closeWithSessionClose()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if m.shutting.Load() {
+			return nil, errors.New("服务正在关闭")
+		}
+		return nil, context.Canceled
 	}
 	m.sessions[jam.ID] = sess
 	m.mu.Unlock()
 
-	updatedJam, _ := m.store.UpdateJam(jam.ID, func(j *store.Jam) {
-		j.AcpSessionID = sess.sessionID
-		// Only record available option lists and fill blank defaults; NEVER clobber user's chosen AcpMode/Model/ThoughtLevel!
-		mergeConfigOptionMetadata(j, sessRes.ConfigOptions)
-	})
-	jam = updatedJam
-
 	// Apply user's desired mode/model/thought_level strictly; retry once on failure and NEVER silently swallow errors!
-	syncErr := m.syncSessionConfigs(startCtx, sess, &jam)
+	syncRes, syncErr := m.syncSessionConfigsInternal(startCtx, sess, &jam, jam.ConfigVersion, false)
 	if syncErr != nil && !errors.Is(syncErr, context.Canceled) && !acp.IsAuthRequiredError(syncErr) {
 		select {
 		case <-time.After(configSyncRetryDelay):
-			syncErr = m.syncSessionConfigs(startCtx, sess, &jam)
+			syncRes, syncErr = m.syncSessionConfigsInternal(startCtx, sess, &jam, jam.ConfigVersion, false)
 		case <-startCtx.Done():
 			syncErr = startCtx.Err()
 		}
@@ -3224,6 +5093,13 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 			delete(m.sessions, jam.ID)
 		}
 		m.mu.Unlock()
+		if jam.AcpSessionID == sess.sessionID {
+			_, _ = m.store.UpdateJam(jam.ID, func(j *store.Jam) {
+				if j.AcpSessionID == sess.sessionID {
+					j.AcpSessionID = ""
+				}
+			})
+		}
 		sess.closeWithSessionClose()
 		if acp.IsAuthRequiredError(syncErr) {
 			m.recordAuthErrorIfNeeded(syncErr)
@@ -3242,7 +5118,44 @@ func (m *ACPManager) startSession(ctx context.Context, jam store.Jam, cwd string
 
 	// Drain config_option_update notifications emitted by SetConfigOption before unlocking syncingConfig!
 	flushClientUpdates(startCtx, client)
-	sess.setSyncingConfig(false)
+	pendingOpts := sess.finishSyncingConfig()
+	mergedOpts := coalesceConfigOptions(sessRes.ConfigOptions, pendingOpts, syncRes.updatedOpts)
+
+	var discoveredModels []store.AntigravityModelInfo
+	if !isCustom {
+		if discovered := extractDiscoveredModelsFromSession(sessRes.Models, mergedOpts, m.store.Models()); len(discovered) > 0 {
+			m.store.SetDiscoveredModels(discovered)
+			discoveredModels = m.store.Models()
+		}
+	}
+
+	staleWorkspace := false
+	updatedJam, okUpdate := m.store.UpdateJam(jam.ID, func(j *store.Jam) {
+		if j.WorkspaceVersion != startWorkspaceVersion || !strings.EqualFold(j.WorkspacePath, startWorkspacePath) {
+			staleWorkspace = true
+			return
+		}
+		j.AcpSessionID = sess.sessionID
+		configMatch := !syncRes.stale && (syncRes.wantVer == 0 || j.ConfigVersion == syncRes.wantVer)
+		applySyncedConfigOptionsToJam(j, mergedOpts, syncRes.desiredMode, syncRes.thought, configMatch)
+	})
+	if !okUpdate || staleWorkspace || m.effectiveWorkspaceSignature(updatedJam) != startWorkspaceSig {
+		if okUpdate && !staleWorkspace && m.effectiveWorkspaceSignature(updatedJam) != startWorkspaceSig {
+			_, _ = m.store.UpdateJam(jam.ID, func(j *store.Jam) {
+				if j.AcpSessionID == sess.sessionID {
+					j.AcpSessionID = ""
+				}
+			})
+		}
+		m.mu.Lock()
+		if m.sessions[jam.ID] == sess {
+			delete(m.sessions, jam.ID)
+		}
+		m.mu.Unlock()
+		sess.closeWithSessionClose()
+		return nil, context.Canceled
+	}
+	jam = updatedJam
 
 	rtSnapshot := m.store.GetRuntimeStatus()
 	if m.bus != nil {
@@ -3450,46 +5363,7 @@ func (m *ACPManager) buildSessionOptions(jam store.Jam, cwd string) acp.SessionO
 	captainID := captainIDForJam(jam)
 	capMeta, hasCap := m.store.GetCaptain(captainID)
 	remoteSSH := isRemoteSSHJam(jam)
-
-	var addDirs []string
-	if !remoteSSH {
-		seenDir := map[string]bool{strings.ToLower(filepath.Clean(cwd)): true}
-		addDir := func(d string) {
-			trimmed := strings.TrimSpace(d)
-			if trimmed == "" || store.IsRestrictedSystemDir(trimmed) {
-				return
-			}
-			abs, err := filepath.Abs(trimmed)
-			if err != nil {
-				return
-			}
-			abs = filepath.Clean(abs)
-			if store.IsRestrictedSystemDir(abs) {
-				return
-			}
-			key := strings.ToLower(abs)
-			if seenDir[key] {
-				return
-			}
-			if info, err := os.Stat(abs); err != nil || !info.IsDir() {
-				return
-			}
-			seenDir[key] = true
-			addDirs = append(addDirs, abs)
-		}
-
-		for _, d := range jam.AdditionalDirs {
-			addDir(d)
-		}
-		if hasCap {
-			for _, d := range capMeta.AdditionalDirs {
-				addDir(d)
-			}
-			if strings.TrimSpace(capMeta.DriveDir) != "" {
-				addDir(capMeta.DriveDir)
-			}
-		}
-	}
+	addDirs := m.resolveEffectiveAdditionalDirsForCwd(jam, cwd)
 
 	opts := acp.SessionOptions{
 		Cwd:                   cwd,
@@ -3575,7 +5449,25 @@ func appendGenUIGuidanceSection(sb *strings.Builder, isCaptain bool) {
 
 func (m *ACPManager) appendSkillsCatalogSection(sb *strings.Builder, captainID string, isCaptain bool, includePotetoQuickRef bool) {
 	if strings.TrimSpace(captainID) != "" {
-		skills, err := m.store.ScanSkillsCatalog(captainID)
+		var skills []store.SkillCatalogItem
+		var err error
+		if m != nil && m.bus != nil {
+			if sbCache, ok := m.bus.(skillsCatalogBus); ok {
+				var all []store.SkillCatalogItem
+				all, _, err = sbCache.listSkillsCached(captainID)
+				if err == nil {
+					for _, sk := range all {
+						if sk.Source == store.SkillSourceDrive {
+							skills = append(skills, sk)
+						}
+					}
+				}
+			} else {
+				skills, err = m.store.ScanSkillsCatalog(captainID)
+			}
+		} else if m != nil && m.store != nil {
+			skills, err = m.store.ScanSkillsCatalog(captainID)
+		}
 		if err == nil && len(skills) > 0 {
 			sb.WriteString("\n---\n### 可用技能目录（Captain Drive · skills/）\n")
 			if isCaptain {
@@ -3902,7 +5794,7 @@ func (m *ACPManager) buildCrewSystemPromptAppend(jam store.Jam, capMeta store.Ca
 }
 
 func (m *ACPManager) appendAssignedSkillsSection(sb *strings.Builder, captainID, driveDir string, assigned []string, remoteSSH bool) {
-	allSkills, _, _ := m.store.ScanAllSkillsCatalog(captainID)
+	allSkills, _, _ := m.listSkillsCatalogCached(captainID)
 	byName := make(map[string]store.SkillCatalogItem, len(allSkills)*2)
 	for _, sk := range allSkills {
 		if k := strings.ToLower(strings.TrimSpace(sk.Name)); k != "" {
@@ -3960,9 +5852,121 @@ func (m *ACPManager) appendAssignedSkillsSection(sb *strings.Builder, captainID,
 	}
 }
 
-func (m *ACPManager) syncSessionConfigs(ctx context.Context, sess *jamSession, jam *store.Jam) error {
+type configSyncResult struct {
+	updatedOpts []acp.ConfigOption
+	desiredMode string
+	thought     string
+	wantVer     uint64
+	stale       bool
+}
+
+func coalesceConfigOptions(batches ...[]acp.ConfigOption) []acp.ConfigOption {
+	var merged []acp.ConfigOption
+	byID := make(map[string]int)
+	for _, batch := range batches {
+		for _, incoming := range batch {
+			if incoming.ID == "" {
+				continue
+			}
+			if idx, ok := byID[incoming.ID]; ok {
+				existing := merged[idx]
+				if len(incoming.Options) == 0 && len(existing.Options) > 0 {
+					incoming.Options = existing.Options
+				}
+				if incoming.Name == "" {
+					incoming.Name = existing.Name
+				}
+				if incoming.Category == "" {
+					incoming.Category = existing.Category
+				}
+				if incoming.Type == "" {
+					incoming.Type = existing.Type
+				}
+				merged[idx] = incoming
+			} else {
+				byID[incoming.ID] = len(merged)
+				merged = append(merged, incoming)
+			}
+		}
+	}
+	return merged
+}
+
+func applySyncedConfigOptionsToJam(j *store.Jam, updatedOpts []acp.ConfigOption, desiredMode, thought string, applyConfigDefaults bool) bool {
+	if j == nil {
+		return false
+	}
+	if len(updatedOpts) > 0 {
+		// Keep user desired mode/model/thought authoritative; only update metadata options & normalized blanks.
+		mergeConfigOptionMetadata(j, updatedOpts)
+		if applyConfigDefaults {
+			if desiredMode != "" && j.AcpMode == "" {
+				j.AcpMode = desiredMode
+			}
+			if thought != "" {
+				j.AcpThoughtLevel = normalizeThoughtLevel(j.AcpThoughtLevel)
+			}
+			syncConfigOptionsSnapshotValues(j)
+			return true
+		}
+		return false
+	}
+	if !applyConfigDefaults {
+		return false
+	}
+	if j.AcpMode == "" || normalizeThoughtLevel(j.AcpThoughtLevel) != j.AcpThoughtLevel {
+		if j.AcpMode == "" && desiredMode != "" {
+			j.AcpMode = desiredMode
+		}
+		if thought != "" {
+			j.AcpThoughtLevel = thought
+		} else {
+			j.AcpThoughtLevel = normalizeThoughtLevel(j.AcpThoughtLevel)
+		}
+		syncConfigOptionsSnapshotValues(j)
+		return true
+	}
+	return false
+}
+
+func (m *ACPManager) syncSessionConfigs(ctx context.Context, sess *jamSession, jam *store.Jam, expectedVersion uint64) error {
+	_, err := m.syncSessionConfigsInternal(ctx, sess, jam, expectedVersion, true)
+	return err
+}
+
+func (m *ACPManager) syncSessionConfigsInternal(ctx context.Context, sess *jamSession, jam *store.Jam, expectedVersion uint64, persist bool) (configSyncResult, error) {
 	if sess == nil || sess.client == nil || sess.sessionID == "" {
-		return nil
+		return configSyncResult{}, nil
+	}
+
+	sess.configSyncMu.Lock()
+	defer sess.configSyncMu.Unlock()
+
+	wantVer := expectedVersion
+	if wantVer == 0 {
+		wantVer = jam.ConfigVersion
+	}
+	if wantVer == 0 && m.store != nil {
+		if cur, ok := m.store.GetJam(jam.ID); ok {
+			wantVer = cur.ConfigVersion
+		}
+	}
+	isStale := func() bool {
+		if sess.isClosed() {
+			return true
+		}
+		if wantVer > 0 && sess.currentConfigGen() > wantVer {
+			return true
+		}
+		if wantVer > 0 && m.store != nil {
+			if cur, ok := m.store.GetJam(jam.ID); ok && cur.ConfigVersion != wantVer {
+				return true
+			}
+		}
+		return false
+	}
+	if isStale() {
+		return configSyncResult{wantVer: wantVer, stale: true}, nil
 	}
 
 	settings := m.store.GetSettings()
@@ -3990,80 +5994,94 @@ func (m *ACPManager) syncSessionConfigs(ctx context.Context, sess *jamSession, j
 	var updatedOpts []acp.ConfigOption
 
 	sess.mu.Lock()
-	needMode := desiredMode != "" && desiredMode != sess.appliedMode
+	needMode := desiredMode != "" && (!sess.modeExplicitlySynced || desiredMode != sess.appliedMode)
 	needModel := !isCustom && family != "" && family != sess.appliedModel
 	needThought := thought != "" && thought != sess.appliedThought
 	sess.mu.Unlock()
 
 	if needMode {
+		if isStale() {
+			return configSyncResult{wantVer: wantVer, stale: true}, nil
+		}
 		res, err := sess.client.SetConfigOption(ctx, sess.sessionID, "mode", desiredMode)
 		if err != nil {
-			return err
+			return configSyncResult{}, err
 		}
 		sess.mu.Lock()
 		sess.appliedMode = desiredMode
+		sess.modeExplicitlySynced = true
 		sess.mu.Unlock()
+		if isStale() {
+			return configSyncResult{wantVer: wantVer, stale: true}, nil
+		}
 		if res != nil && len(res.ConfigOptions) > 0 {
 			updatedOpts = res.ConfigOptions
 		}
 	}
 	if needModel {
+		if isStale() {
+			return configSyncResult{wantVer: wantVer, stale: true}, nil
+		}
 		res, err := sess.client.SetConfigOption(ctx, sess.sessionID, "model", family)
 		if err != nil {
-			return err
+			return configSyncResult{}, err
 		}
 		sess.mu.Lock()
 		sess.appliedModel = family
 		sess.mu.Unlock()
+		if isStale() {
+			return configSyncResult{wantVer: wantVer, stale: true}, nil
+		}
 		if res != nil && len(res.ConfigOptions) > 0 {
 			updatedOpts = res.ConfigOptions
 		}
 	}
 	if needThought {
+		if isStale() {
+			return configSyncResult{wantVer: wantVer, stale: true}, nil
+		}
 		res, err := sess.client.SetConfigOption(ctx, sess.sessionID, "thought_level", thought)
 		if err != nil {
-			return err
+			return configSyncResult{}, err
 		}
 		sess.mu.Lock()
 		sess.appliedThought = thought
 		sess.mu.Unlock()
+		if isStale() {
+			return configSyncResult{wantVer: wantVer, stale: true}, nil
+		}
 		if res != nil && len(res.ConfigOptions) > 0 {
 			updatedOpts = res.ConfigOptions
 		}
 	}
 
-	if len(updatedOpts) > 0 {
+	if isStale() {
+		return configSyncResult{wantVer: wantVer, stale: true}, nil
+	}
+
+	res := configSyncResult{
+		updatedOpts: updatedOpts,
+		desiredMode: desiredMode,
+		thought:     thought,
+		wantVer:     wantVer,
+	}
+	if !persist {
+		return res, nil
+	}
+
+	if len(updatedOpts) > 0 || jam.AcpMode == "" || normalizeThoughtLevel(jam.AcpThoughtLevel) != jam.AcpThoughtLevel {
+		applied := false
 		updated, ok := m.store.UpdateJam(jam.ID, func(j *store.Jam) {
-			applyConfigOptionsToJam(j, updatedOpts)
-			// Guarantee normalized values remain reflected if ACP returned partial options.
-			if desiredMode != "" && j.AcpMode == "" {
-				j.AcpMode = desiredMode
+			if wantVer > 0 && j.ConfigVersion != wantVer {
+				return
 			}
-			if thought != "" {
-				j.AcpThoughtLevel = normalizeThoughtLevel(j.AcpThoughtLevel)
-			}
-			syncConfigOptionsSnapshotValues(j)
+			applied = applySyncedConfigOptionsToJam(j, updatedOpts, desiredMode, thought, true)
 		})
-		if ok {
-			*jam = updated
-		}
-	} else if jam.AcpMode == "" || normalizeThoughtLevel(jam.AcpThoughtLevel) != jam.AcpThoughtLevel {
-		updated, ok := m.store.UpdateJam(jam.ID, func(j *store.Jam) {
-			if j.AcpMode == "" && desiredMode != "" {
-				j.AcpMode = desiredMode
-			}
-			if thought != "" {
-				j.AcpThoughtLevel = thought
-			} else {
-				j.AcpThoughtLevel = normalizeThoughtLevel(j.AcpThoughtLevel)
-			}
-			syncConfigOptionsSnapshotValues(j)
-		})
-		if ok {
+		if ok && applied {
 			*jam = updated
 		}
 	}
-	return nil
+	return res, nil
 }
 
 func (m *ACPManager) handleUpdate(sess *jamSession, sessionID string, update acp.SessionUpdate) {
@@ -4168,7 +6186,7 @@ func (m *ACPManager) handleUpdate(sess *jamSession, sessionID string, update acp
 			sess.mu.Unlock()
 		}
 
-		updatedJam, ok := m.store.UpdateJam(sess.jamID, func(j *store.Jam) {
+		updatedJam, ok := m.store.UpdateJamVolatile(sess.jamID, func(j *store.Jam) {
 			lCopy := ledger
 			j.ContextLedger = &lCopy
 		})
@@ -4180,23 +6198,23 @@ func (m *ACPManager) handleUpdate(sess *jamSession, sessionID string, update acp
 		}
 
 	case "config_option_update":
+		// Always record what the ACP runtime actually reports as its applied config so
+		// syncSessionConfigs can detect resets (e.g. mode="default" on session/resume),
+		// while preserving user-desired values in Store (never overwrite active selection).
+		seedSessionAppliedConfig(sess, update.ConfigOptions)
+		if sess.recordPendingConfigOptsIfSyncing(update.ConfigOptions) {
+			return
+		}
 		var models []store.AntigravityModelInfo
 		if !sess.isCustomEngine() {
-			if discovered := extractDiscoveredModels(update.ConfigOptions); len(discovered) > 0 {
+			if discovered := mergeConfigOptionDiscovery(m.store.Models(), update.ConfigOptions); len(discovered) > 0 {
 				m.store.SetDiscoveredModels(discovered)
 				models = m.store.Models()
 			}
 		}
-		// Always record what the ACP runtime actually reports as its applied config so
-		// syncSessionConfigs can detect resets (e.g. mode="default" on session/resume).
-		seedSessionAppliedConfig(sess, update.ConfigOptions)
-		syncing := sess.isSyncingConfig()
 		updatedJam, ok := m.store.UpdateJam(sess.jamID, func(j *store.Jam) {
-			if syncing {
-				mergeConfigOptionMetadata(j, update.ConfigOptions)
-			} else {
-				applyConfigOptionsToJam(j, update.ConfigOptions)
-			}
+			mergeConfigOptionMetadata(j, update.ConfigOptions)
+			syncConfigOptionsSnapshotValues(j)
 		})
 		if ok && m.bus != nil {
 			patch := store.StatePatch{
@@ -4389,7 +6407,7 @@ func (m *ACPManager) handlePermissionRequest(sess *jamSession, rawID json.RawMes
 
 	// Atomically check shutdown / turn cancellation before registering to eliminate cancel races.
 	m.mu.Lock()
-	shutting := m.shutting
+	shutting := m.shutting.Load()
 	m.mu.Unlock()
 	sess.mu.Lock()
 	turn := sess.activeTurn
@@ -4400,7 +6418,7 @@ func (m *ACPManager) handlePermissionRequest(sess *jamSession, rawID json.RawMes
 		return
 	}
 
-	jam, ok := m.store.GetJam(sess.jamID)
+	jam, capJam, ok := m.store.GetJamAndCaptainSnapshot(sess.jamID)
 	captainID := sess.jamID
 	if ok {
 		captainID = captainIDForJam(jam)
@@ -4415,34 +6433,89 @@ func (m *ACPManager) handlePermissionRequest(sess *jamSession, rawID json.RawMes
 		})
 	}
 
-	// Strict scoped auto-approval:
-	// - Captain in auto_async mode: ONLY prefixed built-in `captain` MCP tools.
-	// - Crew: ONLY prefixed built-in `crew` MCP tools (never captain MCP, external MCP, or local OS tools).
-	autoAllow := false
-	if ok && jam.Role == store.RoleCaptain && m.store.GetSettings().DispatchMode == "auto_async" && isBuiltInCaptainMCPTool(req.ToolCall) {
-		autoAllow = true
-	} else if ok && jam.Role == store.RoleCrew && isBuiltInCrewMCPTool(req.ToolCall) {
-		autoAllow = true
-	}
-	if autoAllow {
-		allowOptID := pickPermissionOption(opts, "allow_once")
-		if allowOptID == "" {
-			allowOptID = pickPermissionOption(opts, "allow")
+	hasExplicitAlwaysOpt := false
+	for _, opt := range opts {
+		k := strings.ToLower(strings.TrimSpace(opt.Kind))
+		id := strings.ToLower(strings.TrimSpace(opt.OptionID))
+		if (k == "allow_always" || id == "allow_always") && !strings.Contains(k, "reject") && !strings.Contains(k, "deny") {
+			hasExplicitAlwaysOpt = true
+			break
 		}
-		if allowOptID != "" {
-			_ = sess.client.RespondPermission(rawID, allowOptID, false)
+	}
+
+	rawInput := parseJSONAny(firstNonEmptyBytes(req.ToolCall.RawInput, req.ToolCall.Args))
+	commandStr, pathStr := extractCommandAndPath(rawInput)
+	diffs := req.ToolCall.ExtractDiffs()
+	targetPaths, toolCwd := extractToolTargetsAndCwd(rawInput, req.ToolCall.Locations, diffs)
+	if pathStr == "" && len(targetPaths) > 0 {
+		pathStr = targetPaths[0]
+	}
+	effectiveMode := m.resolveEffectiveMode(jam, ok)
+	dispatchMode := ""
+	if m.store != nil {
+		dispatchMode = m.store.GetSettings().DispatchMode
+	}
+	execCwd := strings.TrimSpace(sess.cwd)
+	if execCwd == "" {
+		execCwd = m.resolveJamCwd(jam)
+	}
+	evalInput := PermissionEvalInput{
+		Jam:            jam,
+		EffectiveMode:  effectiveMode,
+		DispatchMode:   dispatchMode,
+		ToolCall:       req.ToolCall,
+		Command:        commandStr,
+		ExecCwd:        execCwd,
+		ToolCwd:        toolCwd,
+		TargetPaths:    targetPaths,
+		AuthorizedDirs: m.resolveEffectiveAdditionalDirs(jam),
+		IsRemote:       isRemoteSSHJam(jam),
+	}
+	var (
+		creationWorkspaceChecks []store.JamVersionCheck
+		creationVersionChecks   []store.JamVersionCheck
+	)
+	if ok && m.store != nil {
+		creationWorkspaceChecks = buildWorkspaceVersionChecksFromSnapshot(jam, capJam)
+		creationVersionChecks = buildPermissionVersionChecks(jam, capJam)
+	}
+	toolKey, _ := permissionGrantKey(req.ToolCall, commandStr)
+	eligibleForGrant := canUseSessionToolGrant(evalInput)
+	if !eligibleForGrant {
+		toolKey = ""
+	}
+	allowSessionGrant := eligibleForGrant && (!sess.isCustomEngine() || hasExplicitAlwaysOpt)
+	hasGrant := allowSessionGrant && toolKey != "" && m.hasSessionToolPermission(sess.jamID, toolKey)
+	evalInput.HasSessionToolGrant = hasGrant
+	decision := EvaluatePermissionPolicy(evalInput)
+	if decision == PermissionDecisionAutoAllow {
+		if allowOptID := pickAutoAllowOptionID(opts); allowOptID != "" {
+			if m.onBeforeFastPathPermissionRespond != nil {
+				m.onBeforeFastPathPermissionRespond(sess.jamID)
+			}
+			responded := false
+			if m.store != nil && len(creationVersionChecks) > 0 {
+				if err := m.store.WithReadLockIfVersions(creationVersionChecks, func() {
+					_ = sess.client.RespondPermission(rawID, allowOptID, false)
+					responded = true
+				}); err != nil {
+					_ = sess.client.RespondPermission(rawID, "", true)
+					return
+				}
+			}
+			if !responded {
+				_ = sess.client.RespondPermission(rawID, allowOptID, false)
+			}
 			return
 		}
 	}
 
 	toolName := firstNonEmptyString(req.ToolCall.Name, req.ToolCall.Title, "工具调用")
-	rawInput := parseJSONAny(firstNonEmptyBytes(req.ToolCall.RawInput, req.ToolCall.Args))
-	commandStr, _ := extractCommandAndPath(rawInput)
-	title := buildPermissionTitle(toolName, req.ToolCall.Title, rawInput)
 	locs := mapACPLocations(req.ToolCall.Locations)
+	title := buildPermissionTitle(toolName, req.ToolCall.Title, rawInput)
 
 	var diffPreview *store.AskDiffPreview
-	if diffs := req.ToolCall.ExtractDiffs(); len(diffs) > 0 {
+	if len(diffs) > 0 {
 		d := diffs[0]
 		diffPreview = &store.AskDiffPreview{
 			Path:    d.Path,
@@ -4452,26 +6525,24 @@ func (m *ACPManager) handlePermissionRequest(sess *jamSession, rawID json.RawMes
 		}
 	}
 
-	desc := strings.TrimSpace(req.ToolCall.ExtractText())
-	if desc == "" {
-		desc = fmt.Sprintf("Antigravity ACP 请求确认工具操作：%s", toolName)
-	}
+	desc := buildPermissionDescription(req.ToolCall, toolName, commandStr, pathStr, locs)
 
 	ask := store.PendingAsk{
-		ID:          "ask_" + randomHexID(8),
-		JamID:       sess.jamID,
-		CaptainID:   captainID,
-		Kind:        store.AskKindPermission,
-		Status:      store.AskStatusLive,
-		Title:       title,
-		Description: desc,
-		ToolCallID:  req.ToolCall.ToolCallID,
-		ToolName:    toolName,
-		Command:     commandStr,
-		Locations:   locs,
-		DiffPreview: diffPreview,
-		Options:     opts,
-		CreatedAt:   nowISO(),
+		ID:                "ask_" + randomHexID(8),
+		JamID:             sess.jamID,
+		CaptainID:         captainID,
+		Kind:              store.AskKindPermission,
+		Status:            store.AskStatusLive,
+		Title:             title,
+		Description:       desc,
+		ToolCallID:        req.ToolCall.ToolCallID,
+		ToolName:          toolName,
+		Command:           commandStr,
+		AllowSessionGrant: &allowSessionGrant,
+		Locations:         locs,
+		DiffPreview:       diffPreview,
+		Options:           opts,
+		CreatedAt:         nowISO(),
 	}
 
 	savedAsk, err := m.store.UpsertAsk(ask)
@@ -4481,21 +6552,27 @@ func (m *ACPManager) handlePermissionRequest(sess *jamSession, rawID json.RawMes
 	}
 
 	pending := &pendingPermission{
-		askID:   savedAsk.ID,
-		jamID:   sess.jamID,
-		client:  sess.client,
-		rawID:   append(json.RawMessage(nil), rawID...),
-		options: opts,
-		respCh:  make(chan permissionDecision, 1),
+		askID:             savedAsk.ID,
+		jamID:             sess.jamID,
+		toolKey:           toolKey,
+		allowSessionGrant: allowSessionGrant,
+		evalInput:         evalInput,
+		workspaceChecks:   creationWorkspaceChecks,
+		versionChecks:     creationVersionChecks,
+		client:            sess.client,
+		rawID:             append(json.RawMessage(nil), rawID...),
+		options:           opts,
+		respCh:            make(chan permissionDecision, 1),
 	}
 
 	m.mu.Lock()
-	if m.shutting || sess.isClosed() || (turn != nil && turn.isCancelled()) {
+	if m.shutting.Load() || sess.isClosed() || (turn != nil && turn.isCancelled()) {
 		m.mu.Unlock()
 		_, _ = m.store.DismissAsk(savedAsk.ID, "回合已取消")
 		_ = sess.client.RespondPermission(rawID, "", true)
 		return
 	}
+	pending.sessionGen = m.sessionGen[sess.jamID]
 	m.permissions[savedAsk.ID] = pending
 	m.mu.Unlock()
 
@@ -4509,6 +6586,15 @@ func (m *ACPManager) handlePermissionRequest(sess *jamSession, rawID json.RawMes
 			Asks:  []store.PendingAsk{savedAsk},
 			Jams:  []store.Jam{updatedJam},
 			Cards: []store.ThreadCard{card},
+		}
+		if updatedJam.Role == store.RoleCrew && updatedJam.TaskID != "" {
+			if updatedTask, tOk := m.store.UpdateTask(updatedJam.TaskID, func(tk *store.CaptainTask) {
+				if tk.Status == store.TaskStatusInProgress || tk.Status == store.TaskStatusTodo || tk.Status == store.TaskStatusWaiting {
+					tk.Status = store.TaskStatusNeedsYou
+				}
+			}); tOk {
+				patch.Tasks = []store.CaptainTask{updatedTask}
+			}
 		}
 		if updatedJam.Role == store.RoleCrew && updatedJam.CaptainID != "" {
 			if capCard, cOk := m.store.BuildThreadCard(updatedJam.CaptainID); cOk {
@@ -4527,7 +6613,29 @@ func (m *ACPManager) handlePermissionRequest(sess *jamSession, rawID json.RawMes
 
 	// Block waiting for user response via ask.respond / ask.dismiss / cancel / shutdown.
 	dec := <-pending.respCh
-	_ = sess.client.RespondPermission(pending.rawID, dec.optionID, dec.cancelled)
+	if !dec.cancelled {
+		if m.onBeforePostWaitPermissionRespond != nil {
+			m.onBeforePostWaitPermissionRespond(pending.jamID, pending.askID)
+		}
+		checks := dec.versionChecks
+		if len(checks) == 0 {
+			checks = pending.versionChecks
+		}
+		responded := false
+		if m.store != nil && len(checks) > 0 {
+			if err := m.store.WithReadLockIfVersions(checks, func() {
+				_ = sess.client.RespondPermission(pending.rawID, dec.optionID, false)
+				responded = true
+			}); err != nil {
+				dec = permissionDecision{cancelled: true}
+			}
+		}
+		if !responded {
+			_ = sess.client.RespondPermission(pending.rawID, dec.optionID, dec.cancelled)
+		}
+	} else {
+		_ = sess.client.RespondPermission(pending.rawID, dec.optionID, true)
+	}
 	m.syncTaskbar()
 }
 
@@ -4538,7 +6646,7 @@ func (m *ACPManager) handleClientExit(sess *jamSession, exitErr error) {
 	if m.sessions[sess.jamID] == sess {
 		delete(m.sessions, sess.jamID)
 	}
-	shutting := m.shutting
+	shutting := m.shutting.Load()
 	m.mu.Unlock()
 
 	sess.mu.Lock()
@@ -4569,19 +6677,6 @@ func (m *ACPManager) recordAuthErrorIfNeeded(err error) {
 			RuntimeStatus: &rt,
 		})
 	}
-}
-
-func (m *ACPManager) handleAuthOrTurnFailure(jamID, code string, err error) {
-	m.handleAuthOrTurnFailureForTurn(jamID, nil, code, err)
-}
-
-func (m *ACPManager) handleAuthOrTurnFailureForTurn(jamID string, turn *turnState, code string, err error) {
-	if acp.IsAuthRequiredError(err) {
-		m.recordAuthErrorIfNeeded(err)
-		m.markTurnFailedOnce(jamID, turn, "AUTH_REQUIRED", authRequiredGuideZH)
-		return
-	}
-	m.markTurnFailedOnce(jamID, turn, code, err.Error())
 }
 
 func (m *ACPManager) markTurnFailedOnce(jamID string, turn *turnState, code, message string) {
@@ -4646,6 +6741,15 @@ func (s *jamSession) isClosed() bool {
 	return s.closed
 }
 
+func (s *jamSession) hasActiveTurn() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeTurn != nil
+}
+
 func (s *jamSession) cancelActiveTurn() {
 	s.mu.Lock()
 	turn := s.activeTurn
@@ -4703,6 +6807,33 @@ func (m *ACPManager) resolveJamCwd(jam store.Jam) string {
 		if ws := strings.TrimSpace(jam.WorkspacePath); ws != "" && (strings.HasPrefix(ws, "/") || strings.HasPrefix(ws, "~")) {
 			return ws
 		}
+	}
+
+	if strings.TrimSpace(jam.WorktreeID) != "" || strings.TrimSpace(jam.ReviewTargetWorktreeID) != "" {
+		if m.validateIsolatedWorktreeReady(jam) != nil {
+			return ""
+		}
+		wtID := firstNonEmptyString(jam.WorktreeID, jam.ReviewTargetWorktreeID)
+		wt, ok := m.store.GetWorktree(wtID)
+		if !ok || wt.Status != "active" || strings.TrimSpace(wt.PendingOp) != "" {
+			return ""
+		}
+		trimmed := strings.TrimSpace(wt.WtPath)
+		if trimmed == "" || store.IsRestrictedSystemDir(trimmed) {
+			return ""
+		}
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return ""
+		}
+		abs = filepath.Clean(abs)
+		if store.IsRestrictedSystemDir(abs) {
+			return ""
+		}
+		if info, err := os.Stat(abs); err == nil && info.IsDir() {
+			return abs
+		}
+		return ""
 	}
 
 	captainID := captainIDForJam(jam)
@@ -4827,19 +6958,12 @@ func seedSessionAppliedConfig(sess *jamSession, opts []acp.ConfigOption) {
 }
 
 func mergeConfigOptionMetadata(jam *store.Jam, opts []acp.ConfigOption) {
-	applyConfigOptionsToJamInternal(jam, opts, false)
-}
-
-func applyConfigOptionsToJam(jam *store.Jam, opts []acp.ConfigOption) {
-	applyConfigOptionsToJamInternal(jam, opts, true)
-}
-
-func applyConfigOptionsToJamInternal(jam *store.Jam, opts []acp.ConfigOption, overwriteValues bool) {
 	if jam == nil || len(opts) == 0 {
 		return
 	}
 
-	// Save full ConfigOptionSnapshot list so UI reads real ACP model & thought_level choices.
+	// Save full ConfigOptionSnapshot list so UI reads real ACP model & thought_level choices
+	// without clobbering user's chosen AcpMode/Model/ThoughtLevel.
 	snaps := make([]store.ConfigOptionSnapshot, 0, len(opts))
 	var family string
 	var thought string
@@ -4858,7 +6982,7 @@ func applyConfigOptionsToJamInternal(jam *store.Jam, opts []acp.ConfigOption, ov
 		}
 		if opt.ID == "model" && store.IsCustomModelID(jam.Model) {
 			curVal = store.FormatCustomModelID(jam.Model)
-		} else if !overwriteValues {
+		} else {
 			switch opt.ID {
 			case "mode":
 				if strings.TrimSpace(jam.AcpMode) != "" {
@@ -4885,15 +7009,15 @@ func applyConfigOptionsToJamInternal(jam *store.Jam, opts []acp.ConfigOption, ov
 
 		switch opt.ID {
 		case "mode":
-			if strings.TrimSpace(opt.CurrentValue) != "" && (overwriteValues || strings.TrimSpace(jam.AcpMode) == "") {
+			if strings.TrimSpace(opt.CurrentValue) != "" && strings.TrimSpace(jam.AcpMode) == "" {
 				jam.AcpMode = strings.TrimSpace(opt.CurrentValue)
 			}
 		case "model":
-			if !store.IsCustomModelID(jam.Model) && (overwriteValues || strings.TrimSpace(jam.Model) == "") {
+			if !store.IsCustomModelID(jam.Model) && strings.TrimSpace(jam.Model) == "" {
 				family = strings.TrimSpace(opt.CurrentValue)
 			}
 		case "thought_level":
-			if overwriteValues || strings.TrimSpace(jam.AcpThoughtLevel) == "" {
+			if strings.TrimSpace(jam.AcpThoughtLevel) == "" {
 				thought = normalizeThoughtLevel(opt.CurrentValue)
 			}
 		}
@@ -4942,6 +7066,99 @@ func applyConfigOptionsToJamInternal(jam *store.Jam, opts []acp.ConfigOption, ov
 			jam.Model = acp.JoinModelAndThought(family, effectiveThought)
 		}
 	}
+}
+
+func inferDefaultReasoning(modelID string) string {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	switch {
+	case strings.Contains(low, "orchestrator-neon"):
+		return "high"
+	case strings.Contains(low, "orchestrator"):
+		return "medium"
+	default:
+		_, tl := acp.SplitModelAndThought(modelID)
+		return mapThoughtToReasoning(tl)
+	}
+}
+
+// extractDiscoveredModelsFromSession parses authoritative `session/new.models.availableModels`
+// first so each model keeps its exact supported effort tiers (e.g. Carbon/Claude have 3 tiers,
+// Neon/Hydrogen have 4 tiers), and merges with existing catalog entries if `models` is absent
+// (such as on session/resume).
+func extractDiscoveredModelsFromSession(modelsRaw json.RawMessage, opts []acp.ConfigOption, existing []store.AntigravityModelInfo) []store.AntigravityModelInfo {
+	trimmed := bytes.TrimSpace(modelsRaw)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var state acp.SessionModelsState
+		if err := json.Unmarshal(trimmed, &state); err == nil && len(state.AvailableModels) > 0 {
+			out := make([]store.AntigravityModelInfo, 0, len(state.AvailableModels))
+			seen := make(map[string]bool, len(state.AvailableModels))
+			for _, am := range state.AvailableModels {
+				id := strings.TrimSpace(am.ModelID)
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				label := strings.TrimSpace(am.Name)
+				if label == "" {
+					label = id
+				}
+				out = append(out, store.AntigravityModelInfo{
+					ID:          id,
+					DisplayName: label,
+					Group:       inferModelGroup(id),
+					Reasoning:   inferDefaultReasoning(id),
+					Description: strings.TrimSpace(am.Description),
+				})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return mergeConfigOptionDiscovery(existing, opts)
+}
+
+// mergeConfigOptionDiscovery discovers brand-new model families from config_option_update
+// without stripping existing effort variants when thought_level is omitted (e.g. Orchestrator)
+// or scoped to a single active model.
+func mergeConfigOptionDiscovery(existing []store.AntigravityModelInfo, opts []acp.ConfigOption) []store.AntigravityModelInfo {
+	extracted := extractDiscoveredModels(opts)
+	if len(extracted) == 0 {
+		return nil
+	}
+	if len(existing) == 0 {
+		return extracted
+	}
+
+	knownFamilies := make(map[string]bool, len(existing))
+	knownIDs := make(map[string]bool, len(existing))
+	for _, m := range existing {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		knownIDs[id] = true
+		fam, _ := acp.SplitModelAndThought(id)
+		if fam != "" {
+			knownFamilies[fam] = true
+		}
+	}
+
+	var additions []store.AntigravityModelInfo
+	for _, cand := range extracted {
+		fam, _ := acp.SplitModelAndThought(cand.ID)
+		if knownIDs[cand.ID] || (fam != "" && knownFamilies[fam]) {
+			continue
+		}
+		additions = append(additions, cand)
+	}
+	if len(additions) == 0 {
+		return nil
+	}
+	merged := make([]store.AntigravityModelInfo, 0, len(existing)+len(additions))
+	merged = append(merged, existing...)
+	merged = append(merged, additions...)
+	return merged
 }
 
 func extractDiscoveredModels(opts []acp.ConfigOption) []store.AntigravityModelInfo {
@@ -5260,6 +7477,49 @@ func extractToolOutput(rawOutput, content json.RawMessage) string {
 	return ""
 }
 
+func extractToolTargetsAndCwd(rawInput any, locs []acp.ToolLocation, diffs []acp.ToolCallContent) ([]string, string) {
+	seen := make(map[string]bool)
+	var targets []string
+	addTarget := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || seen[trimmed] {
+			return
+		}
+		seen[trimmed] = true
+		targets = append(targets, trimmed)
+	}
+	var toolCwd string
+	if m, ok := rawInput.(map[string]any); ok {
+		for _, k := range []string{"cwd", "Cwd", "workdir", "workingDirectory", "working_dir", "directory"} {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				toolCwd = strings.TrimSpace(v)
+				break
+			}
+		}
+		for _, k := range []string{"path", "filePath", "file_path", "TargetFile", "targetFile", "target_path", "file", "dest", "destination", "old_path", "new_path"} {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				addTarget(v)
+			}
+		}
+		for _, ak := range []string{"paths", "files"} {
+			if arr, ok := m[ak].([]any); ok {
+				for _, item := range arr {
+					if v, ok := item.(string); ok {
+						addTarget(v)
+					}
+				}
+			}
+		}
+	}
+	for _, loc := range locs {
+		addTarget(loc.Path)
+	}
+	for _, d := range diffs {
+		addTarget(d.Path)
+	}
+	return targets, toolCwd
+}
+
 func extractCommandAndPath(rawInput any) (string, string) {
 	m, ok := rawInput.(map[string]any)
 	if !ok {
@@ -5272,7 +7532,7 @@ func extractCommandAndPath(rawInput any) (string, string) {
 			break
 		}
 	}
-	for _, k := range []string{"path", "filePath", "TargetFile", "file", "cwd"} {
+	for _, k := range []string{"path", "filePath", "file_path", "TargetFile", "targetFile", "target_path", "file", "cwd", "workdir"} {
 		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
 			pathStr = strings.TrimSpace(v)
 			break
@@ -5329,6 +7589,62 @@ func compactSummary(text string, maxRunes int) string {
 	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
 }
 
+func friendlyPermissionToolLabel(toolName string) string {
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	switch {
+	case low == "run_command" || low == "bash" || low == "shell" || low == "execute" || low == "execute_command":
+		return "执行终端命令"
+	case low == "command_status" || low == "send_command_input":
+		return "向终端进程发送输入"
+	case low == "edit_file" || low == "edit" || low == "write_file" || low == "write" || low == "write_to_file" ||
+		low == "replace_file_content" || low == "multi_replace_file_content" || low == "apply_patch" || low == "create_file":
+		return "修改工作区文件"
+	case low == "delete_file" || low == "remove_file":
+		return "删除工作区文件"
+	case low == "read_file" || low == "read" || low == "view_file" || low == "grep_search" || low == "find_by_name" || low == "list_dir":
+		return "读取或检索文件"
+	case strings.HasPrefix(low, "mcp_") || strings.HasPrefix(low, "mcp__"):
+		return "调用扩展工具 " + toolName
+	case toolName == "":
+		return "执行工具操作"
+	default:
+		return toolName
+	}
+}
+
+func buildPermissionDescription(tc acp.PermissionToolCall, toolName, commandStr, pathStr string, locs []store.AskLocation) string {
+	rawText := strings.TrimSpace(tc.ExtractText())
+	if rawText != "" && !strings.HasPrefix(strings.ToLower(rawText), "antigravity acp ") {
+		return rawText
+	}
+	target := strings.TrimSpace(pathStr)
+	if target == "" && len(locs) > 0 {
+		target = strings.TrimSpace(locs[0].Path)
+	}
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	switch {
+	case isShellToolNameOrKind(low, strings.ToLower(strings.TrimSpace(tc.Kind))):
+		return "请求在工作区执行终端命令，请确认命令内容与影响范围后放行。"
+	case isFileEditToolCall(tc):
+		if target != "" {
+			return fmt.Sprintf("请求写入或修改文件：%s", target)
+		}
+		return "请求写入或修改工作区文件，请确认变更内容后放行。"
+	case low == "delete_file" || low == "remove_file" || strings.EqualFold(strings.TrimSpace(tc.Kind), "delete"):
+		if target != "" {
+			return fmt.Sprintf("请求删除文件：%s", target)
+		}
+		return "请求删除工作区文件，删除后可能无法撤销，请仔细确认。"
+	case strings.HasPrefix(low, "mcp_") || strings.HasPrefix(low, "mcp__"):
+		return fmt.Sprintf("请求调用外部工具 %s，请确认是否允许继续。", toolName)
+	default:
+		if target != "" {
+			return fmt.Sprintf("请求确认%s：%s", friendlyPermissionToolLabel(toolName), target)
+		}
+		return fmt.Sprintf("请求确认%s，请确认是否允许继续。", friendlyPermissionToolLabel(toolName))
+	}
+}
+
 func buildPermissionTitle(toolName, rawTitle string, rawInput any) string {
 	if m, ok := rawInput.(map[string]any); ok {
 		for _, k := range []string{"toolSummary", "summary", "description"} {
@@ -5342,7 +7658,7 @@ func buildPermissionTitle(toolName, rawTitle string, rawInput any) string {
 	if cleaned := compactSummary(rawTitle, 80); cleaned != "" {
 		return cleaned
 	}
-	return fmt.Sprintf("请求执行权限：%s", toolName)
+	return fmt.Sprintf("请求确认：%s", friendlyPermissionToolLabel(toolName))
 }
 
 func nowISO() string {

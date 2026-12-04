@@ -1,21 +1,15 @@
 import { useCallback, useSyncExternalStore } from 'react';
-import {
-  App,
-  applyDocumentTheme as applyHostDocumentTheme,
-  applyHostStyleVariables,
-  type McpUiHostContext,
-} from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
+import type { App, McpUiHostContext } from '@modelcontextprotocol/ext-apps';
+import { loadWindowTabs } from './components/chrome/WindowTabBar';
+import { copyTextSafe } from './utils/dom';
 import type {
   AcpThoughtLevel,
   AppSettings,
   AskAnswer,
   AskId,
   CaptainId,
-  CaptainMeta,
   CaptainTask,
   ClientFrame,
-  CrewDefaultsConfig,
   DeltaStepPayload,
   DirtyStatus,
   DriveChangedInfo,
@@ -41,7 +35,6 @@ import type {
   StateSnapshot,
   TaskId,
   ThemePreference,
-  WorkflowPolicy,
   WorktreeDiff,
   WorktreeId,
   WorktreeReviewKind,
@@ -107,7 +100,9 @@ export interface BridgeStoreState {
 type Listener = () => void;
 type ShortcutListener = (event: NativeShortcutEvent) => void;
 type FileDropListener = (event: NativeFileDropEvent) => void;
-type FileDropInterceptor = (event: NativeFileDropEvent) => string[] | null | void;
+type FileDropInterceptor = (
+  event: NativeFileDropEvent,
+) => string[] | null | void | Promise<string[] | null | void>;
 type DriveChangedListener = (info: DriveChangedInfo) => void;
 
 const EMPTY_EVENTS: EventRecord[] = [];
@@ -154,6 +149,29 @@ export function resolveThemePreference(pref: ThemePreference): 'light' | 'dark' 
   return prefersDark ? 'dark' : 'light';
 }
 
+type ExtAppsModule = typeof import('@modelcontextprotocol/ext-apps');
+let extAppsModule: ExtAppsModule | null = null;
+let extAppsModulePromise: Promise<ExtAppsModule> | null = null;
+
+function loadExtAppsModule(): Promise<ExtAppsModule> {
+  if (extAppsModule) return Promise.resolve(extAppsModule);
+  if (!extAppsModulePromise) {
+    extAppsModulePromise = import('@modelcontextprotocol/ext-apps').then((mod) => {
+      extAppsModule = mod;
+      return mod;
+    });
+  }
+  return extAppsModulePromise;
+}
+
+let zodModulePromise: Promise<typeof import('zod')> | null = null;
+function loadZodModule(): Promise<typeof import('zod')> {
+  if (!zodModulePromise) {
+    zodModulePromise = import('zod');
+  }
+  return zodModulePromise;
+}
+
 export function applyDocumentTheme(pref: ThemePreference): 'light' | 'dark' {
   const resolved = resolveThemePreference(pref);
   if (typeof document !== 'undefined') {
@@ -161,7 +179,7 @@ export function applyDocumentTheme(pref: ThemePreference): 'light' | 'dark' {
     document.documentElement.style.colorScheme = resolved;
   }
   try {
-    applyHostDocumentTheme(resolved);
+    extAppsModule?.applyDocumentTheme(resolved);
   } catch {
     // Ignore when running outside an MCP ext-apps host
   }
@@ -274,8 +292,71 @@ function mergeEventLists(
   if (incoming.length === 0) return base;
   const cap = Math.max(maxEvents, MAX_EVENTS_PER_JAM);
   if (base.length === 0) {
-    return [...incoming].sort((a, b) => a.seq - b.seq).slice(-cap);
+    let sorted = true;
+    for (let i = 1; i < incoming.length; i++) {
+      if (incoming[i].seq <= incoming[i - 1].seq) {
+        sorted = false;
+        break;
+      }
+    }
+    if (sorted) {
+      return incoming.length > cap ? incoming.slice(-cap) : [...incoming];
+    }
+    const dedup = new Map<number, EventRecord>();
+    for (const ev of incoming) dedup.set(ev.seq, ev);
+    return Array.from(dedup.values())
+      .sort((a, b) => a.seq - b.seq)
+      .slice(-cap);
   }
+
+  // O(1) / linear fast path: strictly ascending tail append (live events)
+  const baseLastSeq = base[base.length - 1].seq;
+  if (incoming.length === 1) {
+    const ev = incoming[0];
+    if (ev.seq > baseLastSeq) {
+      return base.length >= cap ? [...base.slice(base.length - cap + 1), ev] : [...base, ev];
+    }
+  } else {
+    let strictlyAfter = incoming[0].seq > baseLastSeq;
+    if (strictlyAfter) {
+      for (let i = 1; i < incoming.length; i++) {
+        if (incoming[i].seq <= incoming[i - 1].seq) {
+          strictlyAfter = false;
+          break;
+        }
+      }
+    }
+    if (strictlyAfter) {
+      if (base.length + incoming.length <= cap) {
+        return [...base, ...incoming];
+      }
+      const keepFromBase = Math.max(0, cap - incoming.length);
+      const trimmedBase = keepFromBase > 0 ? base.slice(base.length - keepFromBase) : [];
+      return incoming.length >= cap
+        ? incoming.slice(incoming.length - cap)
+        : [...trimmedBase, ...incoming];
+    }
+  }
+
+  // Linear fast path: strictly ascending prepend before base[0].seq (loadOlderEvents)
+  const baseFirstSeq = base[0].seq;
+  let strictlyBefore = incoming[incoming.length - 1].seq < baseFirstSeq;
+  if (strictlyBefore) {
+    for (let i = 1; i < incoming.length; i++) {
+      if (incoming[i].seq <= incoming[i - 1].seq) {
+        strictlyBefore = false;
+        break;
+      }
+    }
+  }
+  if (strictlyBefore) {
+    if (incoming.length + base.length <= cap) {
+      return [...incoming, ...base];
+    }
+    const combined = [...incoming, ...base];
+    return combined.slice(combined.length - cap);
+  }
+
   const map = new Map<number, EventRecord>();
   for (const ev of base) map.set(ev.seq, ev);
   for (const ev of incoming) map.set(ev.seq, ev);
@@ -305,32 +386,6 @@ function sameStepIdentity(a: DeltaStepPayload, b: DeltaStepPayload): boolean {
   return a.stepIndex === b.stepIndex;
 }
 
-function copyTextWithFallback(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard
-      .writeText(text)
-      .then(() => true)
-      .catch(() => fallbackExecCommandCopy(text));
-  }
-  return Promise.resolve(fallbackExecCommandCopy(text));
-}
-
-function fallbackExecCommandCopy(text: string): boolean {
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 function unwrapToolRpcObject<M extends RpcMethod>(
   obj: Record<string, unknown>,
 ): RpcResult<M> {
@@ -350,13 +405,84 @@ function unwrapToolRpcObject<M extends RpcMethod>(
   return obj as unknown as RpcResult<M>;
 }
 
+function resolveInitialPrefetchJamId(snap: StateSnapshot): JamId | null {
+  const jamsById = new Map<JamId, (typeof snap.jams)[number]>();
+  for (const j of snap.jams ?? []) {
+    jamsById.set(j.id, j);
+  }
+  const captainsById = new Map<CaptainId, (typeof snap.captains)[number]>();
+  for (const c of snap.captains ?? []) {
+    captainsById.set(c.jamId, c);
+  }
+
+  const { tabs, activeTabId } = loadWindowTabs();
+  const activeTab =
+    (activeTabId ? tabs.find((t) => t.id === activeTabId) : tabs[0]) ?? null;
+  if (activeTab) {
+    const candidates = [activeTab, ...tabs];
+    for (const candidate of candidates) {
+      if (candidate.target.kind === 'captain') {
+        const cid = candidate.target.captainId;
+        if (captainsById.has(cid) && jamsById.has(cid)) {
+          return cid;
+        }
+      } else if (candidate.target.kind === 'session') {
+        const sJam = jamsById.get(candidate.target.sessionId);
+        if (sJam && sJam.role === 'session' && sJam.status !== 'archived' && !sJam.settledAt) {
+          return sJam.id;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+
+  const liveCaptain =
+    (snap.captains ?? []).find((c) => {
+      const j = jamsById.get(c.jamId);
+      return j && j.status !== 'archived' && !j.settledAt;
+    }) ?? snap.captains?.[0];
+  if (liveCaptain && jamsById.has(liveCaptain.jamId)) {
+    return liveCaptain.jamId;
+  }
+
+  const fallbackCapJam = (snap.jams ?? []).find(
+    (j) => j.role === 'captain' && j.status !== 'archived' && !j.settledAt,
+  );
+  if (fallbackCapJam) {
+    return fallbackCapJam.id;
+  }
+
+  let newestSession: (typeof snap.jams)[number] | null = null;
+  let newestUpdated = -Infinity;
+  for (const j of snap.jams ?? []) {
+    if (j.role === 'session' && j.status !== 'archived' && !j.settledAt) {
+      const ts = Date.parse(j.updatedAt) || 0;
+      if (ts > newestUpdated) {
+        newestUpdated = ts;
+        newestSession = j;
+      }
+    }
+  }
+  return newestSession ? newestSession.id : null;
+}
+
+const SKILLS_CACHE_TTL_MS = 30_000;
+
 class CaptainBridge {
-  private app: App;
+  private app: App | null = null;
+  private appInitPromise: Promise<App> | null = null;
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private fallbackPollTimer: number | null = null;
   private resyncTimer: number | null = null;
+  private remoteStatusDelayTimer: number | null = null;
   private resyncInFlight = false;
+  private resyncPending = false;
+  private resyncGen = 0;
+  private activeResyncGen = -1;
+  private resyncPendingEvents: EventRecord[] = [];
+  private snapshotReqGen = 0;
   private reconnectAttempt = 0;
   private rpcCounter = 0;
   private streamItemSeq = 0;
@@ -370,14 +496,25 @@ class CaptainBridge {
   >();
   private eventsHasMoreMap = new Map<JamId, boolean>();
   private hydratedEventJams = new Set<JamId>();
+  private loadingEventJams = new Map<JamId, Promise<void>>();
+  private skillsCache = new Map<
+    string,
+    { skills: SkillCatalogItem[]; pstack: PstackStatus; cachedAt: number }
+  >();
+  private skillsInFlight = new Map<
+    string,
+    Promise<{ skills: SkillCatalogItem[]; pstack: PstackStatus }>
+  >();
+  private skillsCacheGen = new Map<string, number>();
   private listeners = new Set<Listener>();
   private deltaListeners = new Map<JamId, Set<Listener>>();
   private eventListeners = new Map<JamId, Set<Listener>>();
   private dirtyDeltaJamIds = new Set<JamId>();
   private deltaFlushHandle: number | null = null;
-  private deltaFlushKind: 'raf' | 'timeout' | null = null;
   private shortcutListeners = new Set<ShortcutListener>();
   private fileDropListeners = new Set<FileDropListener>();
+  private jamFileDropListeners = new Map<JamId, Set<(paths: string[]) => void>>();
+  private pendingFileDropsByJam = new Map<JamId, string[]>();
   private fileDropInterceptor: FileDropInterceptor | null = null;
   private driveChangedListeners = new Set<DriveChangedListener>();
   private nativeEventsBound = false;
@@ -405,12 +542,21 @@ class CaptainBridge {
     remoteStatus: null,
   };
 
-  constructor() {
-    this.app = new App(
-      { name: 'Captain', version: '0.3.0' },
-      {},
-      { autoResize: false },
-    );
+  private async ensureMcpApp(): Promise<App> {
+    if (this.app) return this.app;
+    if (!this.appInitPromise) {
+      this.appInitPromise = loadExtAppsModule().then(({ App }) => {
+        if (!this.app) {
+          this.app = new App(
+            { name: 'Captain', version: '0.3.0' },
+            {},
+            { autoResize: false },
+          );
+        }
+        return this.app;
+      });
+    }
+    return this.appInitPromise;
   }
 
   public getState(): BridgeStoreState {
@@ -428,8 +574,36 @@ class CaptainBridge {
     return this.hydratedEventJams.has(jamId);
   }
 
+  public ensureJamEventsLoaded(jamId: JamId): Promise<void> {
+    const trimmed = (jamId ?? '').trim();
+    if (!trimmed || this.disposed || !this.state.snapshot) {
+      return Promise.resolve();
+    }
+    if (this.hydratedEventJams.has(trimmed)) {
+      return Promise.resolve();
+    }
+    const inFlight = this.loadingEventJams.get(trimmed);
+    if (inFlight) {
+      return inFlight;
+    }
+    const promise = this.loadEvents(trimmed, { limit: 300 })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.loadingEventJams.get(trimmed) === promise) {
+          this.loadingEventJams.delete(trimmed);
+        }
+      });
+    this.loadingEventJams.set(trimmed, promise);
+    return promise;
+  }
+
   public getJamDelta(jamId: JamId | null | undefined): StreamDelta | undefined {
     return jamId ? this.state.deltas[jamId] : undefined;
+  }
+
+  public hasJamDelta(jamId: JamId | null | undefined): boolean {
+    return Boolean(jamId && this.state.deltas[jamId]);
   }
 
   public subscribeDelta(jamId: JamId, listener: Listener): () => void {
@@ -449,10 +623,27 @@ class CaptainBridge {
     };
   }
 
+  public subscribeHasDelta(jamId: JamId, listener: Listener): () => void {
+    let prev = this.hasJamDelta(jamId);
+    return this.subscribeDelta(jamId, () => {
+      const next = this.hasJamDelta(jamId);
+      if (next !== prev) {
+        prev = next;
+        listener();
+      }
+    });
+  }
+
   public getJamEvents(jamId: JamId | null | undefined): EventRecord[] {
     if (!jamId) return EMPTY_EVENTS;
     const list = this.state.snapshot?.eventsByJam[jamId];
     return list && list.length > 0 ? list : EMPTY_EVENTS;
+  }
+
+  public getJamLatestEventSeq(jamId: JamId | null | undefined): number {
+    if (!jamId) return 0;
+    const list = this.state.snapshot?.eventsByJam[jamId];
+    return list && list.length > 0 ? list[list.length - 1].seq : 0;
   }
 
   public subscribeEvents(jamId: JamId, listener: Listener): () => void {
@@ -462,6 +653,9 @@ class CaptainBridge {
       this.eventListeners.set(jamId, set);
     }
     set.add(listener);
+    if (this.state.snapshot && !this.hydratedEventJams.has(jamId)) {
+      void this.ensureJamEventsLoaded(jamId);
+    }
     return () => {
       const cur = this.eventListeners.get(jamId);
       if (!cur) return;
@@ -470,6 +664,17 @@ class CaptainBridge {
         this.eventListeners.delete(jamId);
       }
     };
+  }
+
+  public subscribeLatestEventSeq(jamId: JamId, listener: Listener): () => void {
+    let prev = this.getJamLatestEventSeq(jamId);
+    return this.subscribeEvents(jamId, () => {
+      const next = this.getJamLatestEventSeq(jamId);
+      if (next !== prev) {
+        prev = next;
+        listener();
+      }
+    });
   }
 
   private notifyEventListeners(jamIds: Iterable<JamId>): void {
@@ -494,12 +699,10 @@ class CaptainBridge {
       (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
       typeof window.requestAnimationFrame !== 'function';
     if (useTimeout) {
-      this.deltaFlushKind = 'timeout';
       this.deltaFlushHandle = window.setTimeout(() => {
         this.flushDirtyDeltas();
       }, 16);
     } else {
-      this.deltaFlushKind = 'raf';
       this.deltaFlushHandle = window.requestAnimationFrame(() => {
         this.flushDirtyDeltas();
       });
@@ -508,7 +711,6 @@ class CaptainBridge {
 
   private flushDirtyDeltas(): void {
     this.deltaFlushHandle = null;
-    this.deltaFlushKind = null;
     if (this.dirtyDeltaJamIds.size === 0) return;
     const ids = Array.from(this.dirtyDeltaJamIds);
     this.dirtyDeltaJamIds.clear();
@@ -555,6 +757,55 @@ class CaptainBridge {
     return () => {
       if (this.fileDropInterceptor === cb) {
         this.fileDropInterceptor = null;
+      }
+    };
+  }
+
+  public enqueueDroppedFilesForJam(jamId: JamId, paths: string[]): void {
+    const trimmedId = (jamId ?? '').trim();
+    const cleanPaths = paths.map((p) => p.trim()).filter(Boolean);
+    if (!trimmedId || cleanPaths.length === 0) return;
+    const listeners = this.jamFileDropListeners.get(trimmedId);
+    if (listeners && listeners.size > 0) {
+      for (const cb of listeners) {
+        cb(cleanPaths);
+      }
+      return;
+    }
+    const existing = this.pendingFileDropsByJam.get(trimmedId) ?? [];
+    const merged = [...existing];
+    for (const p of cleanPaths) {
+      if (!merged.includes(p)) {
+        merged.push(p);
+      }
+    }
+    this.pendingFileDropsByJam.set(trimmedId, merged);
+  }
+
+  public consumePendingDroppedFiles(jamId: JamId): string[] {
+    const trimmedId = (jamId ?? '').trim();
+    if (!trimmedId) return [];
+    const queued = this.pendingFileDropsByJam.get(trimmedId);
+    if (!queued || queued.length === 0) return [];
+    this.pendingFileDropsByJam.delete(trimmedId);
+    return queued;
+  }
+
+  public onJamFileDrop(jamId: JamId, cb: (paths: string[]) => void): () => void {
+    this.ensureNativeEventListeners();
+    const trimmedId = (jamId ?? '').trim();
+    let set = this.jamFileDropListeners.get(trimmedId);
+    if (!set) {
+      set = new Set();
+      this.jamFileDropListeners.set(trimmedId, set);
+    }
+    set.add(cb);
+    return () => {
+      const cur = this.jamFileDropListeners.get(trimmedId);
+      if (!cur) return;
+      cur.delete(cb);
+      if (cur.size === 0) {
+        this.jamFileDropListeners.delete(trimmedId);
       }
     };
   }
@@ -606,7 +857,7 @@ class CaptainBridge {
     }
   };
 
-  private handleNativeFileDrop = (ev: Event): void => {
+  private handleNativeFileDrop = async (ev: Event): Promise<void> => {
     const detail = (ev as CustomEvent<Partial<NativeFileDropEvent>>).detail;
     if (!detail || !Array.isArray(detail.paths) || detail.paths.length === 0) return;
     const paths = detail.paths.filter((p): p is string => typeof p === 'string' && p.length > 0);
@@ -619,7 +870,7 @@ class CaptainBridge {
 
     let remainingPaths = paths;
     if (this.fileDropInterceptor) {
-      const intercepted = this.fileDropInterceptor(payload);
+      const intercepted = await this.fileDropInterceptor(payload);
       if (Array.isArray(intercepted)) {
         remainingPaths = intercepted;
       }
@@ -671,8 +922,8 @@ class CaptainBridge {
       this.mcpHostThemeLocked = true;
       this.applyEffectiveTheme(ctx.theme);
     }
-    if (ctx.styles?.variables) {
-      applyHostStyleVariables(ctx.styles.variables);
+    if (ctx.styles?.variables && extAppsModule) {
+      extAppsModule.applyHostStyleVariables(ctx.styles.variables);
     }
   }
 
@@ -706,54 +957,57 @@ class CaptainBridge {
       return;
     }
 
-    // Register all MCP Apps handlers BEFORE calling app.connect()
-    this.app.ontoolinput = () => {
-      if (!this.state.endpoint) {
-        this.setState({ status: 'waiting_tool_result' });
-      }
-    };
-
-    this.app.ontoolresult = (result) => {
-      const endpoint = extractEndpointFromToolResult(
-        result as {
-          structuredContent?: Record<string, unknown>;
-          content?: Array<{ type?: string; text?: string }>;
-        },
-      );
-      if (endpoint) {
-        const changed =
-          !this.state.endpoint ||
-          this.state.endpoint.port !== endpoint.port ||
-          this.state.endpoint.token !== endpoint.token;
-        this.setState({
-          endpoint,
-          errorMessage: null,
-          status: changed ? 'connecting' : this.state.status,
-        });
-        if (changed) {
-          this.connectWebSocket(endpoint);
-        }
-      } else if (!this.state.snapshot) {
-        void this.bootstrapViaServerTool();
-      }
-    };
-
-    this.app.ontoolcancelled = (params) => {
-      this.setState({
-        status: 'error',
-        errorMessage: params.reason ? `工具调用已取消：${params.reason}` : '工具调用已取消',
-      });
-    };
-
-    this.app.onhostcontextchanged = (ctx) => {
-      this.applyHostContext(ctx);
-    };
-
     try {
-      await this.app.connect();
-      const ctx = this.app.getHostContext();
+      const app = await this.ensureMcpApp();
+      if (this.disposed) return;
+
+      // Register all MCP Apps handlers BEFORE calling app.connect()
+      app.ontoolinput = () => {
+        if (!this.state.endpoint) {
+          this.setState({ status: 'waiting_tool_result' });
+        }
+      };
+
+      app.ontoolresult = (result) => {
+        const endpoint = extractEndpointFromToolResult(
+          result as {
+            structuredContent?: Record<string, unknown>;
+            content?: Array<{ type?: string; text?: string }>;
+          },
+        );
+        if (endpoint) {
+          const changed =
+            !this.state.endpoint ||
+            this.state.endpoint.port !== endpoint.port ||
+            this.state.endpoint.token !== endpoint.token;
+          this.setState({
+            endpoint,
+            errorMessage: null,
+            status: changed ? 'connecting' : this.state.status,
+          });
+          if (changed) {
+            this.connectWebSocket(endpoint);
+          }
+        } else if (!this.state.snapshot) {
+          void this.bootstrapViaServerTool();
+        }
+      };
+
+      app.ontoolcancelled = (params) => {
+        this.setState({
+          status: 'error',
+          errorMessage: params.reason ? `工具调用已取消：${params.reason}` : '工具调用已取消',
+        });
+      };
+
+      app.onhostcontextchanged = (ctx) => {
+        this.applyHostContext(ctx);
+      };
+
+      await app.connect();
+      const ctx = app.getHostContext();
       this.applyHostContext(ctx);
-      const caps = this.app.getHostCapabilities();
+      const caps = app.getHostCapabilities();
       this.setState({
         canSendMessage: Boolean(caps?.message),
         canOpenLinks: Boolean(caps?.openLinks),
@@ -802,8 +1056,12 @@ class CaptainBridge {
   }
 
   public async refreshSnapshot(): Promise<boolean> {
+    const reqGen = ++this.snapshotReqGen;
     try {
       const snapshot = await this.rpc('state.snapshot', {});
+      if (this.disposed || reqGen !== this.snapshotReqGen) {
+        return false;
+      }
       this.applySnapshot(snapshot);
       if (this.state.status === 'error' && !this.state.endpoint) {
         this.setState({ status: 'fallback_only', errorMessage: null });
@@ -822,8 +1080,12 @@ class CaptainBridge {
   }
 
   private async bootstrapViaServerTool(): Promise<void> {
+    const reqGen = ++this.snapshotReqGen;
     try {
       const snapshot = await this.callToolRpc('state.snapshot', {});
+      if (this.disposed || reqGen !== this.snapshotReqGen) {
+        return;
+      }
       this.applySnapshot(snapshot);
       this.setState({
         status: 'fallback_only',
@@ -948,25 +1210,95 @@ class CaptainBridge {
   }
 
   private applySnapshot(incoming: StateSnapshot): void {
-    if (this.resyncTimer !== null) {
-      window.clearTimeout(this.resyncTimer);
-      this.resyncTimer = null;
+    if (!incoming.eventsOmitted) {
+      this.resyncGen++;
+      if (this.resyncTimer !== null) {
+        window.clearTimeout(this.resyncTimer);
+        this.resyncTimer = null;
+      }
     }
 
     const prevSnap = this.state.snapshot;
     const incomingJamIds = new Set((incoming.jams ?? []).map((j) => j.id));
     const incomingEvents = incoming.eventsByJam ?? {};
     const mergedEventsByJam: Record<JamId, EventRecord[]> = {};
+    let hasMoreChanged = false;
+    const setHasMore = (jamId: JamId, value: boolean): void => {
+      if (this.eventsHasMoreMap.get(jamId) !== value) {
+        this.eventsHasMoreMap.set(jamId, value);
+        hasMoreChanged = true;
+      }
+    };
 
     if (!incoming.eventsOmitted) {
+      const prevHydratedJams = new Set(this.hydratedEventJams);
       this.hydratedEventJams.clear();
       const eventCap =
         incoming.eventsLimit && incoming.eventsLimit > 0 ? incoming.eventsLimit : 300;
-      for (const [jamId, evList] of Object.entries(incomingEvents)) {
-        const list = evList ?? [];
-        mergedEventsByJam[jamId] = mergeEventLists([], list);
-        if (list.length < eventCap) {
-          this.hydratedEventJams.add(jamId);
+      const jamIdsToProcess = new Set<JamId>([
+        ...incomingJamIds,
+        ...(Object.keys(incomingEvents) as JamId[]),
+      ]);
+      for (const jamId of jamIdsToProcess) {
+        const incomingList = mergeEventLists(
+          [],
+          incomingEvents[jamId] ?? [],
+          Math.max(MAX_EVENTS_PER_JAM, (incomingEvents[jamId] ?? []).length),
+        );
+        const prevEvents = prevSnap?.eventsByJam?.[jamId] ?? [];
+        const newerLive = prevEvents.filter((e) => e.seq > incoming.latestSeq);
+
+        if (incomingList.length < eventCap) {
+          // Non-truncated snapshot tail contains the complete history up to incoming.latestSeq.
+          const merged = mergeEventLists(
+            incomingList,
+            newerLive,
+            MAX_PAGINATED_EVENTS_PER_JAM,
+          );
+          mergedEventsByJam[jamId] = merged;
+          if (merged.length < MAX_PAGINATED_EVENTS_PER_JAM) {
+            this.hydratedEventJams.add(jamId);
+            setHasMore(jamId, false);
+          } else {
+            setHasMore(jamId, true);
+          }
+          continue;
+        }
+
+        // Truncated snapshot tail: preserve prior cached events ONLY when they overlap with incomingList
+        // so we never create an unreachable middle gap [prevMaxSeq+1 .. minIncomingSeq-1].
+        const minIncomingSeq = incomingList[0].seq;
+        const prevHistorical = prevEvents.filter((e) => e.seq <= incoming.latestSeq);
+        const prevMaxSeq =
+          prevHistorical.length > 0 ? prevHistorical[prevHistorical.length - 1].seq : 0;
+        const overlaps = prevHistorical.length > 0 && prevMaxSeq >= minIncomingSeq;
+
+        const maxCap = Math.min(
+          MAX_PAGINATED_EVENTS_PER_JAM,
+          Math.max(MAX_EVENTS_PER_JAM, prevEvents.length + incomingList.length),
+        );
+
+        if (overlaps) {
+          const allUniqueSeqs = new Set<number>();
+          for (const e of prevHistorical) allUniqueSeqs.add(e.seq);
+          for (const e of incomingList) allUniqueSeqs.add(e.seq);
+          for (const e of newerLive) allUniqueSeqs.add(e.seq);
+          const trimmed = allUniqueSeqs.size > maxCap;
+          mergedEventsByJam[jamId] = mergeEventLists(
+            prevHistorical,
+            [...incomingList, ...newerLive],
+            maxCap,
+          );
+          if (!trimmed && prevHydratedJams.has(jamId) && this.eventsHasMoreMap.get(jamId) !== true) {
+            this.hydratedEventJams.add(jamId);
+            setHasMore(jamId, false);
+          } else {
+            setHasMore(jamId, true);
+          }
+        } else {
+          // Disconnected prefix discarded; keep continuous suffix [minIncomingSeq .. latest] with hasMore=true.
+          mergedEventsByJam[jamId] = mergeEventLists(incomingList, newerLive, maxCap);
+          setHasMore(jamId, true);
         }
       }
     } else {
@@ -975,22 +1307,15 @@ class CaptainBridge {
           this.hydratedEventJams.delete(jamId);
         }
       }
-    }
-
-    if (prevSnap) {
-      for (const [jamId, prevEvents] of Object.entries(prevSnap.eventsByJam ?? {})) {
-        if (!incomingJamIds.has(jamId) || prevEvents.length === 0) continue;
-        const base = mergedEventsByJam[jamId] ?? [];
-        const maxCap = Math.min(
-          MAX_PAGINATED_EVENTS_PER_JAM,
-          Math.max(MAX_EVENTS_PER_JAM, prevEvents.length + base.length),
-        );
-        mergedEventsByJam[jamId] = mergeEventLists(prevEvents, base, maxCap);
+      if (prevSnap) {
+        for (const [jamId, prevEvents] of Object.entries(prevSnap.eventsByJam ?? {})) {
+          if (!incomingJamIds.has(jamId) || prevEvents.length === 0) continue;
+          mergedEventsByJam[jamId] = prevEvents;
+        }
       }
     }
 
     // Prune eventsHasMore entries for removed jams
-    let hasMoreChanged = false;
     for (const jamId of Array.from(this.eventsHasMoreMap.keys())) {
       if (!incomingJamIds.has(jamId)) {
         this.eventsHasMoreMap.delete(jamId);
@@ -1001,9 +1326,24 @@ class CaptainBridge {
       ? Object.fromEntries(this.eventsHasMoreMap.entries())
       : this.state.eventsHasMore;
 
+    if (!incoming.eventsOmitted && prevSnap) {
+      this.invalidateSkillsCache();
+    }
+
+    const canAdoptOmittedWatermark =
+      Boolean(incoming.eventsOmitted) &&
+      !prevSnap &&
+      !this.resyncInFlight &&
+      this.resyncPendingEvents.length === 0;
+    const prevLatestSeq = Math.max(prevSnap?.latestSeq ?? 0, this.state.latestSeq);
+    const nextLatestSeq =
+      !incoming.eventsOmitted || canAdoptOmittedWatermark
+        ? Math.max(prevLatestSeq, incoming.latestSeq ?? 0)
+        : prevLatestSeq;
+
     const nextSnap: StateSnapshot = {
       schemaVersion: incoming.schemaVersion ?? 3,
-      latestSeq: incoming.latestSeq ?? 0,
+      latestSeq: nextLatestSeq,
       captains: incoming.captains ?? [],
       jams: incoming.jams ?? [],
       cards: incoming.cards ?? [],
@@ -1021,7 +1361,9 @@ class CaptainBridge {
     const nextDeltas = { ...this.state.deltas };
     const clearedDeltaIds: JamId[] = [];
     const activeIds = new Set(
-      nextSnap.jams.filter((j) => j.status === 'working').map((j) => j.id),
+      nextSnap.jams
+        .filter((j) => j.status === 'working' || j.status === 'waiting')
+        .map((j) => j.id),
     );
     for (const jamId of Object.keys(nextDeltas)) {
       if (!activeIds.has(jamId)) {
@@ -1033,9 +1375,24 @@ class CaptainBridge {
     this.setState({
       snapshot: nextSnap,
       deltas: nextDeltas,
-      latestSeq: Math.max(this.state.latestSeq, nextSnap.latestSeq),
+      latestSeq: nextLatestSeq,
       eventsHasMore: nextEventsHasMore,
     });
+    if (incoming.eventsOmitted) {
+      if (this.eventListeners.size > 0) {
+        for (const jamId of this.eventListeners.keys()) {
+          if (!this.hydratedEventJams.has(jamId)) {
+            void this.ensureJamEventsLoaded(jamId);
+          }
+        }
+      }
+      if (!prevSnap) {
+        const initialJamId = resolveInitialPrefetchJamId(nextSnap);
+        if (initialJamId && !this.hydratedEventJams.has(initialJamId)) {
+          void this.ensureJamEventsLoaded(initialJamId);
+        }
+      }
+    }
     if (this.eventListeners.size > 0) {
       this.notifyEventListeners(this.eventListeners.keys());
     }
@@ -1043,14 +1400,239 @@ class CaptainBridge {
       this.notifyDeltaListeners(clearedDeltaIds);
     }
     this.syncThemeFromEnvironment();
+    if (!incoming.eventsOmitted) {
+      const wasResyncPending = this.resyncPending;
+      this.resyncPending = false;
+      this.resyncInFlight = false;
+      this.activeResyncGen = -1;
+      if (this.resyncPendingEvents.length > 0) {
+        const buffered = this.resyncPendingEvents;
+        this.resyncPendingEvents = [];
+        this.drainBufferedResyncEvents(buffered);
+      }
+      if (wasResyncPending && !this.disposed && !this.resyncInFlight) {
+        this.triggerResync();
+      }
+    }
+  }
+
+  private drainBufferedResyncEvents(buffered: EventRecord[]): void {
+    const sorted = [...buffered].sort((a, b) => a.seq - b.seq);
+    const seen = new Set<number>();
+    for (let i = 0; i < sorted.length; i++) {
+      const ev = sorted[i];
+      if (seen.has(ev.seq)) continue;
+      seen.add(ev.seq);
+      if (ev.seq <= this.state.latestSeq) {
+        continue;
+      }
+      if (this.state.latestSeq > 0 && ev.seq > this.state.latestSeq + 1) {
+        const suffix: EventRecord[] = [];
+        for (let j = i; j < sorted.length; j++) {
+          const tailEv = sorted[j];
+          if (!this.resyncPendingEvents.some((p) => p.seq === tailEv.seq)) {
+            suffix.push(tailEv);
+          }
+        }
+        if (suffix.length > 0) {
+          this.resyncPendingEvents = [...suffix, ...this.resyncPendingEvents];
+        }
+        this.triggerResync();
+        return;
+      }
+      this.applyEvent(ev.seq, ev);
+    }
   }
 
   private triggerResync(): void {
+    if (this.disposed) return;
+    if (this.resyncInFlight) {
+      this.resyncPending = true;
+      return;
+    }
+    void this.runResync();
+  }
+
+  private async runResync(): Promise<void> {
     if (this.disposed || this.resyncInFlight) return;
     this.resyncInFlight = true;
-    void this.refreshSnapshot().finally(() => {
-      this.resyncInFlight = false;
-    });
+    this.resyncPending = false;
+    const gen = this.resyncGen;
+    this.activeResyncGen = gen;
+    const fallbackRefresh = async (): Promise<void> => {
+      await this.refreshSnapshot();
+    };
+
+    try {
+      if (!this.state.snapshot || this.state.latestSeq <= 0) {
+        await fallbackRefresh();
+        return;
+      }
+
+      const catchUpFrom = async (
+        startCursor: number,
+        maxPages: number,
+      ): Promise<{ cursor: number; ok: boolean }> => {
+        let cursor = startCursor;
+        for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+          const page = await this.rpc('chat.eventsSince', {
+            sinceSeq: cursor,
+            limit: 500,
+          });
+          if (this.disposed || this.resyncGen !== gen) {
+            return { cursor, ok: false };
+          }
+          const evList = page.events ?? [];
+          const pageTailSeq = evList.length > 0 ? evList[evList.length - 1].seq : cursor;
+          const watermark = page.hasMore
+            ? Math.max(cursor, page.nextSinceSeq || pageTailSeq)
+            : Math.max(cursor, page.nextSinceSeq, page.latestSeq, pageTailSeq);
+          this.applyEventsBatch(evList, watermark);
+          if (!page.hasMore) {
+            return { cursor: Math.max(cursor, watermark), ok: true };
+          }
+          const nextCursor = page.nextSinceSeq || pageTailSeq;
+          if (nextCursor <= cursor) {
+            return { cursor, ok: false };
+          }
+          cursor = nextCursor;
+        }
+        return { cursor, ok: false };
+      };
+
+      const first = await catchUpFrom(this.state.latestSeq, 20);
+      if (!first.ok) {
+        if (!this.disposed && this.resyncGen === gen) {
+          await fallbackRefresh();
+        }
+        return;
+      }
+
+      const metaSnap = await this.rpc('state.snapshot', { omitEvents: true });
+      if (this.disposed || this.resyncGen !== gen) return;
+
+      if (metaSnap.latestSeq > first.cursor) {
+        const tail = await catchUpFrom(first.cursor, 10);
+        if (!tail.ok || metaSnap.latestSeq > tail.cursor) {
+          if (!this.disposed && this.resyncGen === gen) {
+            await fallbackRefresh();
+          }
+          return;
+        }
+      }
+
+      if (!this.disposed && this.resyncGen === gen) {
+        this.applySnapshot(metaSnap);
+      }
+    } catch {
+      if (!this.disposed && this.resyncGen === gen) {
+        await fallbackRefresh();
+      }
+    } finally {
+      if (this.activeResyncGen === gen) {
+        this.resyncInFlight = false;
+        this.activeResyncGen = -1;
+        if (this.resyncPending && !this.disposed) {
+          this.resyncPending = false;
+          this.triggerResync();
+        } else if (!this.disposed && this.resyncPendingEvents.length > 0) {
+          const buffered = this.resyncPendingEvents;
+          this.resyncPendingEvents = [];
+          this.drainBufferedResyncEvents(buffered);
+        }
+      }
+    }
+  }
+
+  private applyEventsBatch(events: EventRecord[], watermarkSeq: number): void {
+    const snap = this.state.snapshot;
+    if (!snap) return;
+
+    const byJam = new Map<JamId, EventRecord[]>();
+    for (const ev of events) {
+      let arr = byJam.get(ev.jamId);
+      if (!arr) {
+        arr = [];
+        byJam.set(ev.jamId, arr);
+      }
+      arr.push(ev);
+    }
+
+    let nextEventsByJam: Record<JamId, EventRecord[]> | null = null;
+    let nextDeltas = this.state.deltas;
+    let deltasCloned = false;
+    const clearedDeltaIds: JamId[] = [];
+    const updatedJamIds: JamId[] = [];
+    let hasMoreChanged = false;
+    let maxSeenSeq = Math.max(this.state.latestSeq, watermarkSeq);
+
+    for (const [jamId, added] of byJam.entries()) {
+      const existing = snap.eventsByJam[jamId] ?? [];
+      const existingSeqs = new Set(existing.map((e) => e.seq));
+      const fresh = added.filter((e) => !existingSeqs.has(e.seq));
+      if (fresh.length === 0) continue;
+
+      if (!nextEventsByJam) {
+        nextEventsByJam = { ...snap.eventsByJam };
+      }
+      const totalUnique = existing.length + fresh.length;
+      const maxCap = Math.min(
+        MAX_PAGINATED_EVENTS_PER_JAM,
+        Math.max(MAX_EVENTS_PER_JAM, totalUnique),
+      );
+      if (totalUnique > maxCap) {
+        this.hydratedEventJams.delete(jamId);
+        if (this.eventsHasMoreMap.get(jamId) !== true) {
+          this.eventsHasMoreMap.set(jamId, true);
+          hasMoreChanged = true;
+        }
+      }
+      nextEventsByJam[jamId] = mergeEventLists(existing, fresh, maxCap);
+      updatedJamIds.push(jamId);
+
+      for (const ev of fresh) {
+        if (ev.seq > maxSeenSeq) maxSeenSeq = ev.seq;
+        if ((ev.type === 'assistant' || ev.type === 'error') && jamId in nextDeltas) {
+          if (!deltasCloned) {
+            nextDeltas = { ...nextDeltas };
+            deltasCloned = true;
+          }
+          delete nextDeltas[jamId];
+          clearedDeltaIds.push(jamId);
+        }
+      }
+    }
+
+    if (
+      !nextEventsByJam &&
+      maxSeenSeq <= this.state.latestSeq &&
+      !hasMoreChanged
+    ) {
+      return;
+    }
+
+    this.state = {
+      ...this.state,
+      latestSeq: maxSeenSeq,
+      deltas: nextDeltas,
+      ...(hasMoreChanged
+        ? { eventsHasMore: Object.fromEntries(this.eventsHasMoreMap.entries()) }
+        : {}),
+      snapshot: {
+        ...snap,
+        latestSeq: Math.max(snap.latestSeq, maxSeenSeq),
+        eventsByJam: nextEventsByJam ?? snap.eventsByJam,
+      },
+    };
+    if (hasMoreChanged) {
+      this.emit();
+    }
+    if (updatedJamIds.length > 0) {
+      this.notifyEventListeners(updatedJamIds);
+    }
+    if (clearedDeltaIds.length > 0) {
+      this.notifyDeltaListeners(clearedDeltaIds);
+    }
   }
 
   private handleServerFrame(
@@ -1064,7 +1646,10 @@ class CaptainBridge {
         this.stopFallbackPolling();
         this.setState({ status: 'connected', errorMessage: null, nextReconnectAt: null });
         const sinceSeq = this.state.snapshot ? this.state.latestSeq : 0;
-        const subFrame: ClientFrame = { type: 'subscribe', sinceSeq };
+        const subFrame: ClientFrame =
+          this.state.snapshot && sinceSeq > 0
+            ? { type: 'subscribe', sinceSeq, incremental: true }
+            : { type: 'subscribe', sinceSeq, omitEvents: true };
         try {
           socket.send(JSON.stringify(subFrame));
         } catch (err) {
@@ -1098,9 +1683,21 @@ class CaptainBridge {
       }
       case 'snapshot': {
         const snapFrame = frame as Extract<ServerFrame, { type: 'snapshot' }>;
+        if (!snapFrame.snapshot?.eventsOmitted) {
+          this.snapshotReqGen++;
+        }
         this.applySnapshot(snapFrame.snapshot);
-        if (this.state.remoteStatus === null) {
-          void this.getRemoteStatus().catch(() => undefined);
+        if (this.state.remoteStatus === null && this.remoteStatusDelayTimer === null) {
+          if (typeof window !== 'undefined') {
+            this.remoteStatusDelayTimer = window.setTimeout(() => {
+              this.remoteStatusDelayTimer = null;
+              if (!this.disposed && this.state.remoteStatus === null) {
+                void this.getRemoteStatus().catch(() => undefined);
+              }
+            }, 1200);
+          } else {
+            void this.getRemoteStatus().catch(() => undefined);
+          }
         }
         break;
       }
@@ -1171,11 +1768,16 @@ class CaptainBridge {
   }
 
   private applyEvent(seq: number, event: EventRecord): void {
+    if (this.resyncInFlight && this.activeResyncGen === this.resyncGen) {
+      this.resyncPendingEvents.push(event);
+      return;
+    }
     const snap = this.state.snapshot;
     if (!snap) return;
 
     const existing = snap.eventsByJam[event.jamId] ?? [];
-    if (existing.some((e) => e.seq === event.seq)) {
+    const lastExisting = existing.length > 0 ? existing[existing.length - 1] : null;
+    if (lastExisting && event.seq <= lastExisting.seq && existing.some((e) => e.seq === event.seq)) {
       if (seq > this.state.latestSeq) {
         this.state = { ...this.state, latestSeq: seq };
       }
@@ -1231,24 +1833,40 @@ class CaptainBridge {
           }
         : existing;
 
-    const nextSteps = [...prev.steps];
-    const nextItems = [...prev.streamItems];
+    let nextSteps = prev.steps;
+    let nextItems = prev.streamItems;
 
     if (frame.step) {
       const incoming = frame.step;
-      const stepIdx = nextSteps.findIndex((s) => sameStepIdentity(s, incoming));
+      nextSteps = [...prev.steps];
+      let stepIdx = -1;
+      for (let i = nextSteps.length - 1; i >= 0; i--) {
+        if (sameStepIdentity(nextSteps[i], incoming)) {
+          stepIdx = i;
+          break;
+        }
+      }
       const merged = stepIdx >= 0 ? mergeStep(nextSteps[stepIdx], incoming) : incoming;
       if (stepIdx >= 0) {
         nextSteps[stepIdx] = merged;
       } else {
+        const lastStep = nextSteps[nextSteps.length - 1];
         nextSteps.push(merged);
-        nextSteps.sort((a, b) => a.stepIndex - b.stepIndex);
+        if (lastStep && merged.stepIndex < lastStep.stepIndex) {
+          nextSteps.sort((a, b) => a.stepIndex - b.stepIndex);
+        }
       }
 
       // Update tool item in-place along the chronological timeline, or append if new
-      const itemIdx = nextItems.findIndex(
-        (it) => it.kind === 'tool' && sameStepIdentity(it.step, merged),
-      );
+      nextItems = [...prev.streamItems];
+      let itemIdx = -1;
+      for (let i = nextItems.length - 1; i >= 0; i--) {
+        const it = nextItems[i];
+        if (it.kind === 'tool' && sameStepIdentity(it.step, merged)) {
+          itemIdx = i;
+          break;
+        }
+      }
       if (itemIdx >= 0) {
         const curItem = nextItems[itemIdx];
         if (curItem.kind === 'tool') {
@@ -1276,6 +1894,9 @@ class CaptainBridge {
       }
     } else if (frame.stream === 'text' && frame.text) {
       nextText = prev.text + frame.text;
+      if (nextItems === prev.streamItems) {
+        nextItems = [...prev.streamItems];
+      }
       const last = nextItems[nextItems.length - 1];
       if (last && last.kind === 'text') {
         nextItems[nextItems.length - 1] = {
@@ -1292,6 +1913,9 @@ class CaptainBridge {
       }
     } else if (frame.stream === 'thinking' && frame.text) {
       nextThinking = prev.thinking + frame.text;
+      if (nextItems === prev.streamItems) {
+        nextItems = [...prev.streamItems];
+      }
       const last = nextItems[nextItems.length - 1];
       if (last && last.kind === 'thinking') {
         nextItems[nextItems.length - 1] = {
@@ -1390,6 +2014,9 @@ class CaptainBridge {
     if (patch.removedCaptainIds?.length) {
       const removedCapSet = new Set(patch.removedCaptainIds);
       worktrees = worktrees.filter((wt) => !wt.captainId || !removedCapSet.has(wt.captainId));
+      for (const removedCapId of patch.removedCaptainIds) {
+        this.invalidateSkillsCache(removedCapId);
+      }
     }
 
     if (patch.ledgers?.length) {
@@ -1403,7 +2030,7 @@ class CaptainBridge {
     let nextDeltas = this.state.deltas;
     const clearedDeltaIds: JamId[] = [];
     for (const j of jams) {
-      if (j.status !== 'working' && j.id in nextDeltas) {
+      if (j.status !== 'working' && j.status !== 'waiting' && j.id in nextDeltas) {
         if (nextDeltas === this.state.deltas) nextDeltas = { ...nextDeltas };
         delete nextDeltas[j.id];
         clearedDeltaIds.push(j.id);
@@ -1423,6 +2050,7 @@ class CaptainBridge {
           clearedDeltaIds.push(removedId);
         }
         this.hydratedEventJams.delete(removedId);
+        this.loadingEventJams.delete(removedId);
         if (this.eventsHasMoreMap.delete(removedId)) {
           hasMoreChanged = true;
         }
@@ -1474,6 +2102,7 @@ class CaptainBridge {
       this.syncThemeFromEnvironment();
     }
     if (driveChanged) {
+      this.invalidateSkillsForDrivePath(driveChanged.captainId, driveChanged.path);
       for (const cb of this.driveChangedListeners) {
         cb(driveChanged);
       }
@@ -1490,7 +2119,48 @@ class CaptainBridge {
     this.pendingRpc.clear();
   }
 
+  private waitForWsReady(maxWaitMs = 4000): Promise<boolean> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsAuthenticated) {
+      return Promise.resolve(true);
+    }
+    if (
+      this.disposed ||
+      !this.state.endpoint ||
+      (this.state.status !== 'connecting' && this.state.status !== 'reconnecting')
+    ) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        unsub();
+        resolve(ok);
+      };
+      const timer = window.setTimeout(() => done(false), maxWaitMs);
+      const unsub = this.subscribe(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsAuthenticated) {
+          done(true);
+        } else if (
+          this.disposed ||
+          this.state.status === 'error' ||
+          this.state.status === 'fallback_only'
+        ) {
+          done(false);
+        }
+      });
+    });
+  }
+
   public async rpc<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
+    if (
+      (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.wsAuthenticated) &&
+      (this.state.status === 'connecting' || this.state.status === 'reconnecting')
+    ) {
+      await this.waitForWsReady(4000);
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsAuthenticated) {
       return new Promise<RpcResult<M>>((resolve, reject) => {
         const id = `rpc_${++this.rpcCounter}_${Date.now()}`;
@@ -1527,12 +2197,12 @@ class CaptainBridge {
     method: M,
     params: RpcParams<M>,
   ): Promise<RpcResult<M>> {
-    const caps = this.app.getHostCapabilities();
-    if (!caps?.serverTools && this.state.endpoint?.source === 'query') {
+    if (this.state.endpoint?.source === 'query') {
       throw new Error('WebSocket 未连接，无法在独立桌面模式下调用 RPC');
     }
+    const app = await this.ensureMcpApp();
 
-    const res = await this.app.callServerTool({
+    const res = await app.callServerTool({
       name: 'captain_rpc',
       arguments: {
         method,
@@ -1650,10 +2320,6 @@ class CaptainBridge {
     };
   }
 
-  public getRuntimeStatus(): Promise<RpcResult<'runtime.status'>> {
-    return this.rpc('runtime.status', {});
-  }
-
   public probeRuntime(
     refreshOrOpts: boolean | { refresh?: boolean; fullAcp?: boolean } = true,
   ): Promise<RpcResult<'runtime.probe'>> {
@@ -1698,20 +2364,14 @@ class CaptainBridge {
     return this.rpc('captain.update', params);
   }
 
-  public updateCaptainConfig(params: {
-    captainId: CaptainId;
-    crewOverrides?: CrewDefaultsConfig | null;
-    workflowPolicy?: WorkflowPolicy | null;
-  }): Promise<{ captain: CaptainMeta }> {
-    return this.rpc('captain.updateConfig', params);
-  }
-
   public resetCaptainContext(captainId: CaptainId): Promise<RpcResult<'captain.resetContext'>> {
     return this.rpc('captain.resetContext', { captainId });
   }
 
-  public deleteCaptain(captainId: CaptainId): Promise<RpcResult<'captain.delete'>> {
-    return this.rpc('captain.delete', { captainId });
+  public async deleteCaptain(captainId: CaptainId): Promise<RpcResult<'captain.delete'>> {
+    const res = await this.rpc('captain.delete', { captainId });
+    this.invalidateSkillsCache(captainId);
+    return res;
   }
 
   public reorderCaptains(
@@ -1848,12 +2508,16 @@ class CaptainBridge {
     });
   }
 
-  public markRead(jamId: JamId): Promise<RpcResult<'chat.markRead'>> {
-    return this.rpc('chat.markRead', { jamId });
+  public clearWorkspace(jamId: JamId): Promise<RpcResult<'chat.setWorkspace'>> {
+    return this.rpc('chat.setWorkspace', {
+      jamId,
+      workspacePath: '',
+      clear: true,
+    });
   }
 
-  public listTasks(params?: RpcParams<'task.list'>): Promise<RpcResult<'task.list'>> {
-    return this.rpc('task.list', params ?? {});
+  public markRead(jamId: JamId): Promise<RpcResult<'chat.markRead'>> {
+    return this.rpc('chat.markRead', { jamId });
   }
 
   public createTask(params: RpcParams<'task.create'>): Promise<RpcResult<'task.create'>> {
@@ -1880,18 +2544,83 @@ class CaptainBridge {
     return this.rpc('drive.read', { captainId, path });
   }
 
-  public writeDriveFile(
+  public async writeDriveFile(
     captainId: CaptainId,
     path: string,
     content: string,
   ): Promise<{ captainId: CaptainId; file: DriveFileInfo }> {
-    return this.rpc('drive.write', { captainId, path, content });
+    const res = await this.rpc('drive.write', { captainId, path, content });
+    this.invalidateSkillsForDrivePath(captainId, path);
+    return res;
+  }
+
+  private invalidateSkillsCache(captainId?: CaptainId): void {
+    const key = captainId || '';
+    if (key) {
+      this.skillsCache.delete(key);
+      this.skillsInFlight.delete(key);
+      this.skillsCacheGen.set(key, (this.skillsCacheGen.get(key) ?? 0) + 1);
+      return;
+    }
+    this.skillsCache.clear();
+    this.skillsInFlight.clear();
+    for (const k of this.skillsCacheGen.keys()) {
+      this.skillsCacheGen.set(k, (this.skillsCacheGen.get(k) ?? 0) + 1);
+    }
+  }
+
+  private invalidateSkillsForDrivePath(captainId: CaptainId, rawPath?: string | null): void {
+    const normPath = (rawPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normPath || normPath.startsWith('skills/')) {
+      this.invalidateSkillsCache(captainId);
+    }
+  }
+
+  public getCachedSkills(captainId?: CaptainId): SkillCatalogItem[] | null {
+    const key = captainId || '';
+    const cached = this.skillsCache.get(key);
+    if (!cached) return null;
+    if (Date.now() - cached.cachedAt >= SKILLS_CACHE_TTL_MS) {
+      this.skillsCache.delete(key);
+      return null;
+    }
+    return cached.skills;
   }
 
   public listSkills(
     captainId?: CaptainId,
   ): Promise<{ skills: SkillCatalogItem[]; pstack: PstackStatus }> {
-    return this.rpc('skills.list', captainId !== undefined ? { captainId } : {});
+    const key = captainId || '';
+    const cached = this.skillsCache.get(key);
+    if (cached && Date.now() - cached.cachedAt < SKILLS_CACHE_TTL_MS) {
+      return Promise.resolve({ skills: cached.skills, pstack: cached.pstack });
+    }
+    if (cached) {
+      this.skillsCache.delete(key);
+    }
+    const existing = this.skillsInFlight.get(key);
+    if (existing) {
+      return existing;
+    }
+    const gen = this.skillsCacheGen.get(key) ?? 0;
+    const promise = this.rpc('skills.list', captainId !== undefined ? { captainId } : {})
+      .then((res) => {
+        if ((this.skillsCacheGen.get(key) ?? 0) === gen && !this.disposed) {
+          this.skillsCache.set(key, {
+            skills: res.skills ?? [],
+            pstack: res.pstack,
+            cachedAt: Date.now(),
+          });
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.skillsInFlight.get(key) === promise) {
+          this.skillsInFlight.delete(key);
+        }
+      });
+    this.skillsInFlight.set(key, promise);
+    return promise;
   }
 
   public readSkill(params: {
@@ -1944,10 +2673,12 @@ class CaptainBridge {
   public discardWorktree(
     worktreeId: WorktreeId,
     archiveCrew?: boolean,
+    onlyIfClean?: boolean,
   ): Promise<RpcResult<'worktree.discard'>> {
     return this.rpc('worktree.discard', {
       worktreeId,
       ...(archiveCrew !== undefined ? { archiveCrew } : {}),
+      ...(onlyIfClean !== undefined ? { onlyIfClean } : {}),
     });
   }
 
@@ -2009,6 +2740,10 @@ class CaptainBridge {
     });
   }
 
+  public inspectPaths(paths: string[]): Promise<RpcResult<'desktop.inspectPaths'>> {
+    return this.rpc('desktop.inspectPaths', { paths });
+  }
+
   public async getRemoteStatus(): Promise<RemoteStatus> {
     const res = await this.rpc('remote.status', undefined);
     this.setState({ remoteStatus: res });
@@ -2059,7 +2794,7 @@ class CaptainBridge {
   }
 
   public async openExternalLink(url: string): Promise<void> {
-    if (this.state.canOpenLinks) {
+    if (this.state.canOpenLinks && this.app) {
       await this.app.openLink({ url });
       return;
     }
@@ -2081,7 +2816,9 @@ class CaptainBridge {
 
     if (this.state.endpoint?.source !== 'query') {
       try {
-        const res = await this.app.request(
+        const app = await this.ensureMcpApp();
+        const { z } = await loadZodModule();
+        const res = await app.request(
           {
             method: 'com.google.antigravity/toggle-aux-pane',
             params: { tabType: 'fileView', uri: fileUriOrPath },
@@ -2107,16 +2844,8 @@ class CaptainBridge {
       }
     }
 
-    const copied = await copyTextWithFallback(localPath);
+    const copied = await copyTextSafe(localPath);
     return copied ? 'copied' : 'failed';
-  }
-
-  public async sendToHostConversation(text: string): Promise<void> {
-    if (!this.state.canSendMessage) return;
-    await this.app.sendMessage({
-      role: 'user',
-      content: [{ type: 'text', text }],
-    });
   }
 
   public forceReconnect(): void {
@@ -2158,6 +2887,16 @@ export function useJamDelta(jamId: JamId | null | undefined): StreamDelta | unde
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+export function useHasJamDelta(jamId: JamId | null | undefined): boolean {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      jamId ? bridge.subscribeHasDelta(jamId, onStoreChange) : () => undefined,
+    [jamId],
+  );
+  const getSnapshot = useCallback(() => bridge.hasJamDelta(jamId), [jamId]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
 export function useJamEvents(jamId: JamId | null | undefined): EventRecord[] {
   const subscribe = useCallback(
     (onStoreChange: () => void) =>
@@ -2168,111 +2907,12 @@ export function useJamEvents(jamId: JamId | null | undefined): EventRecord[] {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-export function onShortcut(cb: ShortcutListener): () => void {
-  return bridge.onShortcut(cb);
-}
-
-export function onFileDrop(cb: FileDropListener): () => void {
-  return bridge.onFileDrop(cb);
-}
-
-export function onDriveChanged(cb: DriveChangedListener): () => void {
-  return bridge.onDriveChanged(cb);
-}
-
-export function listSkills(
-  captainId?: CaptainId,
-): Promise<{ skills: SkillCatalogItem[]; pstack: PstackStatus }> {
-  return bridge.listSkills(captainId);
-}
-
-export function readSkill(params: {
-  captainId?: CaptainId;
-  source: SkillSource;
-  name: string;
-}): Promise<{ skill: SkillCatalogItem; content: string }> {
-  return bridge.readSkill(params);
-}
-
-export function reviewWorktree(params: {
-  worktreeId: WorktreeId;
-  reviewKind: WorktreeReviewKind;
-  model?: string;
-  thoughtLevel?: AcpThoughtLevel;
-}): Promise<WorktreeReviewResult> {
-  return bridge.reviewWorktree(params);
-}
-
-export function testRemoteSSH(params: {
-  host: string;
-  port?: number;
-  identityFile?: string;
-  remoteBin?: string;
-}): Promise<RemoteSSHTestResult> {
-  return bridge.testRemoteSSH(params);
-}
-
-export function updateCaptainConfig(params: {
-  captainId: CaptainId;
-  crewOverrides?: CrewDefaultsConfig | null;
-  workflowPolicy?: WorkflowPolicy | null;
-}): Promise<{ captain: CaptainMeta }> {
-  return bridge.updateCaptainConfig(params);
-}
-
-export function createSession(
-  params?: RpcParams<'session.create'>,
-): Promise<RpcResult<'session.create'>> {
-  return bridge.createSession(params);
-}
-
-export function updateSession(
-  params: RpcParams<'session.update'>,
-): Promise<RpcResult<'session.update'>> {
-  return bridge.updateSession(params);
-}
-
-export function promoteSessionToCaptain(
-  params: RpcParams<'session.promoteToCaptain'>,
-): Promise<RpcResult<'session.promoteToCaptain'>> {
-  return bridge.promoteSessionToCaptain(params);
-}
-
-export function archiveSession(sessionId: JamId): Promise<RpcResult<'session.archive'>> {
-  return bridge.archiveSession(sessionId);
-}
-
-export function unarchiveSession(sessionId: JamId): Promise<RpcResult<'session.unarchive'>> {
-  return bridge.unarchiveSession(sessionId);
-}
-
-export function deleteSession(
-  sessionId: JamId,
-  force?: boolean,
-): Promise<RpcResult<'session.delete'>> {
-  return bridge.deleteSession(sessionId, force);
-}
-
-export function testCustomModel(
-  params: RpcParams<'models.testCustom'>,
-): Promise<RpcResult<'models.testCustom'>> {
-  return bridge.testCustomModel(params);
-}
-
-export function reorderCaptains(
-  captainIds: CaptainId[] | RpcParams<'captain.reorder'>,
-): Promise<RpcResult<'captain.reorder'>> {
-  return bridge.reorderCaptains(captainIds);
-}
-
-export function saveAvatar(
-  params: RpcParams<'desktop.saveAvatar'>,
-): Promise<RpcResult<'desktop.saveAvatar'>> {
-  return bridge.saveAvatar(params);
-}
-
-export function pickFile(
-  params?: RpcParams<'desktop.pickFile'>,
-): Promise<string | null> {
-  return bridge.pickFile(params);
+export function useJamLatestEventSeq(jamId: JamId | null | undefined): number {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      jamId ? bridge.subscribeLatestEventSeq(jamId, onStoreChange) : () => undefined,
+    [jamId],
+  );
+  const getSnapshot = useCallback(() => bridge.getJamLatestEventSeq(jamId), [jamId]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

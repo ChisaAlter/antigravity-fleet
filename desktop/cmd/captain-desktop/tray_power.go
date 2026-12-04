@@ -113,7 +113,7 @@ func (c *DesktopLifecycleController) InitTray(shell *NativeShell, srv *server.Se
 	}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{
-			Label: "打开白洞主窗口",
+			Label: "打开 Whitehole 主窗口",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				shell.RevealExisting()
 			},
@@ -130,7 +130,7 @@ func (c *DesktopLifecycleController) InitTray(shell *NativeShell, srv *server.Se
 	})
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		Icon:    shell.iconPNG,
-		ToolTip: "白洞 · Whitehole",
+		ToolTip: "Whitehole",
 		Menu:    menu,
 	})
 	if err != nil {

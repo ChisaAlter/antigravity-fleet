@@ -51,6 +51,7 @@ function Get-DirectoryManifest {
     $prefixLen = $resolvedRoot.Length + 1
     Get-ChildItem -LiteralPath $resolvedRoot -Recurse -File -Force | ForEach-Object {
         $rel = $_.FullName.Substring($prefixLen).Replace('\', '/')
+        if ($rel -eq '.gitkeep') { return }
         $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
         $map[$rel] = $hash
     }

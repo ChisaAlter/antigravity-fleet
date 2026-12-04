@@ -3,66 +3,59 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PrismLight from 'react-syntax-highlighter/dist/esm/prism-light';
 import oneDark from 'react-syntax-highlighter/dist/esm/styles/prism/one-dark';
 import oneLight from 'react-syntax-highlighter/dist/esm/styles/prism/one-light';
-import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash';
-import css from 'react-syntax-highlighter/dist/esm/languages/prism/css';
-import diff from 'react-syntax-highlighter/dist/esm/languages/prism/diff';
-import go from 'react-syntax-highlighter/dist/esm/languages/prism/go';
-import javascript from 'react-syntax-highlighter/dist/esm/languages/prism/javascript';
-import json from 'react-syntax-highlighter/dist/esm/languages/prism/json';
-import jsx from 'react-syntax-highlighter/dist/esm/languages/prism/jsx';
-import markdown from 'react-syntax-highlighter/dist/esm/languages/prism/markdown';
-import markup from 'react-syntax-highlighter/dist/esm/languages/prism/markup';
-import powershell from 'react-syntax-highlighter/dist/esm/languages/prism/powershell';
-import python from 'react-syntax-highlighter/dist/esm/languages/prism/python';
-import rust from 'react-syntax-highlighter/dist/esm/languages/prism/rust';
-import sql from 'react-syntax-highlighter/dist/esm/languages/prism/sql';
-import tsx from 'react-syntax-highlighter/dist/esm/languages/prism/tsx';
-import typescript from 'react-syntax-highlighter/dist/esm/languages/prism/typescript';
-import yaml from 'react-syntax-highlighter/dist/esm/languages/prism/yaml';
-import { IconCheck, IconChevDown, IconChevRight, IconCopy } from '../Icons';
+import { IconCheck, IconCopy } from '../Icons';
+import { copyTextSafe, useDocumentDarkMode } from '../../utils/dom';
 
-const REGISTERED_LANGUAGES = new Set<string>([
-  'typescript',
-  'tsx',
-  'javascript',
-  'jsx',
-  'go',
-  'python',
-  'rust',
-  'json',
-  'yaml',
-  'bash',
-  'powershell',
-  'sql',
-  'css',
-  'markup',
-  'diff',
-  'markdown',
-]);
+type PrismLanguageModule = { default?: unknown };
 
-let languagesRegistered = false;
-function ensurePrismLanguagesRegistered(): void {
-  if (languagesRegistered) return;
-  languagesRegistered = true;
-  PrismLight.registerLanguage('typescript', typescript);
-  PrismLight.registerLanguage('tsx', tsx);
-  PrismLight.registerLanguage('javascript', javascript);
-  PrismLight.registerLanguage('jsx', jsx);
-  PrismLight.registerLanguage('go', go);
-  PrismLight.registerLanguage('python', python);
-  PrismLight.registerLanguage('rust', rust);
-  PrismLight.registerLanguage('json', json);
-  PrismLight.registerLanguage('yaml', yaml);
-  PrismLight.registerLanguage('bash', bash);
-  PrismLight.registerLanguage('powershell', powershell);
-  PrismLight.registerLanguage('sql', sql);
-  PrismLight.registerLanguage('css', css);
-  PrismLight.registerLanguage('markup', markup);
-  PrismLight.registerLanguage('diff', diff);
-  PrismLight.registerLanguage('markdown', markdown);
+const LANGUAGE_LOADERS: Record<string, () => Promise<PrismLanguageModule>> = {
+  typescript: () => import('react-syntax-highlighter/dist/esm/languages/prism/typescript'),
+  tsx: () => import('react-syntax-highlighter/dist/esm/languages/prism/tsx'),
+  javascript: () => import('react-syntax-highlighter/dist/esm/languages/prism/javascript'),
+  jsx: () => import('react-syntax-highlighter/dist/esm/languages/prism/jsx'),
+  go: () => import('react-syntax-highlighter/dist/esm/languages/prism/go'),
+  python: () => import('react-syntax-highlighter/dist/esm/languages/prism/python'),
+  rust: () => import('react-syntax-highlighter/dist/esm/languages/prism/rust'),
+  json: () => import('react-syntax-highlighter/dist/esm/languages/prism/json'),
+  yaml: () => import('react-syntax-highlighter/dist/esm/languages/prism/yaml'),
+  bash: () => import('react-syntax-highlighter/dist/esm/languages/prism/bash'),
+  powershell: () => import('react-syntax-highlighter/dist/esm/languages/prism/powershell'),
+  sql: () => import('react-syntax-highlighter/dist/esm/languages/prism/sql'),
+  css: () => import('react-syntax-highlighter/dist/esm/languages/prism/css'),
+  markup: () => import('react-syntax-highlighter/dist/esm/languages/prism/markup'),
+  diff: () => import('react-syntax-highlighter/dist/esm/languages/prism/diff'),
+  markdown: () => import('react-syntax-highlighter/dist/esm/languages/prism/markdown'),
+};
+
+const loadedLanguages = new Set<string>();
+const loadingLanguages = new Map<string, Promise<boolean>>();
+
+function isKnownPrismLanguage(lang: string): boolean {
+  return Object.prototype.hasOwnProperty.call(LANGUAGE_LOADERS, lang);
 }
 
-ensurePrismLanguagesRegistered();
+function ensurePrismLanguageLoaded(lang: string): Promise<boolean> {
+  if (loadedLanguages.has(lang)) return Promise.resolve(true);
+  if (!isKnownPrismLanguage(lang)) return Promise.resolve(false);
+  const inflight = loadingLanguages.get(lang);
+  if (inflight) return inflight;
+
+  const task = LANGUAGE_LOADERS[lang]()
+    .then((mod) => {
+      const grammar = mod?.default ?? mod;
+      if (!grammar) return false;
+      PrismLight.registerLanguage(lang, grammar);
+      loadedLanguages.add(lang);
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => {
+      loadingLanguages.delete(lang);
+    });
+
+  loadingLanguages.set(lang, task);
+  return task;
+}
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   ts: 'typescript',
@@ -78,6 +71,7 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   yml: 'yaml',
   sh: 'bash',
   shell: 'bash',
+  shellscript: 'bash',
   zsh: 'bash',
   console: 'bash',
   ps1: 'powershell',
@@ -101,59 +95,6 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   sqlite: 'sql',
 };
 
-const LONG_CODE_LINE_THRESHOLD = 24;
-const COLLAPSED_PREVIEW_LINES = 12;
-
-function readDocumentIsDark(): boolean {
-  if (typeof document === 'undefined') return false;
-  const el = document.documentElement;
-  return el.getAttribute('data-theme') === 'dark' || el.classList.contains('dark');
-}
-
-function useDocumentDarkMode(): boolean {
-  const [isDark, setIsDark] = useState<boolean>(() => readDocumentIsDark());
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const sync = () => setIsDark(readDocumentIsDark());
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'class'],
-    });
-    return () => observer.disconnect();
-  }, []);
-
-  return isDark;
-}
-
-function copyCodeText(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard
-      .writeText(text)
-      .then(() => true)
-      .catch(() => fallbackCopy(text));
-  }
-  return Promise.resolve(fallbackCopy(text));
-}
-
-function fallbackCopy(text: string): boolean {
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export interface CodeHighlightBlockProps {
   lang: string;
   code: string;
@@ -163,13 +104,10 @@ export interface CodeHighlightBlockProps {
 const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
   lang,
   code,
-  defaultLineNumbers = false,
 }) => {
   const isDark = useDocumentDarkMode();
   const [copied, setCopied] = useState(false);
-  const [expanded, setExpanded] = useState(false);
   const [wrapLines, setWrapLines] = useState(false);
-  const [showLineNumbers, setShowLineNumbers] = useState(defaultLineNumbers);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -179,21 +117,37 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
   }, []);
 
   const codeLines = useMemo(() => code.split('\n'), [code]);
-  const lineCount = codeLines.length;
-  const isCollapsible = lineCount > LONG_CODE_LINE_THRESHOLD;
-  const displayLines = useMemo(
-    () =>
-      isCollapsible && !expanded
-        ? codeLines.slice(0, COLLAPSED_PREVIEW_LINES)
-        : codeLines,
-    [codeLines, expanded, isCollapsible],
-  );
-  const displayCode = useMemo(() => displayLines.join('\n'), [displayLines]);
 
   const rawLangToken = (lang || 'text').trim().split(/\s+/)[0]?.toLowerCase() || 'text';
   const prismLang = LANGUAGE_ALIASES[rawLangToken] ?? rawLangToken;
-  const canHighlight = REGISTERED_LANGUAGES.has(prismLang);
+  const isKnownLang = isKnownPrismLanguage(prismLang);
+  const [highlightReady, setHighlightReady] = useState<boolean>(
+    () => isKnownLang && loadedLanguages.has(prismLang),
+  );
   const isDiff = prismLang === 'diff';
+
+  useEffect(() => {
+    if (!isKnownLang) {
+      setHighlightReady(false);
+      return;
+    }
+    if (loadedLanguages.has(prismLang)) {
+      setHighlightReady(true);
+      return;
+    }
+    let cancelled = false;
+    setHighlightReady(false);
+    void ensurePrismLanguageLoaded(prismLang).then((ok) => {
+      if (!cancelled) {
+        React.startTransition(() => {
+          setHighlightReady(ok);
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isKnownLang, prismLang]);
 
   const markCopied = () => {
     setCopied(true);
@@ -205,7 +159,7 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
   };
 
   const handleCopy = () => {
-    void copyCodeText(code).then((ok) => {
+    void copyTextSafe(code).then((ok) => {
       if (ok) markCopied();
     });
   };
@@ -215,12 +169,13 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
   const customStyle = useMemo<React.CSSProperties>(
     () => ({
       margin: 0,
-      padding: '11px 13px',
+      padding: '10px 12px',
       background: 'transparent',
       borderRadius: 0,
       fontFamily: 'var(--font-code)',
-      fontSize: '12.5px',
-      lineHeight: '1.55',
+      fontSize: '13px',
+      lineHeight: '1.5',
+      letterSpacing: '-0.01em',
       ...(wrapLines
         ? {
             whiteSpace: 'pre-wrap',
@@ -240,8 +195,9 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
       className: isDiff ? 'diff-highlight' : undefined,
       style: {
         fontFamily: 'var(--font-code)',
-        fontSize: '12.5px',
-        lineHeight: '1.55',
+        fontSize: '13px',
+        lineHeight: '1.5',
+        letterSpacing: '-0.01em',
         background: 'transparent',
         textShadow: 'none',
         ...(wrapLines
@@ -259,7 +215,7 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
   const diffLineProps = useMemo(() => {
     if (!isDiff) return undefined;
     return (lineNumber: number): React.HTMLProps<HTMLElement> => {
-      const line = displayLines[lineNumber - 1] ?? '';
+      const line = codeLines[lineNumber - 1] ?? '';
       if (line.startsWith('@@') || line.startsWith('diff ') || line.startsWith('index ')) {
         return { className: 'capy-diff-line is-hunk' };
       }
@@ -271,41 +227,15 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
       }
       return { className: 'capy-diff-line' };
     };
-  }, [isDiff, displayLines]);
+  }, [isDiff, codeLines]);
 
   return (
     <div
-      className={`md-code-block capy-code-card ${wrapLines ? 'capy-code-wrap-active' : ''} ${
-        isCollapsible ? `md-code-collapsible ${expanded ? 'expanded' : 'collapsed'}` : ''
-      }`}
+      className={`md-code-block capy-code-card ${wrapLines ? 'capy-code-wrap-active' : ''}`}
     >
       <div className="md-code-head capy-code-header">
-        <span className="md-code-lang">
-          {rawLangToken}
-          {isCollapsible ? ` · ${lineCount} 行` : ''}
-        </span>
+        <span className="md-code-lang">{rawLangToken}</span>
         <div className="md-code-actions">
-          {isCollapsible && (
-            <button
-              type="button"
-              className="md-code-toggle-btn"
-              onClick={() => setExpanded((v) => !v)}
-              title={expanded ? '收起代码' : `展开全部 ${lineCount} 行`}
-            >
-              {expanded ? <IconChevDown size={12} /> : <IconChevRight size={12} />}
-              <span>{expanded ? '收起' : `展开 (${lineCount} 行)`}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className={`md-code-toggle-btn ${showLineNumbers ? 'capy-code-wrap-active active' : ''}`}
-            onClick={() => setShowLineNumbers((v) => !v)}
-            aria-pressed={showLineNumbers}
-            title={showLineNumbers ? '隐藏行号' : '显示行号'}
-            aria-label={showLineNumbers ? '隐藏行号' : '显示行号'}
-          >
-            <span className="capy-code-hash-glyph">#</span>
-          </button>
           <button
             type="button"
             className={`md-code-toggle-btn capy-code-wrap-btn ${
@@ -322,7 +252,7 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              strokeWidth="1.9"
+              strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
               aria-hidden="true"
@@ -345,30 +275,20 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
         </div>
       </div>
 
-      {canHighlight ? (
+      {highlightReady ? (
         <div
-          className={`capy-code-prism-wrap ${wrapLines ? 'capy-code-wrap-active' : ''} ${
-            isCollapsible && !expanded ? 'is-collapsed' : ''
-          }`}
+          className={`capy-code-prism-wrap ${wrapLines ? 'capy-code-wrap-active' : ''}`}
         >
           <PrismLight
             language={prismLang}
             style={themeStyle}
-            showLineNumbers={showLineNumbers}
-            wrapLines={showLineNumbers || isDiff || wrapLines}
+            wrapLines={isDiff || wrapLines}
             wrapLongLines={wrapLines}
             lineProps={diffLineProps}
-            lineNumberStyle={{
-              minWidth: '2.2em',
-              paddingRight: '0.9em',
-              color: 'var(--fg-tertiary)',
-              userSelect: 'none',
-              opacity: 0.72,
-            }}
             customStyle={customStyle}
             codeTagProps={codeTagProps}
           >
-            {displayCode}
+            {code}
           </PrismLight>
         </div>
       ) : (
@@ -380,29 +300,8 @@ const CodeHighlightBlock: React.FC<CodeHighlightBlockProps> = ({
               : undefined
           }
         >
-          {showLineNumbers ? (
-            <code className="capy-plain-numbered-code">
-              {displayLines.map((lineText, idx) => (
-                <span key={idx} className="capy-plain-line">
-                  <span className="capy-plain-lineno">{idx + 1}</span>
-                  <span className="capy-plain-linetext">{lineText || ' '}</span>
-                </span>
-              ))}
-            </code>
-          ) : (
-            <code>{displayCode}</code>
-          )}
+          <code>{code}</code>
         </pre>
-      )}
-
-      {isCollapsible && !expanded && (
-        <button
-          type="button"
-          className="md-code-expand-bar"
-          onClick={() => setExpanded(true)}
-        >
-          <span>还有 {lineCount - COLLAPSED_PREVIEW_LINES} 行代码 · 点击展开</span>
-        </button>
       )}
     </div>
   );

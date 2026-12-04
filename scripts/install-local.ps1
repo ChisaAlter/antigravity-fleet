@@ -96,25 +96,68 @@ function New-AppShortcut {
     $sc.Save()
 }
 
+function Remove-LegacyShortcutIfOwned {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ShortcutPath,
+        [Parameter(Mandatory = $true)]
+        [string[]]$OwnedExePaths
+    )
+    if (-not (Test-Path -LiteralPath $ShortcutPath)) {
+        return
+    }
+    $normalizedOwned = @()
+    foreach ($p in $OwnedExePaths) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            $normalizedOwned += [System.IO.Path]::GetFullPath($p)
+        }
+    }
+    $wsh = New-Object -ComObject WScript.Shell
+    try {
+        $sc = $wsh.CreateShortcut($ShortcutPath)
+        $target = [string]$sc.TargetPath
+        if ([string]::IsNullOrWhiteSpace($target)) {
+            return
+        }
+        $resolvedTarget = [System.IO.Path]::GetFullPath($target)
+        foreach ($ownedExe in $normalizedOwned) {
+            if ([string]::Equals($resolvedTarget, $ownedExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction SilentlyContinue
+                break
+            }
+        }
+    } finally {
+        if ($wsh) {
+            [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) | Out-Null
+        }
+    }
+}
+
 Write-Host '[3/4] Creating Windows shortcuts...'
 $createdShortcuts = @()
+$ownedLegacyExePaths = @(
+    $TargetExe,
+    (Join-Path $ResolvedInstallDir 'captain-desktop.exe')
+)
 if (-not $NoDesktopShortcut) {
     $desktopDir = [Environment]::GetFolderPath('Desktop')
     if ([string]::IsNullOrWhiteSpace($desktopDir)) {
         $desktopDir = Join-Path $env:USERPROFILE 'Desktop'
     }
-    $desktopLnk = Join-Path $desktopDir '白洞.lnk'
+    $desktopLnk = Join-Path $desktopDir 'Whitehole.lnk'
     New-AppShortcut -ShortcutPath $desktopLnk -ExePath $TargetExe -WorkDir $ResolvedInstallDir -IconPath $TargetIco
     $createdShortcuts += $desktopLnk
+    Remove-LegacyShortcutIfOwned -ShortcutPath (Join-Path $desktopDir '白洞.lnk') -OwnedExePaths $ownedLegacyExePaths
 }
 if (-not $NoStartMenuShortcut) {
     $programsDir = [Environment]::GetFolderPath('Programs')
     if ([string]::IsNullOrWhiteSpace($programsDir)) {
         $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
     }
-    $startLnk = Join-Path $programsDir '白洞.lnk'
+    $startLnk = Join-Path $programsDir 'Whitehole.lnk'
     New-AppShortcut -ShortcutPath $startLnk -ExePath $TargetExe -WorkDir $ResolvedInstallDir -IconPath $TargetIco
     $createdShortcuts += $startLnk
+    Remove-LegacyShortcutIfOwned -ShortcutPath (Join-Path $programsDir '白洞.lnk') -OwnedExePaths $ownedLegacyExePaths
 }
 
 Write-Host '[4/4] Install completed:'

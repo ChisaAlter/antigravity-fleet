@@ -1,10 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AVATAR_PRESETS,
   parseCaptainAvatarSpec,
   type CaptainId,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
+import { formatShortcut } from '../platform';
 import {
   AVATAR_PRESET_ICONS,
   CaptainAvatar,
@@ -22,6 +31,14 @@ import {
 } from './Icons';
 
 export type AvatarStudioTab = 'preset' | 'emoji' | 'initial' | 'image';
+
+export interface AvatarStudioHandle {
+  /**
+   * Commit any unapplied crop on the custom image tab via `desktop.saveAvatar`
+   * and return the resolved avatar spec for form submission.
+   */
+  commitPendingAvatar: () => Promise<string>;
+}
 
 export interface AvatarStudioProps {
   /** Current persisted avatar spec (`helm`, `preset:helm`, `emoji:🚀`, `initial:架构`, `asset:...`) */
@@ -334,17 +351,20 @@ function tabKindLabel(tab: AvatarStudioTab): string {
   }
 }
 
-export const AvatarStudio: React.FC<AvatarStudioProps> = ({
-  avatar,
-  accentColor = '',
-  captainName = '',
-  captainId,
-  mode = 'full',
-  disabled = false,
-  onAvatarChange,
-  onAccentColorChange,
-  onUploadingChange,
-}) => {
+export const AvatarStudio = forwardRef<AvatarStudioHandle, AvatarStudioProps>(function AvatarStudio(
+  {
+    avatar,
+    accentColor = '',
+    captainName = '',
+    captainId,
+    mode = 'full',
+    disabled = false,
+    onAvatarChange,
+    onAccentColorChange,
+    onUploadingChange,
+  },
+  ref,
+) {
   const compact = mode === 'compact';
   const cropViewSize = compact ? 168 : 200;
   const spec = useMemo(() => parseCaptainAvatarSpec(avatar), [avatar]);
@@ -383,6 +403,20 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
     baseOffsetX: number;
     baseOffsetY: number;
   } | null>(null);
+  const activeTabRef = useRef(activeTab);
+  const avatarRef = useRef(avatar);
+  const cropSourceRef = useRef(cropSource);
+  const cropTransformRef = useRef(cropTransform);
+  const captainIdRef = useRef(captainId);
+  const onAvatarChangeRef = useRef(onAvatarChange);
+  const inFlightSaveRef = useRef<Promise<string> | null>(null);
+
+  activeTabRef.current = activeTab;
+  avatarRef.current = avatar;
+  cropSourceRef.current = cropSource;
+  cropTransformRef.current = cropTransform;
+  captainIdRef.current = captainId;
+  onAvatarChangeRef.current = onAvatarChange;
 
   // Keep hexDraft in sync when parent resets or switches captain
   useEffect(() => {
@@ -782,24 +816,58 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
     });
   };
 
+  const commitCropSource = useCallback((): Promise<string> => {
+    if (inFlightSaveRef.current) {
+      return inFlightSaveRef.current;
+    }
+    const source = cropSourceRef.current;
+    if (activeTabRef.current !== 'image' || !source) {
+      return Promise.resolve(avatarRef.current);
+    }
+    const transform = cropTransformRef.current;
+    const targetCaptainId = captainIdRef.current;
+    const run = (async () => {
+      setSavingImage(true);
+      setErrorMsg(null);
+      try {
+        const exported = exportCroppedAvatarDataUrl(source, transform, cropViewSize);
+        const saved = await bridge.saveAvatar({
+          data: exported.dataUrl,
+          mimeType: exported.mimeType,
+          ...(targetCaptainId ? { captainId: targetCaptainId } : {}),
+        });
+        avatarRef.current = saved.avatar;
+        cropSourceRef.current = null;
+        onAvatarChangeRef.current(saved.avatar);
+        setCropSource(null);
+        setSavedSizeHint(`已应用裁切 (${formatByteSize(exported.bytes)})，提交后生效`);
+        return saved.avatar;
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        throw err;
+      } finally {
+        inFlightSaveRef.current = null;
+        setSavingImage(false);
+      }
+    })();
+    inFlightSaveRef.current = run;
+    return run;
+  }, [cropViewSize]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      commitPendingAvatar: commitCropSource,
+    }),
+    [commitCropSource],
+  );
+
   const handleConfirmCropSave = async () => {
     if (!cropSource || disabled || savingImage) return;
-    setSavingImage(true);
-    setErrorMsg(null);
     try {
-      const exported = exportCroppedAvatarDataUrl(cropSource, cropTransform, cropViewSize);
-      const saved = await bridge.saveAvatar({
-        data: exported.dataUrl,
-        mimeType: exported.mimeType,
-        ...(captainId ? { captainId } : {}),
-      });
-      onAvatarChange(saved.avatar);
-      setCropSource(null);
-      setSavedSizeHint(`已保存头像 (${formatByteSize(exported.bytes)})`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingImage(false);
+      await commitCropSource();
+    } catch {
+      // Error banner is populated inside commitCropSource.
     }
   };
 
@@ -833,7 +901,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
       return;
     }
     if (activeTab === 'image' && !isTextInput) {
-      setErrorMsg('剪贴板中未检测到图片内容（可截图后 Ctrl+V 粘贴）');
+      setErrorMsg(`剪贴板中未检测到图片内容（可截图后 ${formatShortcut('V')} 粘贴）`);
     }
   };
 
@@ -947,6 +1015,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
   };
 
   const displayName = captainName.trim() || '船长';
+  const hasPendingImageCrop = activeTab === 'image' && Boolean(cropSource);
 
   return (
     <div
@@ -957,12 +1026,12 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
       {/* Live Size Comparison Preview Strip */}
       <div className="avatar-preview-strip">
         <div className="avatar-preview-sizes">
-          {cropSource && activeTab === 'image' ? (
+          {hasPendingImageCrop ? (
             <div className="avatar-preview-item">
               <canvas
                 ref={previewThumbRef}
                 className="avatar-crop-live-thumb"
-                style={{ width: 44, height: 44, borderRadius: 10 }}
+                style={{ width: 44, height: 44, borderRadius: 4 }}
               />
               <span className="avatar-preview-cap">裁切实时预览</span>
             </div>
@@ -974,6 +1043,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
                   name={displayName}
                   accentColor={accentColor}
                   size={compact ? 38 : 44}
+                  flat
                 />
                 {!compact && <span className="avatar-preview-cap">大尺寸</span>}
               </div>
@@ -983,6 +1053,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
                   name={displayName}
                   accentColor={accentColor}
                   size={compact ? 26 : 32}
+                  flat
                 />
                 {!compact && <span className="avatar-preview-cap">侧栏</span>}
               </div>
@@ -992,6 +1063,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
                   name={displayName}
                   accentColor={accentColor}
                   size={18}
+                  flat
                 />
                 {!compact && <span className="avatar-preview-cap">标签页</span>}
               </div>
@@ -1001,9 +1073,11 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
 
         <div className="avatar-preview-meta">
           <div className="avatar-preview-kind">
-            <span className="badge primary">{tabKindLabel(specToStudioTab(avatar))}</span>
+            <span className="avatar-preview-kind-label">
+              {hasPendingImageCrop ? '自定义图片 · 待保存' : tabKindLabel(specToStudioTab(avatar))}
+            </span>
             {normalizedHex && (
-              <span className="avatar-preview-color-pill">
+              <span className="avatar-preview-color-meta">
                 <span
                   className="avatar-preview-color-dot"
                   style={{ background: normalizedHex }}
@@ -1012,7 +1086,9 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
               </span>
             )}
           </div>
-          {savedSizeHint && <span className="avatar-saved-hint">{savedSizeHint}</span>}
+          {spec.kind === 'asset' && !hasPendingImageCrop && savedSizeHint && (
+            <span className="avatar-saved-hint">{savedSizeHint}</span>
+          )}
         </div>
       </div>
 
@@ -1274,7 +1350,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
                   </label>
 
                   <div className="avatar-crop-hint">
-                    拖拽平移构图 · 滚轮缩放 · 导出 256×256 WebP
+                    拖拽平移构图 · 滚轮缩放 · 提交表单时自动裁切保存
                   </div>
 
                   <div className="avatar-crop-actions">
@@ -1303,7 +1379,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
                       onClick={() => void handleConfirmCropSave()}
                     >
                       <IconCheck size={12} />
-                      <span>{savingImage ? '保存中…' : '确认裁切并保存'}</span>
+                      <span>{savingImage ? '处理中…' : '应用裁切'}</span>
                     </button>
                   </div>
                 </div>
@@ -1333,7 +1409,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
               <div className="avatar-dropzone-title">
                 {spec.kind === 'asset'
                   ? '已启用本地自定义头像 · 点击更换新图片'
-                  : '点击选择本地图片、拖拽图片到此框，或聚焦按 Ctrl+V 粘贴'}
+                  : `点击选择本地图片、拖拽图片到此框，或聚焦按 ${formatShortcut('V')} 粘贴`}
               </div>
               <div className="avatar-dropzone-sub">
                 支持 PNG / JPEG / WebP / GIF（≤ 10 MiB），自动裁切压缩至 256×256（≤ 256 KiB）
@@ -1364,7 +1440,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
             </div>
           )}
 
-          {renderAccentPalette('图片边框与光晕色', '默认边框')}
+          {renderAccentPalette('图片边框色', '默认边框')}
         </div>
       )}
 
@@ -1376,4 +1452,6 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
       )}
     </div>
   );
-};
+});
+
+AvatarStudio.displayName = 'AvatarStudio';

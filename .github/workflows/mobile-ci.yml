@@ -45,6 +45,9 @@ jobs:
 
       - name: Run Go relay & desktop test suite
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           go vet -C relay ./...
           go test -C relay -count=1 ./...
@@ -109,7 +112,9 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ""
 
       - name: Install Android NDK & build tools
         run: |

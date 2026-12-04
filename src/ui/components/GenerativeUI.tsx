@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { bridge } from '../bridge';
+import { copyTextSafe, isSafeHttpUrl, readDocumentIsDark, useDocumentDarkMode } from '../utils/dom';
 import {
   DotMatrix3x3,
   IconAlertCircle,
@@ -18,98 +19,25 @@ import {
   IconSparkles,
 } from './Icons';
 
-// ============================================================================
-// Unified Safe Host Actions & Bounded In-Memory State Cache
-// ============================================================================
+import {
+  getGenUiCachedState,
+  resolvePathAgainstBase,
+  setGenUiCachedState,
+  type GenUiBridgeTab,
+  type GenUiHostAction,
+} from './chat/genUiHelpers';
 
-export type GenUiBridgeTab = 'overview' | 'tasks' | 'drive' | 'artifacts';
-
-export type GenUiHostAction =
-  | {
-      type: 'fill_prompt';
-      text: string;
-      source?: string;
-      context?: unknown;
-    }
-  | {
-      type: 'send_prompt';
-      text: string;
-      requireConfirm?: boolean;
-      source?: string;
-      context?: unknown;
-    }
-  | {
-      type: 'open_file';
-      path: string;
-      line?: number;
-    }
-  | {
-      type: 'focus_crew';
-      crewId?: string;
-      crewCode?: string;
-      openDiff?: boolean;
-    }
-  | {
-      type: 'open_bridge_tab';
-      tab: GenUiBridgeTab;
-    }
-  | {
-      type: 'copy';
-      text: string;
-    };
-
-const GENUI_STATE_CACHE = new Map<string, unknown>();
-const MAX_GENUI_STATE_CACHE = 400;
-
-export function getGenUiCachedState<T>(key: string | undefined, fallback: T): T {
-  if (!key) return fallback;
-  if (!GENUI_STATE_CACHE.has(key)) return fallback;
-  const val = GENUI_STATE_CACHE.get(key) as T;
-  GENUI_STATE_CACHE.delete(key);
-  GENUI_STATE_CACHE.set(key, val);
-  return val;
-}
-
-export function setGenUiCachedState<T>(key: string | undefined, value: T): void {
-  if (!key) return;
-  if (GENUI_STATE_CACHE.has(key)) {
-    GENUI_STATE_CACHE.delete(key);
-  } else if (GENUI_STATE_CACHE.size >= MAX_GENUI_STATE_CACHE) {
-    const oldest = GENUI_STATE_CACHE.keys().next().value;
-    if (oldest !== undefined) GENUI_STATE_CACHE.delete(oldest);
-  }
-  GENUI_STATE_CACHE.set(key, value);
-}
+export {
+  getGenUiCachedState,
+  resolvePathAgainstBase,
+  setGenUiCachedState,
+  type GenUiBridgeTab,
+  type GenUiHostAction,
+};
 
 // ============================================================================
 // Shared Helpers
 // ============================================================================
-
-function copyPlainText(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard
-      .writeText(text)
-      .then(() => true)
-      .catch(() => fallbackCopy(text));
-  }
-  return Promise.resolve(fallbackCopy(text));
-}
-
-function fallbackCopy(text: string): boolean {
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 function sanitizeDownloadFilename(rawName: string, fallbackName: string): string {
   const base = rawName
@@ -171,48 +99,10 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-const SAFE_HTTP_URL_RE = /^https?:\/\/\S+$/i;
-
-function isSafeHttpUrl(raw: string): boolean {
-  if (!SAFE_HTTP_URL_RE.test(raw.trim())) return false;
-  try {
-    const parsed = new URL(raw.trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-export function resolvePathAgainstBase(rawPath: string, baseDir?: string): string {
-  const cleaned = rawPath.trim();
-  if (!cleaned) return '';
-  if (/^file:\/\//i.test(cleaned)) {
-    const withoutScheme = cleaned.replace(/^file:\/\//i, '').split('#')[0];
-    let decoded = withoutScheme;
-    try {
-      decoded = decodeURIComponent(withoutScheme);
-    } catch {
-      // keep raw
-    }
-    return /^\/[A-Za-z]:/.test(decoded)
-      ? decoded.slice(1).replace(/\//g, '\\')
-      : /^[A-Za-z]:/.test(decoded)
-        ? decoded.replace(/\//g, '\\')
-        : decoded;
-  }
-  if (/^[A-Za-z]:[\\/]|^\/|^\\\\/.test(cleaned) || !baseDir?.trim()) {
-    return cleaned;
-  }
-  const rel = cleaned.replace(/^\.[\\/]+/, '');
-  const normBase = baseDir.trim().replace(/[\\/]+$/, '');
-  const sep = normBase.includes('\\') && !normBase.startsWith('/') ? '\\' : '/';
-  return `${normBase}${sep}${sep === '\\' ? rel.replace(/\//g, '\\') : rel.replace(/\\/g, '/')}`;
-}
-
 function emitHostActionFallback(action: GenUiHostAction): void {
   switch (action.type) {
     case 'copy':
-      void copyPlainText(action.text);
+      void copyTextSafe(action.text);
       break;
     case 'fill_prompt':
       if (typeof window !== 'undefined') {
@@ -312,7 +202,7 @@ const CopyButton: React.FC<{ text: string; label?: string }> = ({ text, label = 
       type="button"
       className={`genui-action-btn ${copied ? 'active' : ''}`}
       onClick={() => {
-        void copyPlainText(text).then((ok) => {
+        void copyTextSafe(text).then((ok) => {
           if (!ok) return;
           setCopied(true);
           if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -705,7 +595,7 @@ const GenUiTable: React.FC<{
         `| ${columns.map((_, idx) => escapeMarkdownTableCell(asString(cells[idx] ?? ''))).join(' | ')} |`,
     );
     const md = [header, divider, ...rows].join('\n');
-    void copyPlainText(md).then((ok) => {
+    void copyTextSafe(md).then((ok) => {
       if (!ok) return;
       setCopiedMd(true);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -1269,7 +1159,7 @@ const GenUiKvGrid: React.FC<{
                   className="genui-kv-copy-btn"
                   title="复制值"
                   onClick={() => {
-                    void copyPlainText(entry.value).then((ok) => {
+                    void copyTextSafe(entry.value).then((ok) => {
                       if (!ok) return;
                       setCopiedIdx(idx);
                       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -1616,15 +1506,6 @@ const DEFAULT_WIDGET_CAP_PX = 520;
 const MIN_WIDGET_HEIGHT_PX = 120;
 const MAX_WIDGET_HEIGHT_PX = 1200;
 
-function readDocumentIsDark(): boolean {
-  if (typeof document === 'undefined') return false;
-  const el = document.documentElement;
-  return (
-    el.getAttribute('data-theme') === 'dark' ||
-    el.classList.contains('dark')
-  );
-}
-
 function readHostGenerativeUiThemeVars(isDark: boolean): Record<string, string> {
   const cs =
     typeof document !== 'undefined' && typeof getComputedStyle === 'function'
@@ -1900,7 +1781,7 @@ function parseWidgetProposal(rawPayload: unknown): PendingWidgetProposal | null 
   };
 }
 
-export const SandboxedWidgetFrame: React.FC<{
+const SandboxedWidgetFrame: React.FC<{
   html: string;
   title?: string;
   badgeText?: string;
@@ -1927,6 +1808,8 @@ export const SandboxedWidgetFrame: React.FC<{
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const modalIframeRef = useRef<HTMLIFrameElement>(null);
   const initialDarkRef = useRef<boolean>(readDocumentIsDark());
+  const isDark = useDocumentDarkMode();
+  const prevDarkRef = useRef<boolean>(isDark);
 
   const [contentHeight, setContentHeight] = useState<number>(220);
   const [manualHeightPx, setManualHeightPx] = useState<number | null>(() => cachedInit.manualHeightPx);
@@ -1970,41 +1853,28 @@ export const SandboxedWidgetFrame: React.FC<{
 
   const pushThemeToWindow = useCallback((win: Window | null | undefined, targetId: string) => {
     if (!win) return;
-    const isDark = readDocumentIsDark();
+    const darkNow = readDocumentIsDark();
     win.postMessage(
       {
         type: 'captain-theme-update',
         widgetId: targetId,
-        isDark,
-        vars: readHostGenerativeUiThemeVars(isDark),
+        isDark: darkNow,
+        vars: readHostGenerativeUiThemeVars(darkNow),
       },
       '*',
     );
   }, []);
 
-  // Sync host data-theme mutations to sandboxed iframe in real time
+  // Sync host data-theme mutations to sandboxed iframe in real time via shared singleton observer
   useEffect(() => {
-    const syncBoth = () => {
-      window.requestAnimationFrame(() => {
-        pushThemeToWindow(iframeRef.current?.contentWindow, widgetId);
-        pushThemeToWindow(modalIframeRef.current?.contentWindow, modalWidgetId);
-      });
-    };
-
-    const observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.attributeName === 'data-theme' || m.attributeName === 'class') {
-          syncBoth();
-          break;
-        }
-      }
+    if (prevDarkRef.current === isDark) return;
+    prevDarkRef.current = isDark;
+    const raf = window.requestAnimationFrame(() => {
+      pushThemeToWindow(iframeRef.current?.contentWindow, widgetId);
+      pushThemeToWindow(modalIframeRef.current?.contentWindow, modalWidgetId);
     });
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'class'],
-    });
-    return () => observer.disconnect();
-  }, [widgetId, modalWidgetId, pushThemeToWindow]);
+    return () => window.cancelAnimationFrame(raf);
+  }, [isDark, widgetId, modalWidgetId, pushThemeToWindow]);
 
   // Listen for iframe ResizeObserver height reports and controlled window.captainUI SDK messages
   useEffect(() => {
@@ -2044,7 +1914,7 @@ export const SandboxedWidgetFrame: React.FC<{
         } else if (actionName === 'copy') {
           const text = asString(data.text);
           if (!text) return;
-          void copyPlainText(text).then((ok) => {
+          void copyTextSafe(text).then((ok) => {
             if (ok) flashSdkNotice('已复制内容到剪贴板');
           });
         } else if (actionName === 'download') {

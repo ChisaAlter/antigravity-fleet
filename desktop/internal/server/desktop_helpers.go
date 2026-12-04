@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -13,8 +14,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 
 	"agy-captain-desktop/internal/acp"
@@ -79,32 +83,36 @@ type WorkspaceFileEntry struct {
 	Size  int64  `json:"size"`
 }
 
-// openExternalURL opens an http:// or https:// URL using the OS default browser (fallback when no MyGo callback).
-func openExternalURL(rawURL string) error {
+// ValidateExternalURL validates and normalizes an http:// or https:// URL.
+func ValidateExternalURL(rawURL string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
-		return errors.New("url 不能为空")
+		return "", errors.New("url 不能为空")
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("无效的 URL: %w", err)
+		return "", fmt.Errorf("无效的 URL: %w", err)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("出于安全限制，仅允许打开 http/https 链接（当前协议：%s）", parsed.Scheme)
+		return "", fmt.Errorf("出于安全限制，仅允许打开 http/https 链接（当前协议：%s）", parsed.Scheme)
 	}
 	if parsed.Host == "" {
-		return errors.New("URL 缺少有效主机名")
+		return "", errors.New("URL 缺少有效主机名")
 	}
+	return parsed.String(), nil
+}
 
+// OpenExternalURLNormalized opens an already-validated http/https URL using the OS default browser.
+func OpenExternalURLNormalized(normalizedURL string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", parsed.String())
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", normalizedURL)
 	case "darwin":
-		cmd = exec.Command("open", parsed.String())
+		cmd = exec.Command("open", normalizedURL)
 	default:
-		cmd = exec.Command("xdg-open", parsed.String())
+		cmd = exec.Command("xdg-open", normalizedURL)
 	}
 	applyHideWindow(cmd)
 	if err := cmd.Start(); err != nil {
@@ -114,20 +122,24 @@ func openExternalURL(rawURL string) error {
 	return nil
 }
 
-// openLocalPath opens an existing local file or directory in the OS file manager / default app (fallback).
-func openLocalPath(rawPath string) error {
-	abs, info, err := resolveExistingLocalPath(rawPath)
+// OpenExternalURL validates and opens an http:// or https:// URL using the OS default browser.
+func OpenExternalURL(rawURL string) error {
+	normalized, err := ValidateExternalURL(rawURL)
 	if err != nil {
 		return err
 	}
+	return OpenExternalURLNormalized(normalized)
+}
 
+// OpenLocalPathResolved opens a pre-resolved existing local file or directory in the OS default app.
+func OpenLocalPathResolved(abs string, isDir bool) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		if info.IsDir() {
+		if isDir {
 			cmd = exec.Command("explorer.exe", abs)
 		} else {
-			cmd = exec.Command("cmd.exe", "/c", "start", "", abs)
+			cmd = exec.Command("rundll32.exe", "shell32.dll,ShellExec_RunDLL", abs)
 		}
 	case "darwin":
 		cmd = exec.Command("open", abs)
@@ -142,17 +154,21 @@ func openLocalPath(rawPath string) error {
 	return nil
 }
 
-// showItemInFolder reveals a local file or directory in the OS file explorer (fallback).
-func showItemInFolder(rawPath string) error {
-	abs, info, err := resolveExistingLocalPath(rawPath)
+// OpenLocalPath opens an existing local file or directory in the OS file manager / default app.
+func OpenLocalPath(rawPath string) error {
+	abs, info, err := ResolveExistingLocalPath(rawPath)
 	if err != nil {
 		return err
 	}
+	return OpenLocalPathResolved(abs, info.IsDir())
+}
 
+// ShowItemInFolderResolved reveals a pre-resolved local file or opens a directory in the OS file explorer.
+func ShowItemInFolderResolved(abs string, isDir bool) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		if info.IsDir() {
+		if isDir {
 			cmd = exec.Command("explorer.exe", abs)
 		} else {
 			cmd = exec.Command("explorer.exe", "/select,"+abs)
@@ -161,7 +177,7 @@ func showItemInFolder(rawPath string) error {
 		cmd = exec.Command("open", "-R", abs)
 	default:
 		targetDir := abs
-		if !info.IsDir() {
+		if !isDir {
 			targetDir = filepath.Dir(abs)
 		}
 		cmd = exec.Command("xdg-open", targetDir)
@@ -174,7 +190,17 @@ func showItemInFolder(rawPath string) error {
 	return nil
 }
 
-func resolveExistingLocalPath(rawPath string) (string, os.FileInfo, error) {
+// ShowItemInFolder reveals a local file or directory in the OS file explorer.
+func ShowItemInFolder(rawPath string) error {
+	abs, info, err := ResolveExistingLocalPath(rawPath)
+	if err != nil {
+		return err
+	}
+	return ShowItemInFolderResolved(abs, info.IsDir())
+}
+
+// ResolveExistingLocalPath decodes an optional file:/// URI and checks that the local path exists.
+func ResolveExistingLocalPath(rawPath string) (string, os.FileInfo, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
 		return "", nil, errors.New("路径不能为空")
@@ -182,7 +208,7 @@ func resolveExistingLocalPath(rawPath string) (string, os.FileInfo, error) {
 
 	resolved := trimmed
 	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		p, err := fileURIToLocalPath(trimmed)
+		p, err := DecodeFileURIToPath(trimmed)
 		if err != nil {
 			return "", nil, err
 		}
@@ -201,7 +227,8 @@ func resolveExistingLocalPath(rawPath string) (string, os.FileInfo, error) {
 	return abs, info, nil
 }
 
-func fileURIToLocalPath(rawURI string) (string, error) {
+// DecodeFileURIToPath safely decodes a local file:/// URI into a cleaned OS file path.
+func DecodeFileURIToPath(rawURI string) (string, error) {
 	u, err := url.Parse(rawURI)
 	if err != nil {
 		return "", fmt.Errorf("无效的 file:/// URI: %w", err)
@@ -333,6 +360,29 @@ func isInsideStoreDataDir(st *store.Store, rawTarget string) bool {
 	return isInsideDirTree(st.DataDir(), rawTarget)
 }
 
+func isPathInAnyRoot(roots []string, target string) bool {
+	for _, root := range roots {
+		if isPathInside(root, target) {
+			return true
+		}
+	}
+	return false
+}
+
+const previewRootsCacheTTL = 5 * time.Second
+
+type cachedPreviewRootsEntry struct {
+	candidates []string
+	normalized []string
+	realRoots  []string
+	expiresAt  time.Time
+}
+
+var (
+	previewRootsMu    sync.Mutex
+	previewRootsCache = make(map[*store.Store]cachedPreviewRootsEntry)
+)
+
 func collectAllowedPreviewRoots(st *store.Store) ([]string, []string) {
 	var candidates []string
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
@@ -370,6 +420,16 @@ func collectAllowedPreviewRoots(st *store.Store) ([]string, []string) {
 		}
 	}
 
+	now := time.Now()
+	previewRootsMu.Lock()
+	if entry, ok := previewRootsCache[st]; ok && now.Before(entry.expiresAt) && slices.Equal(entry.candidates, candidates) {
+		normCopy := slices.Clone(entry.normalized)
+		realCopy := slices.Clone(entry.realRoots)
+		previewRootsMu.Unlock()
+		return normCopy, realCopy
+	}
+	previewRootsMu.Unlock()
+
 	seen := make(map[string]bool, len(candidates))
 	normalized := make([]string, 0, len(candidates))
 	realRoots := make([]string, 0, len(candidates))
@@ -396,6 +456,19 @@ func collectAllowedPreviewRoots(st *store.Store) ([]string, []string) {
 			realRoots = append(realRoots, filepath.Clean(realRoot))
 		}
 	}
+
+	previewRootsMu.Lock()
+	if len(previewRootsCache) > 64 {
+		clear(previewRootsCache)
+	}
+	previewRootsCache[st] = cachedPreviewRootsEntry{
+		candidates: candidates,
+		normalized: slices.Clone(normalized),
+		realRoots:  slices.Clone(realRoots),
+		expiresAt:  time.Now().Add(previewRootsCacheTTL),
+	}
+	previewRootsMu.Unlock()
+
 	return normalized, realRoots
 }
 
@@ -492,7 +565,7 @@ func readFilePreviewWithOptions(st *store.Store, rawPath string, maxBytes int, a
 
 	localPath := trimmed
 	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		decoded, err := fileURIToLocalPath(trimmed)
+		decoded, err := DecodeFileURIToPath(trimmed)
 		if err != nil {
 			return nil, &RPCError{Code: "INVALID_PARAMS", Message: err.Error()}
 		}
@@ -513,13 +586,7 @@ func readFilePreviewWithOptions(st *store.Store, rawPath string, maxBytes int, a
 	}
 
 	allowedRoots, realRoots := collectAllowedPreviewRoots(st)
-	inside := false
-	for _, root := range allowedRoots {
-		if isPathInside(root, absLocal) {
-			inside = true
-			break
-		}
-	}
+	inside := isPathInAnyRoot(allowedRoots, absLocal)
 
 	allowExternalImage := allowExternal && !inside && isSafeExternalImageExt(filepath.Ext(absLocal))
 	if !inside && !allowExternalImage {
@@ -547,17 +614,8 @@ func readFilePreviewWithOptions(st *store.Store, rawPath string, maxBytes int, a
 		if !isSafeExternalImageExt(filepath.Ext(realTarget)) {
 			return nil, &RPCError{Code: "FORBIDDEN", Message: "符号链接逃逸：工作区外仅允许读取受支持的 raster 图片文件"}
 		}
-	} else {
-		realInside := false
-		for _, root := range realRoots {
-			if isPathInside(root, realTarget) {
-				realInside = true
-				break
-			}
-		}
-		if !realInside {
-			return nil, &RPCError{Code: "FORBIDDEN", Message: "符号链接逃逸：目标文件真实路径不在允许的目录内"}
-		}
+	} else if !isPathInAnyRoot(realRoots, realTarget) {
+		return nil, &RPCError{Code: "FORBIDDEN", Message: "符号链接逃逸：目标文件真实路径不在允许的目录内"}
 	}
 
 	info, err := os.Stat(realTarget)
@@ -645,23 +703,24 @@ func readFilePreviewWithOptions(st *store.Store, rawPath string, maxBytes int, a
 	return res, nil
 }
 
-// listWorkspaceFiles lists relative paths inside dir for @ file mentions and quick pickers.
-func listWorkspaceFiles(rawDir, query string, limit int) (string, []WorkspaceFileEntry, *RPCError) {
+// listWorkspaceFiles lists relative paths inside dir via bounded breadth-first search
+// so top-level and shallow source files surface ahead of deep dot/vendor trees.
+func listWorkspaceFiles(rawDir, query string, limit int) (string, []WorkspaceFileEntry, bool, *RPCError) {
 	trimmed := strings.TrimSpace(rawDir)
 	if trimmed == "" {
-		return "", nil, &RPCError{Code: "INVALID_PARAMS", Message: "工作区路径不能为空"}
+		return "", nil, false, &RPCError{Code: "INVALID_PARAMS", Message: "工作区路径不能为空"}
 	}
 	absDir, err := filepath.Abs(trimmed)
 	if err != nil {
-		return "", nil, &RPCError{Code: "INVALID_WORKSPACE", Message: "无效的工作区路径"}
+		return "", nil, false, &RPCError{Code: "INVALID_WORKSPACE", Message: "无效的工作区路径"}
 	}
 	absDir = filepath.Clean(absDir)
 	if store.IsRestrictedSystemDir(absDir) {
-		return "", nil, &RPCError{Code: "FORBIDDEN", Message: fmt.Sprintf("拒绝遍历受限系统目录: %s", absDir)}
+		return "", nil, false, &RPCError{Code: "FORBIDDEN", Message: fmt.Sprintf("拒绝遍历受限系统目录: %s", absDir)}
 	}
 	info, err := os.Stat(absDir)
 	if err != nil || !info.IsDir() {
-		return "", nil, &RPCError{Code: "INVALID_WORKSPACE", Message: fmt.Sprintf("目录不存在或不是有效目录: %s", absDir)}
+		return "", nil, false, &RPCError{Code: "INVALID_WORKSPACE", Message: fmt.Sprintf("目录不存在或不是有效目录: %s", absDir)}
 	}
 
 	if limit <= 0 {
@@ -689,65 +748,183 @@ func listWorkspaceFiles(rawDir, query string, limit int) (string, []WorkspaceFil
 		"venv":         true,
 		".next":        true,
 		".cache":       true,
+		".idea":        true,
+		".vscode":      true,
 	}
 
-	entries := make([]WorkspaceFileEntry, 0, minInt(limit, 128))
-	stopWalk := errors.New("limit reached")
+	maxBFSDepth := 8
+	maxBFSScanned := 6000
+	var deadline time.Time
+	if q != "" {
+		maxBFSDepth = 16
+		maxBFSScanned = 25000
+		deadline = time.Now().Add(2 * time.Second)
+	}
+	type bfsDir struct {
+		abs   string
+		rel   string
+		depth int
+	}
+	type scoredEntry struct {
+		entry WorkspaceFileEntry
+		depth int
+		score int
+	}
 
-	_ = filepath.WalkDir(absDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
+	scoreMatch := func(entry WorkspaceFileEntry, depth int) int {
+		if q == "" {
+			// When unfiltered, prefer shallow non-hidden files/dirs over deep or dot-prefixed entries.
+			s := depth * 100
+			if strings.HasPrefix(entry.Path, ".") {
+				s += 500
+			}
+			if entry.IsDir {
+				s += 5
+			}
+			return s
 		}
-		if p == absDir {
-			return nil
+		nameLow := strings.ToLower(entry.Name)
+		pathLow := strings.ToLower(entry.Path)
+		if nameLow == q {
+			return depth
 		}
-		name := d.Name()
-		if d.IsDir() && skipDirs[strings.ToLower(name)] {
-			return filepath.SkipDir
+		if strings.HasPrefix(nameLow, q) {
+			return 100 + depth
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			resolved, rErr := filepath.EvalSymlinks(p)
-			if rErr != nil || !isPathInside(realRoot, resolved) {
-				if d.IsDir() {
-					return filepath.SkipDir
+		if strings.Contains(nameLow, q) {
+			return 200 + depth
+		}
+		if strings.HasPrefix(pathLow, q) {
+			return 300 + depth
+		}
+		return 400 + depth
+	}
+
+	queue := []bfsDir{{abs: absDir, rel: "", depth: 0}}
+	var candidates []scoredEntry
+	scanned := 0
+	truncated := false
+	stopScan := false
+
+	scanDirectory := func(cur bfsDir) {
+		f, openErr := os.Open(cur.abs)
+		if openErr != nil {
+			return
+		}
+		defer f.Close()
+
+		for {
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				truncated = true
+				stopScan = true
+				return
+			}
+			batch, readErr := f.ReadDir(256)
+			if len(batch) == 0 {
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					return
 				}
-				return nil
+				return
+			}
+			for _, d := range batch {
+				if scanned >= maxBFSScanned {
+					truncated = true
+					stopScan = true
+					return
+				}
+				name := d.Name()
+				if name == "" || name == "." || name == ".." {
+					continue
+				}
+				fullPath := filepath.Join(cur.abs, name)
+				isDir := d.IsDir()
+				if d.Type()&fs.ModeSymlink != 0 {
+					resolved, rErr := filepath.EvalSymlinks(fullPath)
+					if rErr != nil || !isPathInside(realRoot, resolved) {
+						continue
+					}
+					if targetInfo, sErr := os.Stat(resolved); sErr == nil {
+						isDir = targetInfo.IsDir()
+					}
+				}
+				if isDir && skipDirs[strings.ToLower(name)] {
+					continue
+				}
+				relPath := name
+				if cur.rel != "" {
+					relPath = cur.rel + "/" + name
+				}
+				scanned++
+
+				if isDir {
+					if cur.depth+1 < maxBFSDepth {
+						queue = append(queue, bfsDir{abs: fullPath, rel: relPath, depth: cur.depth + 1})
+					} else {
+						truncated = true
+					}
+				}
+
+				if q != "" && !strings.Contains(strings.ToLower(relPath), q) {
+					continue
+				}
+				var size int64
+				if !isDir {
+					if fi, fErr := d.Info(); fErr == nil {
+						size = fi.Size()
+					}
+				}
+				entry := WorkspaceFileEntry{
+					Path:  relPath,
+					Name:  name,
+					IsDir: isDir,
+					Size:  size,
+				}
+				candidates = append(candidates, scoredEntry{
+					entry: entry,
+					depth: cur.depth + 1,
+					score: scoreMatch(entry, cur.depth+1),
+				})
+				if q == "" && cur.depth >= 2 && len(candidates) >= limit*4 {
+					truncated = true
+					stopScan = true
+					return
+				}
+			}
+			if errors.Is(readErr, io.EOF) {
+				return
 			}
 		}
-		rel, rErr := filepath.Rel(absDir, p)
-		if rErr != nil || strings.HasPrefix(rel, "..") {
-			return nil
+	}
+
+	for len(queue) > 0 && !stopScan {
+		if scanned >= maxBFSScanned || (!deadline.IsZero() && time.Now().After(deadline)) {
+			truncated = true
+			break
 		}
-		relSlash := filepath.ToSlash(rel)
-		if q != "" && !strings.Contains(strings.ToLower(relSlash), q) {
-			return nil
+		cur := queue[0]
+		queue = queue[1:]
+		scanDirectory(cur)
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score < candidates[j].score
 		}
-		var size int64
-		if !d.IsDir() {
-			if fi, err := d.Info(); err == nil {
-				size = fi.Size()
-			}
+		if candidates[i].entry.IsDir != candidates[j].entry.IsDir {
+			return candidates[i].entry.IsDir
 		}
-		entries = append(entries, WorkspaceFileEntry{
-			Path:  relSlash,
-			Name:  name,
-			IsDir: d.IsDir(),
-			Size:  size,
-		})
-		if len(entries) >= limit {
-			return stopWalk
-		}
-		return nil
+		return candidates[i].entry.Path < candidates[j].entry.Path
 	})
 
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].IsDir != entries[j].IsDir {
-			return entries[i].IsDir
-		}
-		return entries[i].Path < entries[j].Path
-	})
-
-	return absDir, entries, nil
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+		truncated = true
+	}
+	entries := make([]WorkspaceFileEntry, len(candidates))
+	for i, c := range candidates {
+		entries[i] = c.entry
+	}
+	return absDir, entries, truncated, nil
 }
 
 // buildPromptBlocks converts user text and multimodal attachments into ACP ContentBlocks (local policy).
@@ -907,7 +1084,7 @@ func resolveSafeAttachmentPathWithPolicy(st *store.Store, isRemote bool, rawPath
 		return "", nil, errors.New("附件路径不能为空")
 	}
 	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		decoded, err := fileURIToLocalPath(trimmed)
+		decoded, err := DecodeFileURIToPath(trimmed)
 		if err != nil {
 			return "", nil, err
 		}
@@ -941,22 +1118,7 @@ func resolveSafeAttachmentPathWithPolicy(st *store.Store, isRemote bool, rawPath
 	}
 	if isRemote {
 		allowedRoots, realRoots := collectAllowedPreviewRoots(st)
-		inAllowed := false
-		for _, r := range allowedRoots {
-			if isPathInside(r, abs) {
-				inAllowed = true
-				break
-			}
-		}
-		if !inAllowed {
-			for _, r := range realRoots {
-				if isPathInside(r, abs) {
-					inAllowed = true
-					break
-				}
-			}
-		}
-		if !inAllowed {
+		if !isPathInAnyRoot(allowedRoots, abs) && !isPathInAnyRoot(realRoots, abs) {
 			return "", nil, errors.New("远程附件路径必须在已注册的工作区或船长 Drive 目录内，其他文件请内联发送内容")
 		}
 	}
@@ -977,17 +1139,7 @@ func isPathAllowedForRemoteWorkspaceList(st *store.Store, rawDir string) bool {
 		realDir = filepath.Clean(r)
 	}
 	allowedRoots, realRoots := collectAllowedPreviewRoots(st)
-	for _, root := range allowedRoots {
-		if isPathInside(root, abs) {
-			return true
-		}
-	}
-	for _, root := range realRoots {
-		if isPathInside(root, realDir) {
-			return true
-		}
-	}
-	return false
+	return isPathInAnyRoot(allowedRoots, abs) || isPathInAnyRoot(realRoots, realDir)
 }
 
 // HostBrowseRoot describes a quick-jump root directory for remote directory browsing.
@@ -1119,6 +1271,9 @@ func browseHostDirectories(st *store.Store, rawPath string) (*HostBrowseResult, 
 	entries := make([]HostBrowseEntry, 0, len(dirEntries))
 	for _, de := range dirEntries {
 		name := de.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
 		if !de.IsDir() {
 			if de.Type()&os.ModeSymlink != 0 {
 				if fi, sErr := os.Stat(filepath.Join(abs, name)); sErr != nil || !fi.IsDir() {
@@ -1141,7 +1296,7 @@ func browseHostDirectories(st *store.Store, rawPath string) (*HostBrowseResult, 
 			Path:       childPath,
 			IsDir:      true,
 			IsGit:      gitErr == nil,
-			Selectable: !store.IsRestrictedSystemDir(childPath),
+			Selectable: store.ValidateWorkspaceDir(childPath) == nil,
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -1158,15 +1313,8 @@ func browseHostDirectories(st *store.Store, rawPath string) (*HostBrowseResult, 
 	return &HostBrowseResult{
 		Path:       abs,
 		ParentPath: parent,
-		Selectable: !store.IsRestrictedSystemDir(abs),
+		Selectable: store.ValidateWorkspaceDir(abs) == nil,
 		Roots:      roots,
 		Entries:    entries,
 	}, nil
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

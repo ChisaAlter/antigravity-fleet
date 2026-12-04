@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { registerEscapeHandler } from './chrome/overlayEscapeStack';
+import { OverflowFadeText } from './chrome/AnchoredPortalMenu';
 import {
   ANTIGRAVITY_MODELS,
   resolveModelFamilies,
@@ -17,23 +19,28 @@ import {
 } from '../../shared/protocol';
 import {
   CaptainAvatar,
-  type CaptainAvatarStatus,
   DotMatrix3x3,
+  IconBrandBadge,
   IconBranch,
   IconCheckSquare,
   IconClose,
   IconInbox,
-  IconLayers,
   IconModel,
   IconNewThread,
   IconPlus,
   IconRightPanel,
   IconSearch,
   IconSettings,
+  IconShield,
   IconSidebar,
   IconThread,
 } from './Icons';
-import { formatShortcut, isMacOS } from '../platform';
+import {
+  PERMISSION_MODE_OPTIONS,
+  resolveEffectiveAcpMode,
+} from './chat/PermissionModePicker';
+import { formatShortcut, formatShortcutCombo } from '../platform';
+import { toAcpThoughtLevel } from '../utils/paths';
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -48,6 +55,8 @@ export interface CommandPaletteProps {
   canToggleBridge?: boolean;
   models?: AntigravityModelInfo[];
   defaultModel?: string;
+  activeJam?: Jam | null;
+  onSetJamMode?: (jamId: JamId, mode: string) => void;
   onClose: () => void;
   onSelectCaptain: (captainId: CaptainId) => void;
   onSelectCrew: (captainId: CaptainId, crewJamId: JamId) => void;
@@ -262,12 +271,10 @@ const HighlightedText: React.FC<{ text: string; indices?: number[] }> = React.me
 );
 
 function mapEffortToThoughtLevel(effort: string): AcpThoughtLevel {
-  if (effort === 'max') return 'xhigh';
-  if (effort === 'low' || effort === 'medium' || effort === 'high') return effort;
-  return 'high';
+  return toAcpThoughtLevel(effort) ?? 'high';
 }
 
-export const CommandPalette: React.FC<CommandPaletteProps> = ({
+const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   open,
   captains,
   jams,
@@ -275,11 +282,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   liveAskCount,
   themePreference,
   sidebarOpen,
-  sidebarViewMode,
   bridgeOpen,
   canToggleBridge = true,
   models,
   defaultModel,
+  activeJam = null,
+  onSetJamMode,
   onClose,
   onSelectCaptain,
   onSelectCrew,
@@ -290,7 +298,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenNeedsYou,
   onOpenSettings,
   onToggleSidebar,
-  onSetSidebarViewMode,
   onSetDefaultModel,
   onToggleBridge,
   onSetTheme,
@@ -333,16 +340,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     () => new Map(captains.map((c) => [c.jamId, c])),
     [captains],
   );
-  const liveAsksByCaptainId = useMemo(() => {
-    const map = new Map<CaptainId, number>();
-    for (const j of jams) {
-      if (j.status === 'waiting') {
-        const capId = j.role === 'captain' ? j.id : j.captainId;
-        if (capId) map.set(capId, (map.get(capId) ?? 0) + 1);
-      }
-    }
-    return map;
-  }, [jams]);
 
   const modelCatalog = useMemo(
     () => (models && models.length > 0 ? models : ANTIGRAVITY_MODELS),
@@ -366,7 +363,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       group: '快捷操作',
       title: '新建船长',
       subtitle: '创建常驻船长与专属 Drive 工作区',
-      shortcut: formatShortcut('N'),
+      shortcut: formatShortcutCombo('N', { ctrlOrMeta: true, alt: true }),
       searchText: '新建船长 new captain create',
       icon: <IconPlus size={14} />,
       action: () => {
@@ -379,7 +376,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       group: '快捷操作',
       title: '新建独立会话',
       subtitle: '秒开轻量独立对话会话，支持随时升级为船长',
-      shortcut: isMacOS() ? '⌘⇧N' : 'Ctrl+Shift+N',
+      shortcut: formatShortcutCombo('O', { ctrlOrMeta: true, shift: true }),
       searchText: '新建独立会话 新建会话 new session thread chat',
       icon: <IconNewThread size={14} />,
       action: () => {
@@ -405,7 +402,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act:toggle-bridge',
         group: '快捷操作',
         title: bridgeOpen ? '收起右侧舰桥面板' : '展开右侧舰桥面板',
-        subtitle: '概览 · 任务板 · Captain Drive · 产物',
+        subtitle: '概览 · 议题 · 云盘 · 产物',
         searchText: '舰桥面板 bridge panel tasks drive artifacts 概览 任务 产物',
         icon: <IconRightPanel size={14} />,
         action: () => {
@@ -439,29 +436,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onOpenSettings();
       },
     });
-
-    // 2. Sidebar View Modes
-    if (onSetSidebarViewMode) {
-      const viewChoices: Array<{ mode: SidebarViewMode; title: string; desc: string; kw: string }> = [
-        { mode: 'list', title: '列表视图', desc: '经典船长与船员层次列表', kw: 'list 列表 视图 sidebar view' },
-        { mode: 'grid', title: '图标网格视图', desc: '大头像卡片网格 + 下方船员列表', kw: 'grid 网格 图标 视图 sidebar view' },
-      ];
-      for (const vc of viewChoices) {
-        list.push({
-          id: `sidebar-mode:${vc.mode}`,
-          group: '侧栏视图',
-          title: `切换侧栏视图：${vc.title}`,
-          subtitle: vc.desc,
-          badge: sidebarViewMode === vc.mode ? '当前' : undefined,
-          searchText: vc.kw,
-          icon: <IconLayers size={14} />,
-          action: () => {
-            onClose();
-            onSetSidebarViewMode(vc.mode);
-          },
-        });
-      }
-    }
 
     // 3. Theme Choices
     const themeChoices: Array<{ value: ThemePreference; label: string; kw: string }> = [
@@ -513,20 +487,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }
     }
 
+    // 4.5 Quick Switch Permission Mode on Active Jam
+    if (activeJam && onSetJamMode) {
+      const currentJamMode = resolveEffectiveAcpMode(activeJam).toLowerCase();
+      for (const opt of PERMISSION_MODE_OPTIONS) {
+        const isCurrent = currentJamMode === opt.value;
+        list.push({
+          id: `mode:${opt.value}`,
+          group: '权限模式',
+          title: `切换当前会话权限模式：${opt.label}`,
+          subtitle: `${activeJam.title || activeJam.code} · ${opt.desc}`,
+          badge: isCurrent ? '当前' : undefined,
+          searchText: `权限模式 mode permission ${opt.value} ${opt.label} ${opt.desc}`,
+          icon: <IconShield size={14} />,
+          action: () => {
+            onClose();
+            onSetJamMode(activeJam.id, opt.value);
+          },
+        });
+      }
+    }
+
     // 5. Captains
     for (const cap of captains) {
       const jam = jamsById.get(cap.jamId);
       if (!jam || jam.status === 'archived' || cap.archived) continue;
-      const isWorking = jam.status === 'working';
-      const avatarStatus: CaptainAvatarStatus = cap.paused
-        ? 'paused'
-        : (liveAsksByCaptainId.get(cap.jamId) ?? 0) > 0 ||
-            jam.status === 'waiting' ||
-            jam.finalState === 'pending_user'
-          ? 'needs_you'
-          : isWorking
-            ? 'working'
-            : 'idle';
+      const isWorking = !cap.paused && jam.status === 'working';
       list.push({
         id: `cap:${cap.jamId}`,
         group: '我的船长',
@@ -539,8 +525,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             avatar={cap.avatar}
             name={cap.alias}
             accentColor={cap.accentColor}
-            status={avatarStatus}
-            size={20}
+            size={18}
+            flat
           />
         ),
         action: () => {
@@ -573,7 +559,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               ? '待确认'
               : undefined,
         searchText: `会话 session ${session.code} ${session.title} ${session.workspacePath} ${session.lastSummary ?? ''}`,
-        icon: session.status === 'working' ? <DotMatrix3x3 small /> : <IconThread size={13} />,
+        icon: session.status === 'working' ? <DotMatrix3x3 state="working" tone="muted" /> : <IconThread size={13} />,
         action: () => {
           onClose();
           onSelectSession(session.id);
@@ -596,7 +582,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         subtitle: `${cap.alias}${crew.workspacePath ? ` · ${crew.workspacePath.split(/[\\/]/).filter(Boolean).pop()}` : ''}`,
         badge: crew.status === 'working' ? '执行中' : crew.status === 'waiting' ? '待确认' : undefined,
         searchText: `${crew.code} ${crew.title} ${cap.alias} ${crew.workspacePath}`,
-        icon: crew.status === 'working' ? <DotMatrix3x3 small /> : <IconBranch size={13} />,
+        icon: crew.status === 'working' ? <DotMatrix3x3 state="working" tone="muted" /> : <IconBranch size={13} />,
         action: () => {
           onClose();
           onSelectCrew(cap.jamId, crew.id);
@@ -630,16 +616,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     jams,
     jamsById,
     captainsById,
-    liveAsksByCaptainId,
     tasks,
     liveAskCount,
     themePreference,
     sidebarOpen,
-    sidebarViewMode,
     bridgeOpen,
     canToggleBridge,
     modelFamilies,
     activeDefaultFamilyId,
+    activeJam,
+    onSetJamMode,
     onClose,
     onSelectCaptain,
     onSelectCrew,
@@ -650,7 +636,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenNeedsYou,
     onOpenSettings,
     onToggleSidebar,
-    onSetSidebarViewMode,
     onSetDefaultModel,
     onToggleBridge,
     onSetTheme,
@@ -755,13 +740,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    return registerEscapeHandler(() => {
+      onClose();
+      return true;
+    });
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        onClose();
-      } else if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown') {
         e.preventDefault();
         setActiveIdx((idx) => (flatEntries.length > 0 ? (idx + 1) % flatEntries.length : 0));
       } else if (e.key === 'ArrowUp') {
@@ -779,7 +767,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     };
     window.addEventListener('keydown', handleKey, true);
     return () => window.removeEventListener('keydown', handleKey, true);
-  }, [open, flatEntries, activeIdx, onClose, executeEntry]);
+  }, [open, flatEntries, activeIdx, executeEntry]);
 
   if (!open) return null;
 
@@ -823,10 +811,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 padding: '28px 16px',
                 textAlign: 'center',
                 fontSize: 13,
-                color: 'var(--fg-tertiary)',
+                color: 'var(--muted-foreground-2)',
               }}
             >
-              未找到匹配「{query}」的船长、会话、任务或命令
+              {query.trim() ? `未找到匹配「${query}」的船长、会话、任务或命令` : '暂无可用条目'}
             </div>
           ) : (
             displayedSections.map((sec) => (
@@ -835,8 +823,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   style={{
                     padding: '4px 10px',
                     fontSize: 11,
-                    fontWeight: 600,
-                    color: 'var(--fg-tertiary)',
+                    fontWeight: 500,
+                    color: 'var(--muted-foreground-2)',
                   }}
                 >
                   {sec.group}
@@ -854,46 +842,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       onMouseEnter={() => setActiveIdx(flatIdx)}
                       onClick={() => executeEntry(entry)}
                     >
-                      <span
-                        style={{
-                          width: 22,
-                          height: 22,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          flexShrink: 0,
-                          color: active ? 'var(--primary)' : 'var(--fg-secondary)',
-                        }}
-                      >
-                        {item.icon}
-                      </span>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div
-                          className="mask-fade-r"
-                          style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.35 }}
-                        >
+                      <span className="cmd-palette-item-icon">{item.icon}</span>
+                      <div className="cmd-palette-item-main">
+                        <OverflowFadeText className="cmd-palette-item-title">
                           <HighlightedText text={item.title} indices={entry.titleIndices} />
-                        </div>
+                        </OverflowFadeText>
                         {item.subtitle && (
-                          <div
-                            className="mask-fade-r"
-                            style={{
-                              fontSize: 11.5,
-                              color: 'var(--fg-tertiary)',
-                              marginTop: 1,
-                            }}
-                          >
+                          <OverflowFadeText className="cmd-palette-item-sub">
                             <HighlightedText
                               text={item.subtitle}
                               indices={entry.subtitleIndices}
                             />
-                          </div>
+                          </OverflowFadeText>
                         )}
                       </div>
                       {item.badge && (
-                        <span className="badge primary" style={{ flexShrink: 0 }}>
-                          {item.badge}
-                        </span>
+                        <span className="cmd-palette-item-badge">{item.badge}</span>
                       )}
                       {item.shortcut && <kbd className="cmd-palette-kbd">{item.shortcut}</kbd>}
                     </button>
@@ -905,14 +869,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         <div className="cmd-palette-foot">
-          <span>↑↓ 移动</span>
-          <span>Enter 执行</span>
-          <span>Esc 关闭</span>
-          <span style={{ marginLeft: 'auto' }}>{formatShortcut('K')} · 支持模糊匹配与最近使用排序</span>
+          <span className="cmd-palette-foot-brand" aria-hidden="true">
+            <IconBrandBadge size={16} />
+          </span>
+          <div className="cmd-palette-foot-hints">
+            <span className="cmd-palette-foot-hint">
+              <kbd className="cmd-palette-kbd">↑↓</kbd>
+              <span>选择</span>
+            </span>
+            <span className="cmd-palette-foot-hint">
+              <kbd className="cmd-palette-kbd">↵</kbd>
+              <span>执行</span>
+            </span>
+            <span className="cmd-palette-foot-hint">
+              <kbd className="cmd-palette-kbd">Esc</kbd>
+              <span>关闭</span>
+            </span>
+          </div>
         </div>
       </div>
     </div>
   );
+};
+
+export const CommandPalette: React.FC<CommandPaletteProps> = (props) => {
+  if (!props.open) return null;
+  return <CommandPaletteInner {...props} />;
 };
 
 function taskStatusShortLabel(status: CaptainTask['status']): string {

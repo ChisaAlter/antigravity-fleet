@@ -1,8 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CAPTAIN_ALIAS_MAX_LEN,
   CREW_TIER_META,
-  extractConfigOption,
   findAvatarPreset,
   type AcpMode,
   type AntigravityModelInfo,
@@ -18,16 +17,40 @@ import {
   type RepoDiff,
   type RepoInfo,
   type TaskId,
+  type WorkspaceOption,
   type WorktreeDiff,
   type WorktreeDiffFile,
   type WorktreeRecord,
   type WorktreeReviewKind,
   type WorktreeReviewStatus,
 } from '../../shared/protocol';
-import { bridge, useJamEvents, type BridgeStatus, type StreamDelta } from '../bridge';
-import { BridgePanel, type BridgeTab } from './BridgePanel';
-import { ChatPane } from './ChatPane';
-import { resolvePathAgainstBase, type GenUiHostAction } from './GenerativeUI';
+import { bridge, useJamLatestEventSeq, type BridgeStatus, type StreamDelta } from '../bridge';
+import { isMacOS } from '../platform';
+import { copyTextSafe } from '../utils/dom';
+import { isCaptainDrivePath, pathBasename } from '../utils/paths';
+import type { BridgeTab, SecondaryBridgeTab } from './BridgePanel';
+import {
+  ChatPane,
+  DiffLineList,
+  classifyDiffLineKind,
+  openGenUiFilePath,
+  resolveGenUiCrewTarget,
+  type DiffLineEntry,
+} from './ChatPane';
+import { formatTokensCompact } from './chat/TranscriptChrome';
+import {
+  PERMISSION_MODE_OPTIONS,
+  resolveEffectiveAcpMode,
+} from './chat/PermissionModePicker';
+import { AnchoredPortalMenu, OverflowFadeText } from './chrome/AnchoredPortalMenu';
+import {
+  PaneAddMenu,
+  type PanePickerDrilldown,
+  type PanePickerItem,
+  type PanePickerSubagentItem,
+} from './chrome/PaneAddMenu';
+import { registerEscapeHandler } from './chrome/overlayEscapeStack';
+import type { GenUiHostAction } from './chat/genUiHelpers';
 import {
   CaptainAvatar,
   DotMatrix3x3,
@@ -35,11 +58,14 @@ import {
   IconArchive,
   IconBranch,
   IconCheck,
+  IconCheckSquare,
   IconChevDown,
   IconClose,
   IconCloud,
   IconDiff,
   IconEdit,
+  IconExpand,
+  IconFile,
   IconFolder,
   IconGitMerge,
   IconMoreH,
@@ -51,12 +77,17 @@ import {
   IconRefresh,
   IconRightPanel,
   IconShield,
+  IconSparkles,
   IconThread,
   IconTrash,
   IconUndo,
-  type CaptainAvatarStatus,
+  resolveThreadVisualStatus,
 } from './Icons';
 import { useToast } from './Toast';
+
+const LazyBridgePanel = React.lazy(() =>
+  import('./BridgePanel').then((m) => ({ default: m.BridgePanel })),
+);
 
 export interface CaptainWorkspaceProps {
   captain: CaptainMeta;
@@ -70,11 +101,14 @@ export interface CaptainWorkspaceProps {
   deltas?: Record<JamId, StreamDelta | undefined>;
   asks: PendingAsk[];
   worktrees: WorktreeRecord[];
+  recentWorkspaces?: WorkspaceOption[];
   settings: AppSettings | null;
   models: AntigravityModelInfo[];
   bridgeStatus: BridgeStatus;
   bridgeOpen: boolean;
   bridgeTab: BridgeTab;
+  openBridgeTabs?: SecondaryBridgeTab[];
+  openRightCrewIds?: JamId[];
   subView: 'chat' | 'diff';
   isCompactViewport: boolean;
   canSplitSideBySide?: boolean;
@@ -87,6 +121,8 @@ export interface CaptainWorkspaceProps {
   onToggleBridge: () => void;
   onOpenBridge: (tab?: BridgeTab) => void;
   onBridgeTabChange: (tab: BridgeTab) => void;
+  onCloseBridgeTab?: (tab: SecondaryBridgeTab) => void;
+  onCloseRightCrewTab?: (crewJamId: JamId) => void;
   onRightPaneModeChange?: (mode: 'crew' | 'bridge') => void;
   onSelectCrew: (crewJamId: JamId, openDiff?: boolean) => void;
   onSelectSplitCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
@@ -107,14 +143,88 @@ export interface CaptainWorkspaceProps {
   onPreviewImage?: (src: string, alt?: string) => void;
 }
 
-const MODE_MENU_OPTIONS: Array<{ value: AcpMode; label: string; desc: string }> = [
-  { value: 'auto', label: '全自动', desc: '自动放行常规工具调用' },
-  { value: 'accept-edits', label: '自动编辑', desc: '自动读写文件，命令确认' },
-  { value: 'default', label: '默认询问', desc: '敏感读写与命令均询问' },
-  { value: 'plan', label: '规划只读', desc: '仅阅读分析，不改文件' },
-];
+const MODE_MENU_OPTIONS = PERMISSION_MODE_OPTIONS;
 
-const MAX_VISIBLE_CREW_TABS = 5;
+export function estimateJamCostUsd(jam: Jam): number {
+  const usage = jam.usage;
+  if (!usage) return 0;
+  const input = Math.max(0, usage.inputTokens || 0);
+  const cacheRead = Math.max(0, usage.cacheReadTokens || 0);
+  const cacheWrite = Math.max(0, usage.cacheWriteTokens || 0);
+  const output = Math.max(0, usage.outputTokens || 0) + Math.max(0, usage.thoughtTokens || 0);
+  return (input * 3 + cacheRead * 0.3 + cacheWrite * 3.75 + output * 15) / 1_000_000;
+}
+
+export const HeaderCostPill: React.FC<{ jam: Jam }> = ({ jam }) => {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement>(null);
+
+  const costUsd = estimateJamCostUsd(jam);
+  const usage = jam.usage;
+  const ledger = jam.contextLedger;
+  const totalTokens =
+    usage?.totalTokens ??
+    ((usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) + (usage?.cacheReadTokens ?? 0));
+  const label = costUsd > 0 ? `$${costUsd.toFixed(2)}` : '$0.00';
+
+  return (
+    <div className="capy-more-menu-anchor" ref={anchorRef}>
+      <button
+        type="button"
+        className={`capy-header-cost-btn ${open ? 'active' : ''}`}
+        title={`会话用量与估算费用 (${label})`}
+        aria-label={`会话费用 ${label}`}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span>{label}</span>
+      </button>
+
+      <AnchoredPortalMenu
+        open={open}
+        anchorRef={anchorRef}
+        align="right"
+        className="capy-cost-popover"
+        ariaLabel="会话用量统计"
+        onClose={() => setOpen(false)}
+      >
+        <div className="capy-menu-section-label">会话用量统计</div>
+        <div className="capy-cost-popover-rows">
+          <div className="capy-cost-row">
+            <span>估算费用</span>
+            <strong className="tabular-nums">{label}</strong>
+          </div>
+          <div className="capy-cost-row">
+            <span>输入 Tokens</span>
+            <span className="tabular-nums">{formatTokensCompact(usage?.inputTokens ?? 0)}</span>
+          </div>
+          <div className="capy-cost-row">
+            <span>输出 Tokens</span>
+            <span className="tabular-nums">{formatTokensCompact(usage?.outputTokens ?? 0)}</span>
+          </div>
+          {(usage?.cacheReadTokens ?? 0) > 0 && (
+            <div className="capy-cost-row">
+              <span>缓存命中</span>
+              <span className="tabular-nums">{formatTokensCompact(usage?.cacheReadTokens ?? 0)}</span>
+            </div>
+          )}
+          <div className="capy-cost-row">
+            <span>累计 Tokens</span>
+            <span className="tabular-nums">{formatTokensCompact(totalTokens)}</span>
+          </div>
+          {ledger && ledger.totalTokens > 0 && (
+            <div className="capy-cost-row">
+              <span>当前上下文</span>
+              <span className="tabular-nums">
+                {formatTokensCompact(ledger.totalTokens)} ({Math.round((ledger.utilization ?? 0) * 100)}%)
+              </span>
+            </div>
+          )}
+        </div>
+      </AnchoredPortalMenu>
+    </div>
+  );
+};
 
 const CREW_ROLE_LABELS: Record<CrewRole, string> = {
   coder: '编码',
@@ -187,19 +297,14 @@ export const TabContextMenu: React.FC<{
         onClose();
       }
     };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
+    const unregisterEscape = registerEscapeHandler(() => {
+      onClose();
+      return true;
+    });
     document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      unregisterEscape();
       document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [menu, onClose]);
 
@@ -215,7 +320,9 @@ export const TabContextMenu: React.FC<{
       aria-label={`${menu.label} 标签操作`}
       style={{ left: clampedX, top: clampedY }}
     >
-      <div className="capy-menu-section-label mask-fade-r">{menu.label}</div>
+      <OverflowFadeText as="div" className="capy-menu-section-label">
+        {menu.label}
+      </OverflowFadeText>
       {!menu.isActive && (
         <button
           type="button"
@@ -317,34 +424,317 @@ const REVIEW_STATUS_META: Record<
   },
 };
 
-function normalizeFsPath(pathStr?: string | null): string {
-  if (!pathStr) return '';
-  return pathStr.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+function resolveCrewWorktreeRecord(
+  jam: Jam,
+  worktrees: WorktreeRecord[],
+): WorktreeRecord | null {
+  if (jam.worktreeId) {
+    return worktrees.find((w) => w.id === jam.worktreeId) ?? null;
+  }
+  return worktrees.find((w) => w.jamId === jam.id && w.status === 'active') ?? null;
 }
 
-function pathBasename(pathStr?: string | null): string {
-  if (!pathStr) return '';
-  const clean = pathStr.replace(/[\\/]+$/, '');
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : clean;
+function useWorkspaceGitProbe(params: {
+  jamId: JamId | null;
+  jamStatus: Jam['status'];
+  lastEventSeq: number;
+  boundWorkspacePath: string;
+  worktree: WorktreeRecord | null;
+  subView: 'chat' | 'diff';
+  gitRefreshTick: number;
+}): RepoInfo | null {
+  const {
+    jamId,
+    jamStatus,
+    lastEventSeq,
+    boundWorkspacePath,
+    worktree,
+    subView,
+    gitRefreshTick,
+  } = params;
+  const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
+
+  useEffect(() => {
+    let canceled = false;
+
+    const runProbe = async () => {
+      if (!jamId) {
+        setRepoInfo(null);
+        return;
+      }
+      if (worktree) {
+        try {
+          const info = await bridge
+            .getGitInfo({ jamId, path: worktree.wtPath })
+            .catch(() => null);
+          const dirty =
+            info === null
+              ? await bridge
+                  .checkWorktreeDirty({ worktreeId: worktree.id, jamId })
+                  .catch(() => null)
+              : null;
+          if (canceled) return;
+          const liveDirty = Math.max(info?.dirtyCount ?? 0, dirty?.total ?? 0);
+          setRepoInfo({
+            isGit: true,
+            repoRoot: info?.repoRoot || worktree.repoRoot,
+            branch: info?.branch || worktree.branch,
+            dirtyCount: liveDirty,
+          });
+        } catch {
+          if (!canceled) {
+            setRepoInfo({
+              isGit: true,
+              repoRoot: worktree.repoRoot,
+              branch: worktree.branch,
+              dirtyCount: 0,
+            });
+          }
+        }
+        return;
+      }
+
+      if (!boundWorkspacePath) {
+        setRepoInfo(null);
+        return;
+      }
+
+      try {
+        const info = await bridge.getGitInfo({ jamId, path: boundWorkspacePath });
+        if (!canceled) setRepoInfo(info);
+      } catch {
+        if (!canceled) setRepoInfo(null);
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      void runProbe();
+    }, 600);
+
+    return () => {
+      canceled = true;
+      window.clearTimeout(timer);
+    };
+  }, [jamId, jamStatus, lastEventSeq, boundWorkspacePath, worktree, subView, gitRefreshTick]);
+
+  return repoInfo;
 }
 
-function isCaptainDrivePath(pathStr?: string | null, driveDir?: string | null): boolean {
-  const norm = normalizeFsPath(pathStr);
-  if (!norm) return true;
-  const normDrive = normalizeFsPath(driveDir);
-  if (normDrive && (norm === normDrive || norm.startsWith(`${normDrive}/`))) {
-    return true;
-  }
-  if (/\/drives\/cap_[a-z0-9]+(?:\/|$)/i.test(norm)) {
-    return true;
-  }
-  const base = norm.split('/').filter(Boolean).pop() || '';
-  if (/^cap_[0-9a-z]{10,}$/i.test(base)) {
-    return true;
-  }
-  return false;
+function useCrewMenuActions(params: {
+  jam: Jam;
+  currentMode: AcpMode;
+  setMoreMenuOpen: (v: boolean) => void;
+  setConfirmDeleteCrew: (v: boolean) => void;
+  setMenuBusy: (v: boolean) => void;
+  showToast: ReturnType<typeof useToast>['showToast'];
+  onAfterDelete: () => void;
+}) {
+  const {
+    jam,
+    currentMode,
+    setMoreMenuOpen,
+    setConfirmDeleteCrew,
+    setMenuBusy,
+    showToast,
+    onAfterDelete,
+  } = params;
+
+  const handleSelectMode = async (nextMode: AcpMode) => {
+    setMoreMenuOpen(false);
+    if (nextMode === currentMode) return;
+    setMenuBusy(true);
+    try {
+      await bridge.setChatConfig(jam.id, 'mode', nextMode);
+      const label = MODE_MENU_OPTIONS.find((m) => m.value === nextMode)?.label ?? nextMode;
+      showToast({ tone: 'success', message: `已切换权限模式为「${label}」` });
+    } catch (err) {
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setMenuBusy(false);
+    }
+  };
+
+  const handleReleaseCrewPerson = async () => {
+    setMoreMenuOpen(false);
+    setMenuBusy(true);
+    try {
+      await bridge.releaseCrewPerson(jam.id);
+      showToast({ tone: 'success', message: `已将船员 ${jam.code} 交还船长统筹` });
+    } catch (err) {
+      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setMenuBusy(false);
+    }
+  };
+
+  const handleDeleteCrew = async () => {
+    setMoreMenuOpen(false);
+    setConfirmDeleteCrew(false);
+    setMenuBusy(true);
+    try {
+      await bridge.deleteCrew(jam.id);
+      showToast({ tone: 'success', message: `已删除船员 ${jam.code}` });
+      onAfterDelete();
+    } catch (err) {
+      showToast({
+        tone: 'error',
+        message: `删除船员失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setMenuBusy(false);
+    }
+  };
+
+  return { handleSelectMode, handleReleaseCrewPerson, handleDeleteCrew };
 }
+
+const PermissionModeMenuSection: React.FC<{
+  targetLabel: string;
+  currentMode: AcpMode;
+  onSelectMode: (mode: AcpMode) => void;
+}> = ({ targetLabel, currentMode, onSelectMode }) => (
+  <>
+    <div className="capy-menu-section-label">权限模式（{targetLabel}）</div>
+    {MODE_MENU_OPTIONS.map((opt) => {
+      const active = currentMode === opt.value;
+      return (
+        <button
+          key={opt.value}
+          type="button"
+          role="menuitemradio"
+          aria-checked={active}
+          className={`capy-menu-item ${active ? 'active' : ''}`}
+          onClick={() => onSelectMode(opt.value)}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 }}>
+            <span>{opt.label}</span>
+            <span className="capy-menu-item-desc">{opt.desc}</span>
+          </div>
+          {active && (
+            <span className="capy-menu-check">
+              <IconCheck size={12.5} />
+            </span>
+          )}
+        </button>
+      );
+    })}
+    <div className="capy-menu-divider" />
+  </>
+);
+
+const CrewOperationsMenuItems: React.FC<{
+  jam: Jam;
+  canShowDiffTab: boolean;
+  subView: 'chat' | 'diff';
+  wtActive: boolean;
+  worktree: WorktreeRecord | null;
+  isArchived: boolean;
+  confirmDeleteCrew: boolean;
+  onCloseMenu: () => void;
+  onReleasePerson: () => void;
+  onToggleDiff: () => void;
+  onOpenMerge: () => void;
+  onUnarchive?: () => void;
+  onRequestArchive: () => void;
+  onSetConfirmDelete: (confirm: boolean) => void;
+  onDeleteCrew: () => void;
+}> = ({
+  jam,
+  canShowDiffTab,
+  subView,
+  wtActive,
+  worktree,
+  isArchived,
+  confirmDeleteCrew,
+  onCloseMenu,
+  onReleasePerson,
+  onToggleDiff,
+  onOpenMerge,
+  onUnarchive,
+  onRequestArchive,
+  onSetConfirmDelete,
+  onDeleteCrew,
+}) => (
+  <>
+    {jam.personActive && (
+      <button type="button" role="menuitem" className="capy-menu-item" onClick={onReleasePerson}>
+        <IconUndo size={13} />
+        <span>交还船长统筹</span>
+      </button>
+    )}
+    {canShowDiffTab && (
+      <button type="button" role="menuitem" className="capy-menu-item" onClick={onToggleDiff}>
+        <IconDiff size={13} />
+        <span>{subView === 'diff' ? '返回船员对话' : '打开代码变更 Diff'}</span>
+      </button>
+    )}
+    {wtActive && worktree && (
+      <button
+        type="button"
+        role="menuitem"
+        className="capy-menu-item"
+        onClick={() => {
+          onCloseMenu();
+          onOpenMerge();
+        }}
+      >
+        <IconGitMerge size={13} />
+        <span>合并 Worktree 变更…</span>
+      </button>
+    )}
+    {isArchived ? (
+      onUnarchive && (
+        <button type="button" role="menuitem" className="capy-menu-item" onClick={onUnarchive}>
+          <IconUndo size={13} />
+          <span>恢复船员</span>
+        </button>
+      )
+    ) : (
+      <button
+        type="button"
+        role="menuitem"
+        className="capy-menu-item"
+        onClick={() => {
+          onCloseMenu();
+          onRequestArchive();
+        }}
+      >
+        <IconArchive size={13} />
+        <span>归档船员</span>
+      </button>
+    )}
+    {confirmDeleteCrew ? (
+      <div
+        className="capy-menu-item"
+        style={{ justifyContent: 'space-between', gap: 6, cursor: 'default' }}
+      >
+        <span style={{ color: 'var(--danger)', fontSize: 12 }}>确认删除？</span>
+        <div style={{ display: 'flex', gap: 4 }}>
+          <button type="button" className="btn sm danger" onClick={onDeleteCrew}>
+            删除
+          </button>
+          <button
+            type="button"
+            className="btn sm ghost"
+            onClick={() => onSetConfirmDelete(false)}
+          >
+            取消
+          </button>
+        </div>
+      </div>
+    ) : (
+      <button
+        type="button"
+        role="menuitem"
+        className="capy-menu-item danger"
+        onClick={() => onSetConfirmDelete(true)}
+      >
+        <IconTrash size={13} />
+        <span>删除船员</span>
+      </button>
+    )}
+  </>
+);
 
 const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   captain,
@@ -356,14 +746,16 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   events,
   asks,
   worktrees,
+  recentWorkspaces,
   settings,
   models,
   bridgeStatus,
   bridgeOpen,
   bridgeTab,
+  openBridgeTabs = [],
+  openRightCrewIds = [],
   subView,
   isCompactViewport,
-  canSplitSideBySide = false,
   rightPaneMode = 'bridge',
   splitCrewJam = null,
   splitCrewSubView = 'chat',
@@ -373,7 +765,8 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   onToggleBridge,
   onOpenBridge,
   onBridgeTabChange,
-  onRightPaneModeChange,
+  onCloseBridgeTab,
+  onCloseRightCrewTab,
   onSelectCrew,
   onSelectSplitCrew,
   onSplitSubViewChange,
@@ -393,11 +786,9 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   onPreviewImage,
 }) => {
   const { showToast } = useToast();
-  const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [confirmDeleteCrew, setConfirmDeleteCrew] = useState(false);
   const [renamingCaptain, setRenamingCaptain] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
@@ -406,19 +797,25 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   const [draggingCrewId, setDraggingCrewId] = useState<JamId | null>(null);
   const [dropTarget, setDropTarget] = useState<{ tabId: JamId; pos: 'before' | 'after' } | null>(null);
   const [tabMenu, setTabMenu] = useState<TabContextMenuState | null>(null);
-  const [bridgeDrawerTab, setBridgeDrawerTab] = useState<BridgeTab | null>(null);
+  const [isRightPaneExpanded, setIsRightPaneExpanded] = useState(false);
+  const [rightPaneWidth, setRightPaneWidth] = useState<number>(520);
+  const [hasCustomRightPaneWidth, setHasCustomRightPaneWidth] = useState(false);
+  const [resizingRightPane, setResizingRightPane] = useState(false);
+  const splitRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
-  const overflowMenuRef = useRef<HTMLDivElement>(null);
 
-  const subscribedEvents = useJamEvents(events === undefined ? activeJam.id : null);
-  const resolvedEvents = events ?? subscribedEvents;
+  const subscribedLastEventSeq = useJamLatestEventSeq(events === undefined ? activeJam.id : null);
 
   const isCrewView = activeJam.id !== captainJam.id;
-  const lastEventSeq = resolvedEvents.length > 0 ? resolvedEvents[resolvedEvents.length - 1].seq : 0;
+  const lastEventSeq =
+    events !== undefined
+      ? events.length > 0
+        ? events[events.length - 1].seq
+        : 0
+      : subscribedLastEventSeq;
 
   useEffect(() => {
     setMoreMenuOpen(false);
-    setOverflowMenuOpen(false);
     setConfirmDeleteCrew(false);
     setRenamingCaptain(false);
     setDiffFilesCount(null);
@@ -426,65 +823,28 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   }, [activeJam.id, captain.jamId]);
 
   useEffect(() => {
-    setBridgeDrawerTab(null);
+    setIsRightPaneExpanded(false);
   }, [captain.jamId]);
 
   useEffect(() => {
-    if (!bridgeDrawerTab) return;
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setBridgeDrawerTab(null);
-      }
-    };
-    window.addEventListener('keydown', handleEscape, true);
-    return () => window.removeEventListener('keydown', handleEscape, true);
-  }, [bridgeDrawerTab]);
-
-  // Close menus on outside click or capture-phase Escape (prevent Escape bleed-through to ChatPane)
-  useEffect(() => {
-    if (!moreMenuOpen && !overflowMenuOpen) return;
-    const handleMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
-        setMoreMenuOpen(false);
-        setConfirmDeleteCrew(false);
-      }
-      if (overflowMenuOpen && overflowMenuRef.current && !overflowMenuRef.current.contains(target)) {
-        setOverflowMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setMoreMenuOpen(false);
-        setOverflowMenuOpen(false);
-        setConfirmDeleteCrew(false);
-      }
-    };
-    document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [moreMenuOpen, overflowMenuOpen]);
-
-  const activeWorktree = useMemo(() => {
-    if (!isCrewView) return null;
-    if (activeJam.worktreeId) {
-      return worktrees.find((w) => w.id === activeJam.worktreeId) ?? null;
+    if (!bridgeOpen || isCompactViewport) {
+      setIsRightPaneExpanded(false);
     }
-    return worktrees.find((w) => w.jamId === activeJam.id && w.status === 'active') ?? null;
-  }, [isCrewView, activeJam.id, activeJam.worktreeId, worktrees]);
+  }, [bridgeOpen, isCompactViewport]);
 
-  const captainLiveAsksCount = useMemo(
-    () => asks.filter((a) => a.status === 'live').length,
-    [asks],
+  useEffect(() => {
+    const handleToggleRightExpand = () => {
+      if (!isCompactViewport) {
+        setIsRightPaneExpanded((v) => !v);
+      }
+    };
+    window.addEventListener('captain-toggle-right-expand', handleToggleRightExpand);
+    return () => window.removeEventListener('captain-toggle-right-expand', handleToggleRightExpand);
+  }, [isCompactViewport]);
+
+  const activeWorktree = useMemo(
+    () => (isCrewView ? resolveCrewWorktreeRecord(activeJam, worktrees) : null),
+    [isCrewView, activeJam, worktrees],
   );
 
   const liveAsksByJamId = useMemo(() => {
@@ -576,96 +936,15 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
     onPinCrewTab(payload.captainId, payload.jamId);
   };
 
-  // Keep active crew ALWAYS visible in header tabs; tuck >5 crews into +N dropdown switcher
-  const { visibleCrewTabs, overflowCrewTabs } = useMemo(() => {
-    if (headerCrewTabs.length <= MAX_VISIBLE_CREW_TABS) {
-      return { visibleCrewTabs: headerCrewTabs, overflowCrewTabs: [] as Jam[] };
-    }
-    const baseVisible = headerCrewTabs.slice(0, MAX_VISIBLE_CREW_TABS);
-    const baseOverflow = headerCrewTabs.slice(MAX_VISIBLE_CREW_TABS);
-    if (isCrewView && !baseVisible.some((c) => c.id === activeJam.id)) {
-      const idxInOverflow = baseOverflow.findIndex((c) => c.id === activeJam.id);
-      if (idxInOverflow >= 0) {
-        const bumped = baseVisible[baseVisible.length - 1];
-        const nextVisible = [...baseVisible.slice(0, -1), baseOverflow[idxInOverflow]];
-        const nextOverflow = [
-          bumped,
-          ...baseOverflow.slice(0, idxInOverflow),
-          ...baseOverflow.slice(idxInOverflow + 1),
-        ];
-        return { visibleCrewTabs: nextVisible, overflowCrewTabs: nextOverflow };
-      }
-    }
-    return { visibleCrewTabs: baseVisible, overflowCrewTabs: baseOverflow };
-  }, [headerCrewTabs, isCrewView, activeJam.id]);
-
-  // Live Git info & Worktree dirty count probe (refreshes on jam switch, tab switch, event completion, manual refresh)
-  useEffect(() => {
-    let canceled = false;
-
-    const runProbe = async () => {
-      if (activeWorktree) {
-        try {
-          const info = await bridge
-            .getGitInfo({ jamId: activeJam.id, path: activeWorktree.wtPath })
-            .catch(() => null);
-          const dirty =
-            info === null
-              ? await bridge
-                  .checkWorktreeDirty({ worktreeId: activeWorktree.id, jamId: activeJam.id })
-                  .catch(() => null)
-              : null;
-          if (canceled) return;
-          const liveDirty = Math.max(info?.dirtyCount ?? 0, dirty?.total ?? 0);
-          setRepoInfo({
-            isGit: true,
-            repoRoot: info?.repoRoot || activeWorktree.repoRoot,
-            branch: info?.branch || activeWorktree.branch,
-            dirtyCount: liveDirty,
-          });
-        } catch {
-          if (!canceled) {
-            setRepoInfo({
-              isGit: true,
-              repoRoot: activeWorktree.repoRoot,
-              branch: activeWorktree.branch,
-              dirtyCount: 0,
-            });
-          }
-        }
-        return;
-      }
-
-      if (!boundWorkspacePath) {
-        setRepoInfo(null);
-        return;
-      }
-
-      try {
-        const info = await bridge.getGitInfo({ jamId: activeJam.id, path: boundWorkspacePath });
-        if (!canceled) setRepoInfo(info);
-      } catch {
-        if (!canceled) setRepoInfo(null);
-      }
-    };
-
-    const timer = window.setTimeout(() => {
-      void runProbe();
-    }, 600);
-
-    return () => {
-      canceled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    activeJam.id,
-    activeJam.status,
+  const repoInfo = useWorkspaceGitProbe({
+    jamId: activeJam.id,
+    jamStatus: activeJam.status,
     lastEventSeq,
     boundWorkspacePath,
-    activeWorktree,
+    worktree: activeWorktree,
     subView,
     gitRefreshTick,
-  ]);
+  });
 
   const canShowDiffTab = Boolean(activeWorktree || repoInfo?.isGit);
   const displayedChangeCount = Math.max(repoInfo?.dirtyCount ?? 0, diffFilesCount ?? 0);
@@ -676,31 +955,21 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
     }
   }, [subView, canShowDiffTab, onSubViewChange]);
 
-  const modeConfigOpt = useMemo(
-    () => extractConfigOption(activeJam.configOptions, 'mode'),
-    [activeJam.configOptions],
-  );
-  const currentMode: AcpMode = (
-    activeJam.acpMode ||
-    modeConfigOpt?.currentValue ||
-    settings?.defaultMode ||
-    'auto'
-  ) as AcpMode;
+  const currentMode = resolveEffectiveAcpMode(activeJam, settings) as AcpMode;
 
-  const handleSelectMode = async (nextMode: AcpMode) => {
-    setMoreMenuOpen(false);
-    if (nextMode === currentMode) return;
-    setMenuBusy(true);
-    try {
-      await bridge.setChatConfig(activeJam.id, 'mode', nextMode);
-      const label = MODE_MENU_OPTIONS.find((m) => m.value === nextMode)?.label ?? nextMode;
-      showToast({ tone: 'success', message: `已切换权限模式为「${label}」` });
-    } catch (err) {
-      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setMenuBusy(false);
-    }
-  };
+  const {
+    handleSelectMode,
+    handleReleaseCrewPerson,
+    handleDeleteCrew: handleDeleteActiveCrew,
+  } = useCrewMenuActions({
+    jam: activeJam,
+    currentMode,
+    setMoreMenuOpen,
+    setConfirmDeleteCrew,
+    setMenuBusy,
+    showToast,
+    onAfterDelete: onBackToCaptain,
+  });
 
   const handleBindWorkspace = useCallback(async () => {
     setMoreMenuOpen(false);
@@ -756,37 +1025,6 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
     }
   };
 
-  const handleReleaseCrewPerson = async () => {
-    setMoreMenuOpen(false);
-    setMenuBusy(true);
-    try {
-      await bridge.releaseCrewPerson(activeJam.id);
-      showToast({ tone: 'success', message: `已将船员 ${activeJam.code} 交还船长统筹` });
-    } catch (err) {
-      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setMenuBusy(false);
-    }
-  };
-
-  const handleDeleteActiveCrew = async () => {
-    setMoreMenuOpen(false);
-    setConfirmDeleteCrew(false);
-    setMenuBusy(true);
-    try {
-      await bridge.deleteCrew(activeJam.id);
-      showToast({ tone: 'success', message: `已删除船员 ${activeJam.code}` });
-      onBackToCaptain();
-    } catch (err) {
-      showToast({
-        tone: 'error',
-        message: `删除船员失败：${err instanceof Error ? err.message : String(err)}`,
-      });
-    } finally {
-      setMenuBusy(false);
-    }
-  };
-
   const startInlineRename = () => {
     if (isCrewView) return;
     setMoreMenuOpen(false);
@@ -816,32 +1054,34 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
   const captainSelfAsksCount = liveAsksByJamId.get(captainJam.id) ?? 0;
   const captainNeedsYou =
     captainSelfAsksCount > 0 ||
-    captainJam.status === 'waiting' ||
     captainJam.finalState === 'pending_user';
   const captainHasUnread = Boolean(captainJam.unread);
-  const captainAvatarStatus: CaptainAvatarStatus = captain.paused
-    ? 'paused'
-    : captainNeedsYou
-      ? 'needs_you'
-      : captainJam.status === 'working'
-        ? 'working'
-        : 'idle';
-  const showSplitCrewPane = Boolean(
-    bridgeOpen && canSplitSideBySide && rightPaneMode === 'crew' && splitCrewJam,
-  );
+  const captainVisual = resolveThreadVisualStatus({
+    status: captainJam.status,
+    paused: captain.paused,
+    hasWorkingCrew,
+    needsYou: captainNeedsYou,
+    unread: captainHasUnread,
+  });
+  const showSplitCrewPane = Boolean(bridgeOpen && rightPaneMode === 'crew' && splitCrewJam);
   const selectMainPinnedCrew = onSelectMainTabCrew ?? onSelectCrew;
+
+  const openRightCrewTabs = useMemo(() => {
+    if (!openRightCrewIds.length) return [] as Jam[];
+    const crewById = new Map(crewList.map((c) => [c.id, c]));
+    const result: Jam[] = [];
+    for (const id of openRightCrewIds) {
+      const jam = crewById.get(id);
+      if (jam) result.push(jam);
+    }
+    return result;
+  }, [crewList, openRightCrewIds]);
 
   const handleRequestOpenBridge = useCallback(
     (tab?: BridgeTab) => {
-      const targetTab = tab ?? bridgeTab ?? 'overview';
-      if (showSplitCrewPane) {
-        onBridgeTabChange(targetTab);
-        setBridgeDrawerTab(targetTab);
-        return;
-      }
       onOpenBridge(tab);
     },
-    [bridgeTab, onBridgeTabChange, onOpenBridge, showSplitCrewPane],
+    [onOpenBridge],
   );
 
   const handleCloseOtherCrewTabs = useCallback(
@@ -881,22 +1121,17 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
         return;
       }
       if (action.type === 'focus_crew') {
-        let targetId = action.crewId?.trim() || '';
-        if (!targetId && action.crewCode) {
-          const codeUpper = action.crewCode.trim().toUpperCase();
-          const matched = crewList.find((c) => c.code.toUpperCase() === codeUpper);
-          if (matched) targetId = matched.id;
-        }
+        const targetId = resolveGenUiCrewTarget(crewList, action.crewId, action.crewCode);
         if (targetId) onSelectCrew(targetId, Boolean(action.openDiff));
         onGenUiAction?.(action);
         return;
       }
       if (action.type === 'open_file') {
-        const resolved =
-          resolvePathAgainstBase(action.path, boundWorkspacePath || captain.defaultWorkspacePath) ??
-          resolvePathAgainstBase(action.path, captain.driveDir) ??
-          action.path;
-        void bridge.openFileInHost(resolved).catch((err) => {
+        void openGenUiFilePath(
+          action.path,
+          boundWorkspacePath || captain.defaultWorkspacePath,
+          captain.driveDir,
+        ).catch((err) => {
           showToast({
             tone: 'error',
             message: `打开文件失败：${err instanceof Error ? err.message : String(err)}`,
@@ -906,27 +1141,26 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
         return;
       }
       if (action.type === 'copy') {
-        void navigator.clipboard
-          ?.writeText(action.text)
-          .then(() => {
+        void copyTextSafe(action.text).then((ok) => {
+          if (ok) {
             showToast({ tone: 'success', message: '已复制到剪贴板' });
-          })
-          .catch(() => {
+          } else {
             showToast({ tone: 'warning', message: '复制失败，请手动选中复制' });
-          });
+          }
+        });
         onGenUiAction?.(action);
         return;
       }
       if (action.type === 'fill_prompt' || action.type === 'send_prompt') {
+        const routedAction = { ...action, targetJamId: captain.jamId };
         if (isCrewView) {
           onBackToCaptain();
           window.setTimeout(() => {
-            window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: action }));
+            window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: routedAction }));
           }, 40);
         } else {
-          window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: action }));
+          window.dispatchEvent(new CustomEvent('captain-genui-action', { detail: routedAction }));
         }
-        onGenUiAction?.(action);
         return;
       }
       onGenUiAction?.(action);
@@ -945,9 +1179,319 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
     ],
   );
 
+  // Ctrl+Shift+S / Cmd+Shift+S shortcut for dispatching a new crew member
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          target.closest('[contenteditable="true"]'))
+      ) {
+        return;
+      }
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      onOpenDispatchCrew();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onOpenDispatchCrew]);
+
+  const pendingTaskCount = useMemo(
+    () => tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled').length,
+    [tasks],
+  );
+
+  const captainActiveWorktrees = useMemo(
+    () =>
+      worktrees.filter(
+        (w) =>
+          w.status === 'active' &&
+          (w.captainId === captain.jamId ||
+            crewList.some((c) => c.id === w.jamId || c.worktreeId === w.id)),
+      ),
+    [captain.jamId, crewList, worktrees],
+  );
+
+  const paneMenuSurfaces = useMemo<PanePickerItem[]>(() => {
+    const isBridgeActive = bridgeOpen && (rightPaneMode ?? 'bridge') === 'bridge';
+    return [
+      {
+        id: 'overview',
+        label: '概览',
+        icon: <IconOverview size={14} />,
+        checked: isBridgeActive && bridgeTab === 'overview',
+        keywords: ['overview', 'digest', '概览'],
+        onSelect: () => handleRequestOpenBridge('overview'),
+      },
+      {
+        id: 'tasks',
+        label: '议题',
+        icon: <IconCheckSquare size={14} />,
+        badge: pendingTaskCount > 0 ? String(pendingTaskCount) : undefined,
+        checked: isBridgeActive && bridgeTab === 'tasks',
+        keywords: ['tasks', 'issues', '任务', '议题'],
+        onSelect: () => handleRequestOpenBridge('tasks'),
+      },
+      {
+        id: 'files',
+        label: '云盘',
+        icon: <IconFile size={14} />,
+        checked: isBridgeActive && bridgeTab === 'drive',
+        keywords: ['drive', 'files', 'notes', '文件', '云盘'],
+        onSelect: () => handleRequestOpenBridge('drive'),
+      },
+      {
+        id: 'artifacts',
+        label: '产物',
+        icon: <IconSparkles size={14} />,
+        checked: isBridgeActive && bridgeTab === 'artifacts',
+        keywords: ['artifacts', 'genui', '产物'],
+        onSelect: () => handleRequestOpenBridge('artifacts'),
+      },
+    ];
+  }, [
+    bridgeOpen,
+    bridgeTab,
+    handleRequestOpenBridge,
+    pendingTaskCount,
+    rightPaneMode,
+  ]);
+
+  const paneMenuQuickActions = useMemo<PanePickerItem[]>(
+    () => [
+      {
+        id: 'dispatch-crew',
+        label: '派发新船员',
+        icon: <IconPlus size={13.5} />,
+        shortcut: isMacOS() ? '⌘⇧S' : 'Ctrl+Shift+S',
+        keywords: ['crew', 'subagent', 'dispatch', '新建', '派发'],
+        onSelect: () => onOpenDispatchCrew(),
+      },
+    ],
+    [onOpenDispatchCrew],
+  );
+
+  const paneMenuDrilldowns = useMemo<PanePickerDrilldown[]>(() => {
+    const sortedCrews = [...crewList].sort(
+      (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
+    );
+    const crewItems: PanePickerItem[] = sortedCrews.map((crew) => {
+      const crewDesc = (crew.title && crew.title !== crew.code ? crew.title : crew.lastSummary) || '后台会话';
+      const badge =
+        crew.status === 'working'
+          ? '运行中'
+          : crew.status === 'waiting'
+            ? '待审批'
+            : crew.status === 'archived' || crew.settledAt
+              ? '已归档'
+              : undefined;
+      return {
+        id: crew.id,
+        label: crew.code,
+        description: crewDesc,
+        icon:
+          crew.status === 'working' ? (
+            <DotMatrix3x3 state="working" tone="muted" />
+          ) : (
+            <IconThread size={13} />
+          ),
+        badge,
+        checked: activeJam.id === crew.id,
+        keywords: [crew.code, crewDesc, crew.model || ''],
+        onSelect: () => onPinCrewTab(captain.jamId, crew.id),
+      };
+    });
+
+    const wtItems: PanePickerItem[] = captainActiveWorktrees.map((wt) => {
+      const matchingCrew = crewList.find((c) => c.id === wt.jamId || c.worktreeId === wt.id);
+      return {
+        id: wt.id,
+        label: wt.branch,
+        description: matchingCrew
+          ? `${matchingCrew.code}${matchingCrew.title ? ` · ${matchingCrew.title}` : ''}`
+          : pathBasename(wt.wtPath) || wt.wtPath,
+        icon: <IconGitMerge size={13} />,
+        keywords: [wt.branch, wt.wtPath, matchingCrew?.code || ''],
+        onSelect: () => {
+          if (matchingCrew) {
+            onPinCrewTab(captain.jamId, matchingCrew.id);
+            onSelectCrew(matchingCrew.id, true);
+          } else {
+            onSubViewChange('diff');
+            setGitRefreshTick((n) => n + 1);
+          }
+        },
+      };
+    });
+
+    return [
+      {
+        id: 'all-crew-chats',
+        label: '所有船员会话',
+        icon: <IconThread size={13.5} />,
+        count: crewItems.length,
+        searchPlaceholder: '搜索船员代号或任务',
+        emptyText: '尚未派发船员会话',
+        items: crewItems,
+      },
+      {
+        id: 'active-branches',
+        label: '活跃分支',
+        icon: <IconGitMerge size={13.5} />,
+        count: wtItems.length,
+        searchPlaceholder: '搜索 Worktree 分支名',
+        emptyText: '当前暂无活跃分支',
+        items: wtItems,
+      },
+    ];
+  }, [
+    activeJam.id,
+    captain.jamId,
+    captainActiveWorktrees,
+    crewList,
+    onPinCrewTab,
+    onSelectCrew,
+    onSubViewChange,
+  ]);
+
+  const paneMenuSubagents = useMemo<PanePickerSubagentItem[]>(() => {
+    const activeCrews = crewList
+      .filter((c) => c.status !== 'archived' && !c.settledAt)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    return activeCrews.map((crew) => {
+      const crewHasAsk = (liveAsksByJamId.get(crew.id) ?? 0) > 0;
+      const crewVisual = resolveThreadVisualStatus({
+        status: crew.status,
+        needsYou: crewHasAsk || crew.finalState === 'pending_user',
+        unread: Boolean(crew.unread),
+      });
+      const desc =
+        (crew.title && crew.title !== crew.code ? crew.title : crew.lastSummary) ||
+        '后台船员会话';
+      const isRemoteCloud = crew.executionTarget === 'remote_ssh';
+      const isReviewer = crew.crewRole === 'reviewer';
+      return {
+        id: crew.id,
+        code: crew.code,
+        description: desc,
+        icon: crewVisual.dotGrid ? (
+          <DotMatrix3x3 state={crewVisual.dotGrid} tone="muted" />
+        ) : (
+          <IconThread size={13} />
+        ),
+        checked: activeJam.id === crew.id,
+        unread: crewVisual.showAttentionDot,
+        badge:
+          isReviewer || isRemoteCloud ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              {isReviewer && <IconShield size={11} />}
+              {isRemoteCloud && <IconCloud size={11} />}
+            </span>
+          ) : undefined,
+        onSelect: () => onPinCrewTab(captain.jamId, crew.id),
+        onSplit: onSelectSplitCrew ? () => onSelectSplitCrew(crew.id, false) : undefined,
+      };
+    });
+  }, [
+    activeJam.id,
+    captain.jamId,
+    crewList,
+    liveAsksByJamId,
+    onPinCrewTab,
+    onSelectSplitCrew,
+  ]);
+
+  const hasInlineSidePane = Boolean(bridgeOpen && !isCompactViewport);
+
+  const rightCrewSlot = useRightCrewPanelSlot({
+    captain,
+    captainJam,
+    splitCrewJam: showSplitCrewPane ? splitCrewJam : null,
+    crewList,
+    asks,
+    worktrees,
+    recentWorkspaces,
+    settings,
+    models,
+    bridgeStatus,
+    splitCrewSubView,
+    onSwitchToOverview: () => onBridgeTabChange('overview'),
+    onClose: onToggleBridge,
+    onSplitSubViewChange: (view) => onSplitSubViewChange?.(view),
+    onSelectCrew,
+    onOpenMergeModal,
+    onRequestArchiveCrew,
+    onOpenNeedsYou,
+    onOpenSettings,
+    onReconnect,
+    onOpenBridge: handleRequestOpenBridge,
+    onGenUiAction,
+    onPreviewImage,
+  });
+
+  const handleRightPaneResizeStart = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    const container = splitRef.current;
+    if (!container) return;
+    setResizingRightPane(true);
+    setHasCustomRightPaneWidth(true);
+    const updateWidth = (clientX: number) => {
+      const rect = container.getBoundingClientRect();
+      const maxWidth = Math.max(320, rect.width - 320);
+      const nextWidth = Math.round(Math.min(maxWidth, Math.max(320, rect.right - clientX)));
+      setRightPaneWidth(nextWidth);
+    };
+    updateWidth(e.clientX);
+    const onMove = (moveEvent: PointerEvent) => updateWidth(moveEvent.clientX);
+    const onUp = () => {
+      setResizingRightPane(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
+
+  const handleRightPaneResizeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const container = splitRef.current;
+      if (!container) return;
+      e.preventDefault();
+      const rect = container.getBoundingClientRect();
+      const stepPct = e.shiftKey ? 0.1 : 0.02;
+      const delta = Math.max(8, Math.round(rect.width * stepPct));
+      const signed = e.key === 'ArrowLeft' ? delta : -delta;
+      const maxWidth = Math.max(320, rect.width - 320);
+      setHasCustomRightPaneWidth(true);
+      setRightPaneWidth((prev) => Math.round(Math.min(maxWidth, Math.max(320, prev + signed))));
+    },
+    [],
+  );
+
   return (
-    <div className={`capy-workspace-split ${showSplitCrewPane ? 'is-crew-split' : ''}`}>
-      {/* Independent Floating Main Rounded White Card */}
+    <div
+      ref={splitRef}
+      className={`capy-workspace-split ${hasInlineSidePane ? 'has-split-pane' : ''} ${
+        hasInlineSidePane && isRightPaneExpanded ? 'is-right-expanded' : ''
+      }`}
+      style={
+        hasInlineSidePane && !isRightPaneExpanded && hasCustomRightPaneWidth
+          ? ({ '--right-panel-width': `${rightPaneWidth}px` } as React.CSSProperties)
+          : undefined
+      }
+    >
+      {/* Unified Panel Main Tile */}
       <section className="capy-main-card">
         {/* 44px Capy-style Internal Pane Header */}
         <header
@@ -957,7 +1501,7 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
           onDrop={handleTabBarDrop}
         >
           <nav
-            className={`capy-pane-tabs ${isTabDragOver ? 'is-drag-over' : ''}`}
+            className={`capy-pane-tabs pane-tab-scroller ${isTabDragOver ? 'is-drag-over' : ''}`}
             role="tablist"
             aria-label="窗格会话切换"
           >
@@ -967,9 +1511,9 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                   <CaptainAvatar
                     avatar={captain.avatar}
                     name={captain.alias}
-                    size={18}
+                    size={16}
                     accentColor={captain.accentColor}
-                    status={captainAvatarStatus}
+                    flat
                   />
                 </span>
                 <input
@@ -996,7 +1540,7 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={!isCrewView}
-                className={`capy-pane-tab is-captain ${!isCrewView ? 'active' : ''} ${captain.paused ? 'is-paused' : ''}`}
+                className={`capy-pane-tab is-captain ${!isCrewView ? 'active' : ''} ${headerCrewTabs.length === 0 && !isCrewView ? 'is-solo' : ''} ${captain.paused ? 'is-paused' : ''}`}
                 title={
                   boundWorkspacePath
                     ? `${captain.alias}${captain.paused ? '（已暂停）' : ''} · ${boundWorkspacePath}`
@@ -1034,48 +1578,68 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                   <CaptainAvatar
                     avatar={captain.avatar}
                     name={captain.alias}
-                    size={18}
+                    size={16}
                     accentColor={captain.accentColor}
-                    status={captainAvatarStatus}
+                    flat
                   />
                 </span>
-                <span className="capy-pane-tab-label mask-fade-r">{captain.alias}</span>
+                <OverflowFadeText className={`capy-pane-tab-label ${captainVisual.emphasizeTitle ? 'is-unread' : ''}`}>
+                  {captain.alias}
+                </OverflowFadeText>
                 {captain.paused ? (
                   <span className="capy-pane-tab-state paused">暂停</span>
-                ) : captainJam.status === 'working' ? (
-                  <DotMatrix3x3 small />
+                ) : captainVisual.dotGrid ? (
+                  <DotMatrix3x3
+                    state={captainVisual.dotGrid}
+                    tone={captainVisual.dotGrid === 'failed' ? 'danger' : 'muted'}
+                  />
                 ) : null}
-                {captainNeedsYou ? (
+                {captainVisual.showAttentionDot && (
                   <span
-                    className="capy-tab-alert-dot"
-                    title={captainSelfAsksCount > 0 ? `${captainSelfAsksCount} 条待审批` : '等待你的回复或确认'}
+                    className="unread-blue-dot"
+                    title={
+                      captainSelfAsksCount > 0
+                        ? `${captainSelfAsksCount} 条待审批`
+                        : captainHasUnread
+                          ? '未读消息'
+                          : '等待你的回复或确认'
+                    }
                     aria-label="待你处理"
                   />
-                ) : captainHasUnread ? (
-                  <span className="unread-blue-dot" title="未读消息" aria-label="未读" />
-                ) : null}
+                )}
               </button>
             )}
 
-            {visibleCrewTabs.map((crew) => {
+            {headerCrewTabs.map((crew) => {
               const isActiveCrew = isCrewView && activeJam.id === crew.id;
-              const crewWorking = crew.status === 'working';
               const crewHasAsk = (liveAsksByJamId.get(crew.id) ?? 0) > 0;
-              const crewTitle = crew.title && crew.title !== crew.code ? crew.title : '';
+              const crewVisual = resolveThreadVisualStatus({
+                status: crew.status,
+                needsYou: crewHasAsk || crew.finalState === 'pending_user',
+                unread: Boolean(crew.unread),
+              });
+              const crewTitle = (crew.title && crew.title !== crew.code ? crew.title : '') || crew.code;
+              const isArchivedCrew = crew.status === 'archived' || Boolean(crew.settledAt);
               const isRemoteCloud = crew.executionTarget === 'remote_ssh';
               const isReviewer = crew.crewRole === 'reviewer';
               const isDropBefore = dropTarget?.tabId === crew.id && dropTarget.pos === 'before';
               const isDropAfter = dropTarget?.tabId === crew.id && dropTarget.pos === 'after';
               return (
-                <button
+                <div
                   key={crew.id}
-                  type="button"
                   role="tab"
+                  tabIndex={isActiveCrew ? 0 : -1}
                   aria-selected={isActiveCrew}
                   draggable={Boolean(onReorderPinnedCrewTabs)}
-                  className={`capy-pane-tab is-crew ${isActiveCrew ? 'active' : ''} ${draggingCrewId === crew.id ? 'is-dragging' : ''} ${isDropBefore ? 'is-drop-before' : ''} ${isDropAfter ? 'is-drop-after' : ''}`}
+                  className={`capy-pane-tab is-crew is-closable ${isActiveCrew ? 'active' : ''} ${draggingCrewId === crew.id ? 'is-dragging' : ''} ${isDropBefore ? 'is-drop-before' : ''} ${isDropAfter ? 'is-drop-after' : ''}`}
                   title={formatCrewTabTitle(crew)}
                   onClick={() => selectMainPinnedCrew(crew.id, false)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      selectMainPinnedCrew(crew.id, false);
+                    }
+                  }}
                   onMouseDown={(e) => {
                     if (e.button === 1) e.preventDefault();
                   }}
@@ -1094,7 +1658,7 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                       x: e.clientX,
                       y: e.clientY,
                       tabId: crew.id,
-                      label: crew.code,
+                      label: crewTitle,
                       isActive: isActiveCrew,
                       canCloseOne: true,
                       hasOthers: headerCrewTabs.length > 1,
@@ -1142,12 +1706,19 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                     setDropTarget(null);
                   }}
                 >
-                  {crewWorking ? (
-                    <DotMatrix3x3 small />
+                  {crewVisual.dotGrid ? (
+                    <DotMatrix3x3
+                      state={crewVisual.dotGrid}
+                      tone={crewVisual.dotGrid === 'failed' ? 'danger' : 'muted'}
+                    />
+                  ) : isArchivedCrew ? (
+                    <IconArchive size={14} className="capy-pane-tab-icon" />
                   ) : (
-                    <IconThread size={12.5} className="capy-pane-tab-icon" />
+                    <IconThread size={14} className="capy-pane-tab-icon" />
                   )}
-                  <span className="capy-pane-tab-code">{crew.code}</span>
+                  <OverflowFadeText className={`capy-pane-tab-label ${crewVisual.emphasizeTitle ? 'is-unread' : ''}`}>
+                    {crewTitle}
+                  </OverflowFadeText>
                   {isReviewer && (
                     <span
                       className="capy-tab-micro-badge is-reviewer"
@@ -1166,152 +1737,45 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                       <IconCloud size={11.5} />
                     </span>
                   )}
-                  {crewTitle && headerCrewTabs.length <= 3 && (
-                    <span className="capy-pane-tab-sub mask-fade-r">{crewTitle}</span>
+                  {crewVisual.showAttentionDot && (
+                    <span className="unread-blue-dot" aria-label="待你处理" />
                   )}
-                  {crewHasAsk && <span className="capy-tab-alert-dot" aria-label="待审批" />}
-                  <span
-                    role="button"
-                    tabIndex={-1}
-                    className="capy-pane-tab-close"
-                    title="从顶部移除标签（不删除船员）"
-                    aria-label={`关闭 ${crew.code} 标签`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onUnpinCrewTab(crew.id);
-                    }}
-                  >
-                    <IconClose size={10} />
+                  <span className="capy-pane-tab-close-mask mask-fade-l">
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="capy-pane-tab-close"
+                      title="从顶部移除标签（不删除船员）"
+                      aria-label={`关闭 ${crewTitle} 标签`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUnpinCrewTab(crew.id);
+                      }}
+                    >
+                      <IconClose size={14} />
+                    </button>
                   </span>
-                </button>
+                </div>
               );
             })}
-
-            {overflowCrewTabs.length > 0 && (
-              <div className="capy-more-menu-anchor" ref={overflowMenuRef}>
-                <button
-                  type="button"
-                  className={`capy-pane-tab is-crew ${overflowMenuOpen ? 'active' : ''}`}
-                  title={`查看其余 ${overflowCrewTabs.length} 个活跃船员`}
-                  aria-expanded={overflowMenuOpen}
-                  aria-label={`其余 ${overflowCrewTabs.length} 个船员`}
-                  onClick={() => {
-                    setOverflowMenuOpen((v) => !v);
-                    setMoreMenuOpen(false);
-                  }}
-                >
-                  <span className="capy-pane-tab-code">+{overflowCrewTabs.length}</span>
-                  <IconChevDown size={11} />
-                </button>
-
-                {overflowMenuOpen && (
-                  <div className="popover-menu capy-header-menu" role="menu" style={{ left: 0, right: 'auto' }}>
-                    <div className="capy-menu-section-label">
-                      更多活跃船员（{overflowCrewTabs.length}）
-                    </div>
-                    {overflowCrewTabs.map((crew) => {
-                      const crewWorking = crew.status === 'working';
-                      const crewHasAsk = (liveAsksByJamId.get(crew.id) ?? 0) > 0;
-                      const crewTitle = crew.title && crew.title !== crew.code ? crew.title : '执行任务中';
-                      const isRemoteCloud = crew.executionTarget === 'remote_ssh';
-                      const isReviewer = crew.crewRole === 'reviewer';
-                      return (
-                        <button
-                          key={crew.id}
-                          type="button"
-                          role="menuitem"
-                          className="capy-menu-item"
-                          title={formatCrewTabTitle(crew)}
-                          onClick={() => {
-                            setOverflowMenuOpen(false);
-                            selectMainPinnedCrew(crew.id, false);
-                          }}
-                        >
-                          {crewWorking ? (
-                            <DotMatrix3x3 small />
-                          ) : (
-                            <IconThread size={12.5} />
-                          )}
-                          <span style={{ fontFamily: 'var(--font-code)', fontSize: 11.5, flexShrink: 0 }}>
-                            {crew.code}
-                          </span>
-                          {isReviewer && (
-                            <span title="独立审查船员" style={{ display: 'inline-flex', opacity: 0.8, flexShrink: 0 }}>
-                              <IconShield size={11} />
-                            </span>
-                          )}
-                          {isRemoteCloud && (
-                            <span title="云端 SSH 节点" style={{ display: 'inline-flex', opacity: 0.8, flexShrink: 0 }}>
-                              <IconCloud size={11.5} />
-                            </span>
-                          )}
-                          <span className="mask-fade-r" style={{ flex: 1, minWidth: 0, textAlign: 'left' }}>
-                            {crewTitle}
-                          </span>
-                          {crewHasAsk && <span className="capy-tab-alert-dot" aria-label="待审批" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="capy-pane-add-btn"
-              title="手动派发船员"
-              aria-label="手动派发船员"
-              onClick={() => onOpenDispatchCrew()}
-            >
-              <IconPlus size={13.5} />
-            </button>
           </nav>
+
+          <PaneAddMenu
+            title={captain.alias}
+            triggerTitle="打开工作区视图、派发新船员或切换子智能体"
+            triggerLabel="打开工作区面板或会话"
+            surfaces={paneMenuSurfaces}
+            quickActions={paneMenuQuickActions}
+            drilldownGroupLabel="小队"
+            drilldowns={paneMenuDrilldowns}
+            subagentsLabel="子智能体"
+            subagents={paneMenuSubagents}
+            subagentsEmptyText="暂无活跃船员，点击「派发新船员」即可创建"
+          />
 
           {/* Right Quiet Action Cluster */}
           <div className="capy-card-actions">
-            {canShowDiffTab && (
-              <button
-                type="button"
-                className={`capy-diff-toggle-btn ${subView === 'diff' ? 'active' : ''}`}
-                title={subView === 'diff' ? '返回对话视图' : '查看 Git 变更 Diff'}
-                onClick={() => {
-                  const next = subView === 'diff' ? 'chat' : 'diff';
-                  onSubViewChange(next);
-                  setGitRefreshTick((n) => n + 1);
-                }}
-              >
-                <IconDiff size={13.5} />
-                <span>{subView === 'diff' ? '对话' : '变更'}</span>
-                {subView !== 'diff' && displayedChangeCount > 0 && (
-                  <span className="capy-view-count">{displayedChangeCount}</span>
-                )}
-              </button>
-            )}
-
-            {isCrewView && wtActive && activeWorktree && (
-              <button
-                type="button"
-                className="capy-header-icon-btn is-merge"
-                title="合并 Worktree 变更"
-                aria-label="合并 Worktree 变更"
-                onClick={() => onOpenMergeModal(activeWorktree, activeJam)}
-              >
-                <IconGitMerge size={14} />
-              </button>
-            )}
-
-            {isCrewView && activeJam.status !== 'archived' && !activeJam.settledAt && (
-              <button
-                type="button"
-                className="capy-header-icon-btn"
-                title="归档船员（将先检查脏工作树）"
-                aria-label="归档船员"
-                onClick={() => onRequestArchiveCrew(activeJam)}
-              >
-                <IconArchive size={14} />
-              </button>
-            )}
+            <HeaderCostPill jam={activeJam} />
 
             {/* Quiet ... More Menu (Strictly Scoped: Captain Controls vs Crew Controls) */}
             <div className="capy-more-menu-anchor" ref={moreMenuRef}>
@@ -1324,57 +1788,53 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                 disabled={menuBusy}
                 onClick={() => {
                   setMoreMenuOpen((v) => !v);
-                  setOverflowMenuOpen(false);
                   setConfirmDeleteCrew(false);
                 }}
               >
-                <IconMoreH size={15} />
+                <IconMoreH size={14} />
               </button>
 
-              {moreMenuOpen && (
-                <div className="popover-menu capy-header-menu" role="menu">
-                  <div className="capy-menu-section-label">
-                    权限模式（{isCrewView ? activeJam.code : captain.alias}）
-                  </div>
-                  {MODE_MENU_OPTIONS.map((opt) => {
-                    const active = currentMode === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={active}
-                        className={`capy-menu-item ${active ? 'active' : ''}`}
-                        onClick={() => void handleSelectMode(opt.value)}
-                      >
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 }}>
-                          <span>{opt.label}</span>
-                          <span className="capy-menu-item-desc">{opt.desc}</span>
-                        </div>
-                        {active && (
-                          <span className="capy-menu-check">
-                            <IconCheck size={12.5} />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-
-                  <div className="capy-menu-divider" />
+              <AnchoredPortalMenu
+                open={moreMenuOpen}
+                anchorRef={moreMenuRef}
+                align="right"
+                ariaLabel="工作区更多操作"
+                onClose={() => {
+                  setMoreMenuOpen(false);
+                  setConfirmDeleteCrew(false);
+                }}
+              >
+                  <PermissionModeMenuSection
+                    targetLabel={isCrewView ? activeJam.code : captain.alias}
+                    currentMode={currentMode}
+                    onSelectMode={(mode) => void handleSelectMode(mode)}
+                  />
 
                   {isCrewView ? (
+                    <CrewOperationsMenuItems
+                      jam={activeJam}
+                      canShowDiffTab={canShowDiffTab}
+                      subView={subView}
+                      wtActive={wtActive}
+                      worktree={activeWorktree}
+                      isArchived={activeJam.status === 'archived' || Boolean(activeJam.settledAt)}
+                      confirmDeleteCrew={confirmDeleteCrew}
+                      onCloseMenu={() => setMoreMenuOpen(false)}
+                      onReleasePerson={() => void handleReleaseCrewPerson()}
+                      onToggleDiff={() => {
+                        setMoreMenuOpen(false);
+                        onSubViewChange(subView === 'diff' ? 'chat' : 'diff');
+                        setGitRefreshTick((n) => n + 1);
+                      }}
+                      onOpenMerge={() => {
+                        if (activeWorktree) onOpenMergeModal(activeWorktree, activeJam);
+                      }}
+                      onRequestArchive={() => onRequestArchiveCrew(activeJam)}
+                      onSetConfirmDelete={setConfirmDeleteCrew}
+                      onDeleteCrew={() => void handleDeleteActiveCrew()}
+                    />
+                  ) : (
                     <>
-                      {activeJam.personActive && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="capy-menu-item"
-                          onClick={() => void handleReleaseCrewPerson()}
-                        >
-                          <IconUndo size={13} />
-                          <span>交还船长统筹</span>
-                        </button>
-                      )}
                       {canShowDiffTab && (
                         <button
                           type="button"
@@ -1387,74 +1847,13 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                           }}
                         >
                           <IconDiff size={13} />
-                          <span>{subView === 'diff' ? '返回船员对话' : '打开代码变更 Diff'}</span>
+                          <span>
+                            {subView === 'diff'
+                              ? '返回对话视图'
+                              : `打开代码变更 Diff${displayedChangeCount > 0 ? ` (${displayedChangeCount})` : ''}`}
+                          </span>
                         </button>
                       )}
-                      {wtActive && activeWorktree && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="capy-menu-item"
-                          onClick={() => {
-                            setMoreMenuOpen(false);
-                            onOpenMergeModal(activeWorktree, activeJam);
-                          }}
-                        >
-                          <IconGitMerge size={13} />
-                          <span>合并 Worktree 变更…</span>
-                        </button>
-                      )}
-                      {activeJam.status !== 'archived' && !activeJam.settledAt && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="capy-menu-item"
-                          onClick={() => {
-                            setMoreMenuOpen(false);
-                            onRequestArchiveCrew(activeJam);
-                          }}
-                        >
-                          <IconArchive size={13} />
-                          <span>归档船员</span>
-                        </button>
-                      )}
-                      {confirmDeleteCrew ? (
-                        <div
-                          className="capy-menu-item"
-                          style={{ justifyContent: 'space-between', gap: 6, cursor: 'default' }}
-                        >
-                          <span style={{ color: 'var(--danger)', fontSize: 12 }}>确认删除？</span>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            <button
-                              type="button"
-                              className="btn sm danger"
-                              onClick={() => void handleDeleteActiveCrew()}
-                            >
-                              删除
-                            </button>
-                            <button
-                              type="button"
-                              className="btn sm ghost"
-                              onClick={() => setConfirmDeleteCrew(false)}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="capy-menu-item danger"
-                          onClick={() => setConfirmDeleteCrew(true)}
-                        >
-                          <IconTrash size={13} />
-                          <span>删除船员</span>
-                        </button>
-                      )}
-                    </>
-                  ) : (
-                    <>
                       <button
                         type="button"
                         role="menuitem"
@@ -1464,11 +1863,11 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                         <IconFolder size={13} />
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 }}>
                           <span>{boundWorkspacePath ? '更换项目目录…' : '绑定项目目录…'}</span>
-                          <span className="capy-menu-item-desc mask-fade-r">
+                          <OverflowFadeText className="capy-menu-item-desc">
                             {boundWorkspacePath
                               ? pathBasename(boundWorkspacePath) || boundWorkspacePath
                               : '尚未绑定本地代码目录'}
-                          </span>
+                          </OverflowFadeText>
                         </div>
                       </button>
                       {onEditCaptain && (
@@ -1514,32 +1913,31 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
                       </button>
                     </>
                   )}
-                </div>
-              )}
+              </AnchoredPortalMenu>
             </div>
 
-            {/* Bridge / Split Crew Panel Toggle (shown only when collapsed; expanded panel owns its own close toggle) */}
+            {hasInlineSidePane && !isRightPaneExpanded && (
+              <button
+                type="button"
+                className="capy-header-icon-btn"
+                title="最大化左侧主窗格"
+                aria-label="最大化左侧主窗格"
+                onClick={onToggleBridge}
+              >
+                <IconExpand size={14} />
+              </button>
+            )}
+
+            {/* Right Panel Toggle (shown when collapsed; expanded panel owns its own collapse toggle) */}
             {!bridgeOpen && (
               <button
                 type="button"
-                className={`capy-header-icon-btn capy-bridge-toggle ${hasWorkingCrew || splitCrewJam ? 'has-crew-hint' : ''}`}
-                title={
-                  splitCrewJam
-                    ? `展开右侧分屏（${splitCrewJam.code}）`
-                    : hasWorkingCrew
-                      ? '展开右侧分屏（有船员运行中）'
-                      : '展开右侧舰桥面板'
-                }
-                aria-label="展开右侧分屏或舰桥面板"
+                className="capy-header-icon-btn capy-bridge-toggle"
+                title="展开右侧面板"
+                aria-label="展开右侧面板"
                 onClick={onToggleBridge}
               >
-                <IconRightPanel size={15} />
-                {hasWorkingCrew ? (
-                  <DotMatrix3x3 small />
-                ) : splitCrewJam ? (
-                  <span className="capy-bridge-crew-dot" aria-hidden="true" />
-                ) : null}
-                {captainLiveAsksCount > 0 && <span className="capy-bridge-alert-dot" />}
+                <IconRightPanel size={14} />
               </button>
             )}
           </div>
@@ -1589,9 +1987,11 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
               jam={activeJam}
               captain={captain}
               crewList={crewList}
-              events={resolvedEvents}
+              events={events}
               asks={asks}
               worktree={activeWorktree}
+              recentWorkspaces={recentWorkspaces}
+              excludeAskJamId={showSplitCrewPane && splitCrewJam ? splitCrewJam.id : null}
               settings={settings}
               models={models}
               bridgeStatus={bridgeStatus}
@@ -1599,7 +1999,6 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
               workspaceBranch={repoInfo?.branch ?? null}
               onBindWorkspace={!isCrewView ? handleBindWorkspace : undefined}
               onSelectCrew={onSelectCrew}
-              onBackToCaptain={onBackToCaptain}
               onOpenBridge={handleRequestOpenBridge}
               onGenUiAction={onGenUiAction}
               onPreviewImage={onPreviewImage}
@@ -1611,113 +2010,83 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
         </div>
       </section>
 
-      {/* Drawer Backdrop on Compact Screens OR Slide-Over Bridge Drawer over Split Crew */}
-      {((bridgeOpen && !showSplitCrewPane && isCompactViewport) ||
-        (showSplitCrewPane && bridgeDrawerTab !== null)) && (
+      {/* Drawer Backdrop ONLY on truly narrow viewports (< 680px / insufficient split width) */}
+      {bridgeOpen && isCompactViewport && (
         <div
           className="capy-drawer-backdrop"
-          onClick={() => {
-            if (showSplitCrewPane && bridgeDrawerTab !== null) {
-              setBridgeDrawerTab(null);
-            } else {
-              onToggleBridge();
-            }
-          }}
+          onClick={onToggleBridge}
           aria-hidden="true"
         />
       )}
 
-      {/* Right Split Pane: Live Crew Chat/Diff OR BridgePanel */}
-      {showSplitCrewPane && splitCrewJam ? (
-        <SplitCrewPane
-          captain={captain}
-          splitCrewJam={splitCrewJam}
-          crewList={crewList}
-          tasks={tasks}
-          asks={asks}
-          worktrees={worktrees}
-          settings={settings}
-          models={models}
-          bridgeStatus={bridgeStatus}
-          splitCrewSubView={splitCrewSubView}
-          captainLiveAsksCount={captainLiveAsksCount}
-          liveAsksByJamId={liveAsksByJamId}
-          onClose={onToggleBridge}
-          onSwitchToBridgeTab={(tab) => {
-            onBridgeTabChange(tab);
-            setBridgeDrawerTab(tab);
-          }}
-          onSelectSplitCrew={(crewJamId, openDiff) => {
-            if (onSelectSplitCrew) {
-              onSelectSplitCrew(crewJamId, openDiff);
+      {/* Unified Right Split Pane (Overview / Tasks / Drive / Artifacts + Crew Tabs) */}
+      {hasInlineSidePane && !isRightPaneExpanded && (
+        <button
+          type="button"
+          className={`capy-pane-resizer ${resizingRightPane ? 'is-dragging' : ''}`}
+          aria-label="调整右侧分屏宽度"
+          onPointerDown={handleRightPaneResizeStart}
+          onKeyDown={handleRightPaneResizeKeyDown}
+          onDoubleClick={() => {
+            const rect = splitRef.current?.getBoundingClientRect();
+            if (rect) {
+              const half = Math.round(Math.max(320, Math.min(rect.width - 320, rect.width * 0.5)));
+              setHasCustomRightPaneWidth(true);
+              setRightPaneWidth(half);
             } else {
-              onSelectCrew(crewJamId, openDiff);
+              setHasCustomRightPaneWidth(false);
+              setRightPaneWidth(520);
             }
           }}
-          onSplitSubViewChange={(view) => onSplitSubViewChange?.(view)}
-          onSelectCrew={onSelectCrew}
-          onOpenMergeModal={onOpenMergeModal}
-          onRequestArchiveCrew={onRequestArchiveCrew}
-          onOpenNeedsYou={onOpenNeedsYou}
-          onOpenSettings={onOpenSettings}
-          onReconnect={onReconnect}
-          onGenUiAction={onGenUiAction}
-          onPreviewImage={onPreviewImage}
         />
-      ) : bridgeOpen ? (
-        <BridgePanel
-          captain={captain}
-          captainJam={captainJam}
-          crewList={crewList}
-          tasks={tasks}
-          asks={asks}
-          worktrees={worktrees}
-          activeTab={bridgeTab}
-          isDrawer={isCompactViewport}
-          canSwitchToCrewSplit={Boolean(canSplitSideBySide && crewList.length > 0)}
-          splitCrewJam={splitCrewJam}
-          onSwitchToCrewSplit={() => onRightPaneModeChange?.('crew')}
-          onTabChange={onBridgeTabChange}
-          onClose={onToggleBridge}
-          onSelectCrew={onSelectCrew}
-          onOpenDispatchCrew={onOpenDispatchCrew}
-          onRequestArchiveCrew={onRequestArchiveCrew}
-          onGenUiAction={handleBridgeGenUiAction}
-          onPreviewImage={onPreviewImage}
-        />
-      ) : null}
-
-      {/* Slide-Over Bridge/Artifacts Drawer while Split Crew Remains Visible */}
-      {showSplitCrewPane && splitCrewJam && bridgeDrawerTab !== null && (
-        <BridgePanel
-          captain={captain}
-          captainJam={captainJam}
-          crewList={crewList}
-          tasks={tasks}
-          asks={asks}
-          worktrees={worktrees}
-          activeTab={bridgeDrawerTab}
-          isDrawer={true}
-          canSwitchToCrewSplit={true}
-          splitCrewJam={splitCrewJam}
-          onSwitchToCrewSplit={() => setBridgeDrawerTab(null)}
-          onTabChange={(tab) => {
-            setBridgeDrawerTab(tab);
-            onBridgeTabChange(tab);
-          }}
-          onClose={() => setBridgeDrawerTab(null)}
-          onSelectCrew={(crewJamId, openDiff) => {
-            setBridgeDrawerTab(null);
-            onSelectCrew(crewJamId, openDiff);
-          }}
-          onOpenDispatchCrew={(defaultTaskId) => {
-            setBridgeDrawerTab(null);
-            onOpenDispatchCrew(defaultTaskId);
-          }}
-          onRequestArchiveCrew={onRequestArchiveCrew}
-          onGenUiAction={handleBridgeGenUiAction}
-          onPreviewImage={onPreviewImage}
-        />
+      )}
+      {bridgeOpen && (
+        <Suspense
+          fallback={
+            <aside className={`capy-side-card bridge-panel ${isCompactViewport ? 'is-drawer' : ''}`}>
+              <div className="capy-side-body">
+                <div className="capy-rp-empty">正在加载右侧面板…</div>
+              </div>
+            </aside>
+          }
+        >
+          <LazyBridgePanel
+            captain={captain}
+            captainJam={captainJam}
+            crewList={crewList}
+            tasks={tasks}
+            asks={asks}
+            worktrees={worktrees}
+            activeTab={bridgeTab}
+            openBridgeTabs={openBridgeTabs}
+            rightPaneMode={rightPaneMode}
+            openCrewTabs={openRightCrewTabs}
+            activeCrewJam={splitCrewJam}
+            crewHeaderActions={rightCrewSlot.headerActions}
+            crewBody={rightCrewSlot.body}
+            isDrawer={isCompactViewport}
+            isExpanded={isRightPaneExpanded}
+            onToggleExpand={() => setIsRightPaneExpanded((v) => !v)}
+            onTabChange={onBridgeTabChange}
+            onCloseBridgeTab={onCloseBridgeTab}
+            onSelectCrewTab={(crewJamId, openDiff) => {
+              if (onSelectSplitCrew) {
+                onSelectSplitCrew(crewJamId, openDiff);
+              } else {
+                onSelectCrew(crewJamId, openDiff);
+              }
+            }}
+            onCloseCrewTab={onCloseRightCrewTab}
+            onOpenCrewStandalone={(crewJamId) => selectMainPinnedCrew(crewJamId, false)}
+            onFocusMainThread={onBackToCaptain}
+            onClose={onToggleBridge}
+            onSelectCrew={onSelectCrew}
+            onOpenDispatchCrew={onOpenDispatchCrew}
+            onRequestArchiveCrew={onRequestArchiveCrew}
+            onGenUiAction={handleBridgeGenUiAction}
+            onPreviewImage={onPreviewImage}
+          />
+        </Suspense>
       )}
 
       <TabContextMenu
@@ -1735,26 +2104,24 @@ const CaptainWorkspaceInner: React.FC<CaptainWorkspaceProps> = ({
 export const CaptainWorkspace = React.memo(CaptainWorkspaceInner);
 
 /* ==========================================================================
-   Right Split Pane: Full Live Crew Chat + Diff + Switcher + Bridge Tabs
+   Unified Right Panel Crew Tab Controller (Actions + Body inside BridgePanel)
    ========================================================================== */
 
-const SplitCrewPane: React.FC<{
+function useRightCrewPanelSlot(params: {
   captain: CaptainMeta;
-  splitCrewJam: Jam;
+  captainJam: Jam;
+  splitCrewJam: Jam | null;
   crewList: Jam[];
-  tasks: CaptainTask[];
   events?: EventRecord[];
   asks: PendingAsk[];
   worktrees: WorktreeRecord[];
+  recentWorkspaces?: WorkspaceOption[];
   settings: AppSettings | null;
   models: AntigravityModelInfo[];
   bridgeStatus: BridgeStatus;
   splitCrewSubView: 'chat' | 'diff';
-  captainLiveAsksCount: number;
-  liveAsksByJamId: Map<JamId, number>;
+  onSwitchToOverview: () => void;
   onClose: () => void;
-  onSwitchToBridgeTab: (tab: BridgeTab) => void;
-  onSelectSplitCrew: (crewJamId: JamId, openDiff?: boolean) => void;
   onSplitSubViewChange: (view: 'chat' | 'diff') => void;
   onSelectCrew: (crewJamId: JamId, openDiff?: boolean) => void;
   onOpenMergeModal: (worktree: WorktreeRecord, crewJam: Jam) => void;
@@ -1762,96 +2129,66 @@ const SplitCrewPane: React.FC<{
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
   onReconnect: () => void;
+  onOpenBridge: (tab?: BridgeTab) => void;
   onGenUiAction?: (action: GenUiHostAction) => void;
   onPreviewImage?: (src: string, alt?: string) => void;
-}> = React.memo(({
-  captain,
-  splitCrewJam,
-  crewList,
-  tasks,
-  events,
-  asks,
-  worktrees,
-  settings,
-  models,
-  bridgeStatus,
-  splitCrewSubView,
-  captainLiveAsksCount,
-  liveAsksByJamId,
-  onClose,
-  onSwitchToBridgeTab,
-  onSelectSplitCrew,
-  onSplitSubViewChange,
-  onSelectCrew,
-  onOpenMergeModal,
-  onRequestArchiveCrew,
-  onOpenNeedsYou,
-  onOpenSettings,
-  onReconnect,
-  onGenUiAction,
-  onPreviewImage,
-}) => {
+}): { headerActions: React.ReactNode; body: React.ReactNode } {
+  const {
+    captain,
+    captainJam,
+    splitCrewJam,
+    crewList,
+    events,
+    asks,
+    worktrees,
+    recentWorkspaces,
+    settings,
+    models,
+    bridgeStatus,
+    splitCrewSubView,
+    onSwitchToOverview,
+    onClose,
+    onSplitSubViewChange,
+    onSelectCrew,
+    onOpenMergeModal,
+    onRequestArchiveCrew,
+    onOpenNeedsYou,
+    onOpenSettings,
+    onReconnect,
+    onOpenBridge,
+    onGenUiAction,
+    onPreviewImage,
+  } = params;
+
   const { showToast } = useToast();
-  const subscribedEvents = useJamEvents(events === undefined ? splitCrewJam.id : null);
-  const resolvedEvents = events ?? subscribedEvents;
-  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const targetJam = splitCrewJam ?? captainJam;
+  const subscribedLastEventSeq = useJamLatestEventSeq(
+    events === undefined && splitCrewJam ? splitCrewJam.id : null,
+  );
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [confirmDeleteCrew, setConfirmDeleteCrew] = useState(false);
   const [menuBusy, setMenuBusy] = useState(false);
   const [unarchiving, setUnarchiving] = useState(false);
-  const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
-  const switcherRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
-  const lastEventSeq = resolvedEvents.length > 0 ? resolvedEvents[resolvedEvents.length - 1].seq : 0;
+  const lastEventSeq =
+    events !== undefined ? (events.length > 0 ? events[events.length - 1].seq : 0) : subscribedLastEventSeq;
 
   useEffect(() => {
-    setSwitcherOpen(false);
     setMoreMenuOpen(false);
     setConfirmDeleteCrew(false);
     setDiffFilesCount(null);
-  }, [splitCrewJam.id, captain.jamId]);
+  }, [splitCrewJam?.id, captain.jamId]);
 
-  useEffect(() => {
-    if (!switcherOpen && !moreMenuOpen) return;
-    const handleMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (switcherOpen && switcherRef.current && !switcherRef.current.contains(target)) {
-        setSwitcherOpen(false);
-      }
-      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
-        setMoreMenuOpen(false);
-        setConfirmDeleteCrew(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setSwitcherOpen(false);
-        setMoreMenuOpen(false);
-        setConfirmDeleteCrew(false);
-      }
-    };
-    document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [switcherOpen, moreMenuOpen]);
-
-  const splitCrewWorktree = useMemo(() => {
-    if (splitCrewJam.worktreeId) {
-      return worktrees.find((w) => w.id === splitCrewJam.worktreeId) ?? null;
-    }
-    return worktrees.find((w) => w.jamId === splitCrewJam.id && w.status === 'active') ?? null;
-  }, [splitCrewJam.id, splitCrewJam.worktreeId, worktrees]);
+  const splitCrewWorktree = useMemo(
+    () => (splitCrewJam ? resolveCrewWorktreeRecord(splitCrewJam, worktrees) : null),
+    [splitCrewJam, worktrees],
+  );
 
   const splitBoundWorkspacePath = useMemo(() => {
+    if (!splitCrewJam) return '';
     if (splitCrewJam.workspacePath && !isCaptainDrivePath(splitCrewJam.workspacePath, captain.driveDir)) {
       return splitCrewJam.workspacePath;
     }
@@ -1862,139 +2199,60 @@ const SplitCrewPane: React.FC<{
       return captain.defaultWorkspacePath;
     }
     return '';
-  }, [splitCrewJam.workspacePath, captain.defaultWorkspacePath, captain.driveDir]);
+  }, [splitCrewJam, captain.defaultWorkspacePath, captain.driveDir]);
 
-  useEffect(() => {
-    let canceled = false;
-
-    const runProbe = async () => {
-      if (splitCrewWorktree) {
-        try {
-          const info = await bridge
-            .getGitInfo({ jamId: splitCrewJam.id, path: splitCrewWorktree.wtPath })
-            .catch(() => null);
-          const dirty =
-            info === null
-              ? await bridge
-                  .checkWorktreeDirty({ worktreeId: splitCrewWorktree.id, jamId: splitCrewJam.id })
-                  .catch(() => null)
-              : null;
-          if (canceled) return;
-          const liveDirty = Math.max(info?.dirtyCount ?? 0, dirty?.total ?? 0);
-          setRepoInfo({
-            isGit: true,
-            repoRoot: info?.repoRoot || splitCrewWorktree.repoRoot,
-            branch: info?.branch || splitCrewWorktree.branch,
-            dirtyCount: liveDirty,
-          });
-        } catch {
-          if (!canceled) {
-            setRepoInfo({
-              isGit: true,
-              repoRoot: splitCrewWorktree.repoRoot,
-              branch: splitCrewWorktree.branch,
-              dirtyCount: 0,
-            });
-          }
-        }
-        return;
-      }
-
-      if (!splitBoundWorkspacePath) {
-        setRepoInfo(null);
-        return;
-      }
-
-      try {
-        const info = await bridge.getGitInfo({
-          jamId: splitCrewJam.id,
-          path: splitBoundWorkspacePath,
-        });
-        if (!canceled) setRepoInfo(info);
-      } catch {
-        if (!canceled) setRepoInfo(null);
-      }
-    };
-
-    const timer = window.setTimeout(() => {
-      void runProbe();
-    }, 600);
-
-    return () => {
-      canceled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    splitCrewJam.id,
-    splitCrewJam.status,
+  const repoInfo = useWorkspaceGitProbe({
+    jamId: splitCrewJam ? splitCrewJam.id : null,
+    jamStatus: targetJam.status,
     lastEventSeq,
-    splitBoundWorkspacePath,
-    splitCrewWorktree,
-    splitCrewSubView,
+    boundWorkspacePath: splitBoundWorkspacePath,
+    worktree: splitCrewWorktree,
+    subView: splitCrewSubView,
     gitRefreshTick,
-  ]);
+  });
 
   const canShowDiffTab = Boolean(splitCrewWorktree || repoInfo?.isGit);
   const displayedChangeCount = Math.max(repoInfo?.dirtyCount ?? 0, diffFilesCount ?? 0);
 
   useEffect(() => {
-    if (splitCrewSubView === 'diff' && !canShowDiffTab) {
+    if (splitCrewJam && splitCrewSubView === 'diff' && !canShowDiffTab) {
       onSplitSubViewChange('chat');
     }
-  }, [splitCrewSubView, canShowDiffTab, onSplitSubViewChange]);
+  }, [splitCrewJam, splitCrewSubView, canShowDiffTab, onSplitSubViewChange]);
 
   const splitCrewAsks = useMemo(
-    () => asks.filter((a) => a.jamId === splitCrewJam.id),
-    [asks, splitCrewJam.id],
+    () => (splitCrewJam ? asks.filter((a) => a.jamId === splitCrewJam.id) : []),
+    [asks, splitCrewJam],
   );
 
-  const openTaskCount = useMemo(
-    () => tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled').length,
-    [tasks],
-  );
+  const currentMode = resolveEffectiveAcpMode(targetJam, settings) as AcpMode;
 
-  const sortedCrewGroups = useMemo(() => {
-    const active: Jam[] = [];
-    const archived: Jam[] = [];
-    const sorted = [...crewList].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    for (const c of sorted) {
-      if (c.status === 'archived' || Boolean(c.settledAt)) {
-        archived.push(c);
+  const {
+    handleSelectMode,
+    handleReleaseCrewPerson,
+    handleDeleteCrew,
+  } = useCrewMenuActions({
+    jam: targetJam,
+    currentMode,
+    setMoreMenuOpen,
+    setConfirmDeleteCrew,
+    setMenuBusy,
+    showToast,
+    onAfterDelete: () => {
+      if (!splitCrewJam) return;
+      const remaining = crewList.some(
+        (c) => c.id !== splitCrewJam.id && c.status !== 'archived' && !c.settledAt,
+      );
+      if (remaining) {
+        onSwitchToOverview();
       } else {
-        active.push(c);
+        onClose();
       }
-    }
-    return { active, archived };
-  }, [crewList]);
+    },
+  });
 
-  const modeConfigOpt = useMemo(
-    () => extractConfigOption(splitCrewJam.configOptions, 'mode'),
-    [splitCrewJam.configOptions],
-  );
-  const currentMode: AcpMode = (
-    splitCrewJam.acpMode ||
-    modeConfigOpt?.currentValue ||
-    settings?.defaultMode ||
-    'auto'
-  ) as AcpMode;
-
-  const handleSelectMode = async (nextMode: AcpMode) => {
-    setMoreMenuOpen(false);
-    if (nextMode === currentMode) return;
-    setMenuBusy(true);
-    try {
-      await bridge.setChatConfig(splitCrewJam.id, 'mode', nextMode);
-      const label = MODE_MENU_OPTIONS.find((m) => m.value === nextMode)?.label ?? nextMode;
-      showToast({ tone: 'success', message: `已切换权限模式为「${label}」` });
-    } catch (err) {
-      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setMenuBusy(false);
-    }
-  };
-
-  const handleUnarchiveCrew = async () => {
-    if (unarchiving) return;
+  const handleUnarchiveCrew = useCallback(async () => {
+    if (!splitCrewJam || unarchiving) return;
     setMoreMenuOpen(false);
     setUnarchiving(true);
     try {
@@ -2008,492 +2266,143 @@ const SplitCrewPane: React.FC<{
     } finally {
       setUnarchiving(false);
     }
-  };
-
-  const handleReleaseCrewPerson = async () => {
-    setMoreMenuOpen(false);
-    setMenuBusy(true);
-    try {
-      await bridge.releaseCrewPerson(splitCrewJam.id);
-      showToast({ tone: 'success', message: `已将船员 ${splitCrewJam.code} 交还船长统筹` });
-    } catch (err) {
-      showToast({ tone: 'error', message: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setMenuBusy(false);
-    }
-  };
-
-  const handleDeleteCrew = async () => {
-    setMoreMenuOpen(false);
-    setConfirmDeleteCrew(false);
-    setMenuBusy(true);
-    try {
-      await bridge.deleteCrew(splitCrewJam.id);
-    } catch (err) {
-      showToast({
-        tone: 'error',
-        message: `删除船员失败：${err instanceof Error ? err.message : String(err)}`,
-      });
-    } finally {
-      setMenuBusy(false);
-    }
-  };
+  }, [showToast, splitCrewJam, unarchiving]);
 
   const handleDiffRefreshed = useCallback((count: number) => {
     setDiffFilesCount(count);
   }, []);
 
+  if (!splitCrewJam) {
+    return { headerActions: null, body: null };
+  }
+
   const isArchived = splitCrewJam.status === 'archived' || Boolean(splitCrewJam.settledAt);
   const wtActive = Boolean(splitCrewWorktree && splitCrewWorktree.status === 'active');
-  const crewTitle =
-    splitCrewJam.title && splitCrewJam.title !== splitCrewJam.code ? splitCrewJam.title : '';
-  const crewWorking = splitCrewJam.status === 'working';
 
-  return (
-    <aside className="capy-split-crew-card" aria-label={`船员分屏会话 ${splitCrewJam.code}`}>
-      {/* 44px Split Crew Card Header */}
-      <header className="capy-side-header capy-split-header">
-        <div className="capy-split-header-left">
-          {/* Active Crew Switcher Pill (does NOT add top tabs to left card) */}
-          <div className="capy-split-crew-switcher" ref={switcherRef}>
-            <button
-              type="button"
-              className={`capy-split-crew-trigger ${switcherOpen ? 'open' : ''}`}
-              aria-expanded={crewList.length > 1 ? switcherOpen : undefined}
-              title={
-                crewList.length > 1
-                  ? `${splitCrewJam.code}${crewTitle ? ` · ${crewTitle}` : ''}（点击切换右侧船员）`
-                  : `${splitCrewJam.code}${crewTitle ? ` · ${crewTitle}` : ''}`
-              }
-              onClick={() => {
-                if (crewList.length <= 1) return;
-                setSwitcherOpen((v) => !v);
-                setMoreMenuOpen(false);
-              }}
-            >
-              {crewWorking ? (
-                <DotMatrix3x3 small />
-              ) : (
-                <IconThread size={12.5} className="capy-pane-tab-icon" />
-              )}
-              <span className="capy-split-crew-code">{splitCrewJam.code}</span>
-              {crewTitle && (
-                <span className="capy-split-crew-title mask-fade-r">· {crewTitle}</span>
-              )}
-              {crewList.length > 1 && (
-                <IconChevDown size={11} className="capy-split-crew-chev" />
-              )}
-            </button>
+  const headerActions = (
+    <>
+      {isArchived && (
+        <button
+          type="button"
+          className="capy-rp-mini-btn ghost"
+          disabled={unarchiving}
+          title="恢复该船员到活跃列表"
+          onClick={() => void handleUnarchiveCrew()}
+        >
+          <IconUndo size={12.5} />
+          <span>{unarchiving ? '恢复中…' : '恢复'}</span>
+        </button>
+      )}
 
-            {switcherOpen && crewList.length > 1 && (
-              <div className="popover-menu capy-header-menu capy-split-crew-menu" role="menu">
-                {sortedCrewGroups.active.length > 0 && (
-                  <>
-                    <div className="capy-menu-section-label">
-                      活跃船员（{sortedCrewGroups.active.length}）
-                    </div>
-                    {sortedCrewGroups.active.map((crew) => {
-                      const active = crew.id === splitCrewJam.id;
-                      const working = crew.status === 'working';
-                      const hasAsk = (liveAsksByJamId.get(crew.id) ?? 0) > 0;
-                      const title = crew.title && crew.title !== crew.code ? crew.title : '船员任务';
-                      return (
-                        <button
-                          key={crew.id}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={active}
-                          className={`capy-menu-item ${active ? 'active' : ''}`}
-                          onClick={() => {
-                            setSwitcherOpen(false);
-                            onSelectSplitCrew(crew.id, false);
-                          }}
-                        >
-                          {working ? <DotMatrix3x3 small /> : <IconThread size={12.5} />}
-                          <span style={{ fontFamily: 'var(--font-code)', fontSize: 11.5, flexShrink: 0 }}>
-                            {crew.code}
-                          </span>
-                          <span className="mask-fade-r" style={{ flex: 1, minWidth: 0, textAlign: 'left' }}>
-                            {title}
-                          </span>
-                          {hasAsk && <span className="capy-tab-alert-dot" aria-label="待审批" />}
-                          {active && (
-                            <span className="capy-menu-check">
-                              <IconCheck size={12.5} />
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </>
-                )}
+      <HeaderCostPill jam={splitCrewJam} />
 
-                {sortedCrewGroups.archived.length > 0 && (
-                  <>
-                    {sortedCrewGroups.active.length > 0 && <div className="capy-menu-divider" />}
-                    <div className="capy-menu-section-label">
-                      已归档（{sortedCrewGroups.archived.length}）
-                    </div>
-                    {sortedCrewGroups.archived.map((crew) => {
-                      const active = crew.id === splitCrewJam.id;
-                      const title = crew.title && crew.title !== crew.code ? crew.title : '已归档船员';
-                      return (
-                        <button
-                          key={crew.id}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={active}
-                          className={`capy-menu-item ${active ? 'active' : ''}`}
-                          style={{ opacity: active ? 1 : 0.78 }}
-                          onClick={() => {
-                            setSwitcherOpen(false);
-                            onSelectSplitCrew(crew.id, false);
-                          }}
-                        >
-                          <IconArchive size={12} />
-                          <span style={{ fontFamily: 'var(--font-code)', fontSize: 11.5, flexShrink: 0 }}>
-                            {crew.code}
-                          </span>
-                          <span className="mask-fade-r" style={{ flex: 1, minWidth: 0, textAlign: 'left' }}>
-                            {title}
-                          </span>
-                          {active && (
-                            <span className="capy-menu-check">
-                              <IconCheck size={12.5} />
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </>
-                )}
-              </div>
-            )}
-          </div>
+      <div className="capy-more-menu-anchor" ref={moreMenuRef}>
+        <button
+          type="button"
+          className={`capy-header-icon-btn ${moreMenuOpen ? 'active' : ''}`}
+          title="更多操作与权限模式"
+          aria-label="更多操作"
+          aria-expanded={moreMenuOpen}
+          disabled={menuBusy}
+          onClick={() => {
+            setMoreMenuOpen((v) => !v);
+            setConfirmDeleteCrew(false);
+          }}
+        >
+          <IconMoreH size={14} />
+        </button>
 
-          {/* Quick Bridge Tabs: 概览 / 任务 / Drive / 产物 */}
-          <div className="capy-split-bridge-tabs" role="tablist" aria-label="快览右侧舰桥抽屉">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={false}
-              className="capy-side-tab"
-              title="右滑抽屉快览舰桥概览"
-              onClick={() => onSwitchToBridgeTab('overview')}
-            >
-              <IconOverview size={12.5} />
-              <span className="capy-side-tab-label">概览</span>
-              {captainLiveAsksCount > 0 && (
-                <span className="capy-side-tab-badge danger">{captainLiveAsksCount}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={false}
-              className="capy-side-tab"
-              title="右滑抽屉快览舰桥任务板"
-              onClick={() => onSwitchToBridgeTab('tasks')}
-            >
-              <span className="capy-side-tab-label">任务</span>
-              {openTaskCount > 0 && <span className="capy-side-tab-count">{openTaskCount}</span>}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={false}
-              className="capy-side-tab"
-              title="右滑抽屉快览 Captain Drive"
-              onClick={() => onSwitchToBridgeTab('drive')}
-            >
-              <span className="capy-side-tab-label">Drive</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={false}
-              className="capy-side-tab"
-              title="右滑抽屉快览产物画廊"
-              onClick={() => onSwitchToBridgeTab('artifacts')}
-            >
-              <span className="capy-side-tab-label">产物</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Right Crew Action Cluster */}
-        <div className="capy-card-actions">
-          {isArchived && (
-            <button
-              type="button"
-              className="capy-diff-toggle-btn"
-              disabled={unarchiving}
-              title="恢复该船员到活跃列表"
-              onClick={() => void handleUnarchiveCrew()}
-            >
-              <IconUndo size={12.5} />
-              <span>{unarchiving ? '恢复中…' : '恢复'}</span>
-            </button>
-          )}
-
-          {canShowDiffTab && (
-            <button
-              type="button"
-              className={`capy-diff-toggle-btn ${splitCrewSubView === 'diff' ? 'active' : ''}`}
-              title={splitCrewSubView === 'diff' ? '返回对话视图' : '查看 Git 变更 Diff'}
-              onClick={() => {
-                const next = splitCrewSubView === 'diff' ? 'chat' : 'diff';
-                onSplitSubViewChange(next);
-                setGitRefreshTick((n) => n + 1);
-              }}
-            >
-              <IconDiff size={13.5} />
-              <span>{splitCrewSubView === 'diff' ? '对话' : '变更'}</span>
-              {splitCrewSubView !== 'diff' && displayedChangeCount > 0 && (
-                <span className="capy-view-count">{displayedChangeCount}</span>
-              )}
-            </button>
-          )}
-
-          {wtActive && splitCrewWorktree && (
-            <button
-              type="button"
-              className="capy-header-icon-btn is-merge"
-              title="合并 Worktree 变更"
-              aria-label="合并 Worktree 变更"
-              onClick={() => onOpenMergeModal(splitCrewWorktree, splitCrewJam)}
-            >
-              <IconGitMerge size={14} />
-            </button>
-          )}
-
-          {!isArchived && (
-            <button
-              type="button"
-              className="capy-header-icon-btn"
-              title="归档船员（将先检查脏工作树）"
-              aria-label="归档船员"
-              onClick={() => onRequestArchiveCrew(splitCrewJam)}
-            >
-              <IconArchive size={14} />
-            </button>
-          )}
-
-          <div className="capy-more-menu-anchor" ref={moreMenuRef}>
-            <button
-              type="button"
-              className={`capy-header-icon-btn ${moreMenuOpen ? 'active' : ''}`}
-              title="更多操作与权限模式"
-              aria-label="更多操作"
-              aria-expanded={moreMenuOpen}
-              disabled={menuBusy}
-              onClick={() => {
-                setMoreMenuOpen((v) => !v);
-                setSwitcherOpen(false);
-                setConfirmDeleteCrew(false);
-              }}
-            >
-              <IconMoreH size={15} />
-            </button>
-
-            {moreMenuOpen && (
-              <div className="popover-menu capy-header-menu" role="menu">
-                <div className="capy-menu-section-label">
-                  权限模式（{splitCrewJam.code}）
-                </div>
-                {MODE_MENU_OPTIONS.map((opt) => {
-                  const active = currentMode === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={active}
-                      className={`capy-menu-item ${active ? 'active' : ''}`}
-                      onClick={() => void handleSelectMode(opt.value)}
-                    >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 }}>
-                        <span>{opt.label}</span>
-                        <span className="capy-menu-item-desc">{opt.desc}</span>
-                      </div>
-                      {active && (
-                        <span className="capy-menu-check">
-                          <IconCheck size={12.5} />
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-
-                <div className="capy-menu-divider" />
-
-                {splitCrewJam.personActive && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="capy-menu-item"
-                    onClick={() => void handleReleaseCrewPerson()}
-                  >
-                    <IconUndo size={13} />
-                    <span>交还船长统筹</span>
-                  </button>
-                )}
-
-                {canShowDiffTab && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="capy-menu-item"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      onSplitSubViewChange(splitCrewSubView === 'diff' ? 'chat' : 'diff');
-                      setGitRefreshTick((n) => n + 1);
-                    }}
-                  >
-                    <IconDiff size={13} />
-                    <span>{splitCrewSubView === 'diff' ? '返回船员对话' : '打开代码变更 Diff'}</span>
-                  </button>
-                )}
-
-                {wtActive && splitCrewWorktree && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="capy-menu-item"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      onOpenMergeModal(splitCrewWorktree, splitCrewJam);
-                    }}
-                  >
-                    <IconGitMerge size={13} />
-                    <span>合并 Worktree 变更…</span>
-                  </button>
-                )}
-
-                {isArchived ? (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="capy-menu-item"
-                    onClick={() => void handleUnarchiveCrew()}
-                  >
-                    <IconUndo size={13} />
-                    <span>恢复船员</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="capy-menu-item"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      onRequestArchiveCrew(splitCrewJam);
-                    }}
-                  >
-                    <IconArchive size={13} />
-                    <span>归档船员</span>
-                  </button>
-                )}
-
-                {confirmDeleteCrew ? (
-                  <div
-                    className="capy-menu-item"
-                    style={{ justifyContent: 'space-between', gap: 6, cursor: 'default' }}
-                  >
-                    <span style={{ color: 'var(--danger)', fontSize: 12 }}>确认删除？</span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        type="button"
-                        className="btn sm danger"
-                        onClick={() => void handleDeleteCrew()}
-                      >
-                        删除
-                      </button>
-                      <button
-                        type="button"
-                        className="btn sm ghost"
-                        onClick={() => setConfirmDeleteCrew(false)}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="capy-menu-item danger"
-                    onClick={() => setConfirmDeleteCrew(true)}
-                  >
-                    <IconTrash size={13} />
-                    <span>删除船员</span>
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className="capy-header-icon-btn"
-            title="收起右侧分屏"
-            aria-label="收起右侧分屏"
-            onClick={onClose}
-          >
-            <IconRightPanel size={15} />
-          </button>
-        </div>
-      </header>
-
-      <div className="capy-main-card-body">
-        {splitCrewSubView === 'diff' && canShowDiffTab ? (
-          <EmbeddedGitDiffView
-            jam={splitCrewJam}
-            workspacePath={splitBoundWorkspacePath || splitCrewJam.workspacePath}
-            worktree={splitCrewWorktree}
-            onSelectCrew={onSelectCrew}
-            onOpenMergeModal={
-              wtActive && splitCrewWorktree
-                ? () => onOpenMergeModal(splitCrewWorktree, splitCrewJam)
-                : undefined
-            }
-            onDiffRefreshed={handleDiffRefreshed}
-            onRebaseDispatched={(msg) => {
-              showToast({ tone: 'success', message: msg });
-              onSplitSubViewChange('chat');
-            }}
-            onDiscarded={(msg) => {
-              showToast({ tone: 'info', message: msg });
-              onSplitSubViewChange('chat');
-            }}
+        <AnchoredPortalMenu
+          open={moreMenuOpen}
+          anchorRef={moreMenuRef}
+          align="right"
+          ariaLabel="右侧船员更多操作"
+          onClose={() => {
+            setMoreMenuOpen(false);
+            setConfirmDeleteCrew(false);
+          }}
+        >
+          <PermissionModeMenuSection
+            targetLabel={splitCrewJam.code}
+            currentMode={currentMode}
+            onSelectMode={(mode) => void handleSelectMode(mode)}
           />
-        ) : (
-          <ChatPane
+          <CrewOperationsMenuItems
             jam={splitCrewJam}
-            captain={captain}
-            crewList={crewList}
-            events={resolvedEvents}
-            asks={splitCrewAsks}
+            canShowDiffTab={canShowDiffTab}
+            subView={splitCrewSubView}
+            wtActive={wtActive}
             worktree={splitCrewWorktree}
-            settings={settings}
-            models={models}
-            bridgeStatus={bridgeStatus}
-            isCrewView={true}
-            workspaceBranch={repoInfo?.branch ?? null}
-            onSelectCrew={onSelectCrew}
-            onBackToCaptain={() => onSwitchToBridgeTab('overview')}
-            onOpenBridge={(tab) => onSwitchToBridgeTab(tab ?? 'overview')}
-            onGenUiAction={onGenUiAction}
-            onPreviewImage={onPreviewImage}
-            onOpenNeedsYou={onOpenNeedsYou}
-            onOpenSettings={onOpenSettings}
-            onReconnect={onReconnect}
+            isArchived={isArchived}
+            confirmDeleteCrew={confirmDeleteCrew}
+            onCloseMenu={() => setMoreMenuOpen(false)}
+            onReleasePerson={() => void handleReleaseCrewPerson()}
+            onToggleDiff={() => {
+              setMoreMenuOpen(false);
+              onSplitSubViewChange(splitCrewSubView === 'diff' ? 'chat' : 'diff');
+              setGitRefreshTick((n) => n + 1);
+            }}
+            onOpenMerge={() => {
+              if (splitCrewWorktree) onOpenMergeModal(splitCrewWorktree, splitCrewJam);
+            }}
+            onUnarchive={() => void handleUnarchiveCrew()}
+            onRequestArchive={() => onRequestArchiveCrew(splitCrewJam)}
+            onSetConfirmDelete={setConfirmDeleteCrew}
+            onDeleteCrew={() => void handleDeleteCrew()}
           />
-        )}
+        </AnchoredPortalMenu>
       </div>
-    </aside>
+    </>
   );
-});
+
+  const body =
+    splitCrewSubView === 'diff' && canShowDiffTab ? (
+      <EmbeddedGitDiffView
+        jam={splitCrewJam}
+        workspacePath={splitBoundWorkspacePath || splitCrewJam.workspacePath}
+        worktree={splitCrewWorktree}
+        onSelectCrew={onSelectCrew}
+        onOpenMergeModal={
+          wtActive && splitCrewWorktree
+            ? () => onOpenMergeModal(splitCrewWorktree, splitCrewJam)
+            : undefined
+        }
+        onDiffRefreshed={handleDiffRefreshed}
+        onRebaseDispatched={(msg) => {
+          showToast({ tone: 'success', message: msg });
+          onSplitSubViewChange('chat');
+        }}
+        onDiscarded={(msg) => {
+          showToast({ tone: 'info', message: msg });
+          onSplitSubViewChange('chat');
+        }}
+      />
+    ) : (
+      <ChatPane
+        jam={splitCrewJam}
+        captain={captain}
+        crewList={crewList}
+        events={events}
+        asks={splitCrewAsks}
+        worktree={splitCrewWorktree}
+        recentWorkspaces={recentWorkspaces}
+        settings={settings}
+        models={models}
+        bridgeStatus={bridgeStatus}
+        isCrewView={true}
+        workspaceBranch={repoInfo?.branch ?? null}
+        onSelectCrew={onSelectCrew}
+        onOpenBridge={(tab) => onOpenBridge(tab ?? 'overview')}
+        onGenUiAction={onGenUiAction}
+        onPreviewImage={onPreviewImage}
+        onOpenNeedsYou={onOpenNeedsYou}
+        onOpenSettings={onOpenSettings}
+        onReconnect={onReconnect}
+      />
+    );
+
+  return { headerActions, body };
+}
 
 /* ==========================================================================
    Embedded Git / Worktree Diff Viewer
@@ -2522,7 +2431,7 @@ export const EmbeddedGitDiffView: React.FC<{
   const [selectedFilePath, setSelectedFilePath] = useState('');
   const [viewMode, setViewMode] = useState<'stacked' | 'split'>('stacked');
   const [ignoreWs, setIgnoreWs] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [rebasing, setRebasing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -2547,18 +2456,14 @@ export const EmbeddedGitDiffView: React.FC<{
         setReviewMenuOpen(false);
       }
     };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setReviewMenuOpen(false);
-      }
-    };
+    const unregisterEscape = registerEscapeHandler(() => {
+      setReviewMenuOpen(false);
+      return true;
+    });
     document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      unregisterEscape();
       document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [reviewMenuOpen]);
 
@@ -2666,7 +2571,7 @@ export const EmbeddedGitDiffView: React.FC<{
 
   return (
     <div
-      className="v2-page"
+      className="capy-diff-view"
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -2679,12 +2584,12 @@ export const EmbeddedGitDiffView: React.FC<{
     >
       {/* Toolbar */}
       <div className="capy-diff-toolbar">
-        <span className="badge primary" style={{ fontFamily: 'var(--font-code)' }}>
-          <IconBranch size={11} />
-          <span style={{ marginLeft: 4 }}>{diff?.branch || worktree?.branch || 'HEAD'}</span>
+        <span className="capy-diff-branch-tag">
+          <IconBranch size={11.5} />
+          <span>{diff?.branch || worktree?.branch || 'HEAD'}</span>
         </span>
         {worktree && (
-          <span className="badge" style={{ fontFamily: 'var(--font-code)' }}>
+          <span className="capy-diff-meta-tag">
             Worktree
           </span>
         )}
@@ -2737,12 +2642,12 @@ export const EmbeddedGitDiffView: React.FC<{
           <div className="capy-diff-toolbar-actions">
             {/* Independent Review Gate Status Badge */}
             <span
-              className={`badge capy-review-badge ${reviewMeta.className}`}
+              className={`capy-diff-review-tag ${reviewMeta.className}`}
               title={reviewSummaryText || reviewMeta.defaultTitle}
               style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
             >
               {effectiveReviewStatus === 'running' ? (
-                <DotMatrix3x3 small />
+                <DotMatrix3x3 state="working" tone="muted" />
               ) : effectiveReviewStatus === 'passed' ? (
                 <IconCheck size={11} />
               ) : effectiveReviewStatus === 'issues' ? (
@@ -2840,17 +2745,26 @@ export const EmbeddedGitDiffView: React.FC<{
                 放弃并回收
               </button>
             )}
-            {onOpenMergeModal && (
-              <button
-                type="button"
-                className="btn sm primary"
-                disabled={loading || hasConflicts}
-                title={hasConflicts ? '存在合并冲突，请先派回船员 Rebase 或手动解决冲突' : '选择 Squash 或 Merge 合并'}
-                onClick={onOpenMergeModal}
-              >
-                合并变更…
-              </button>
-            )}
+            {onOpenMergeModal && (() => {
+              const noDiffToMerge = Boolean(diff && diff.files.length === 0);
+              return (
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={loading || hasConflicts || noDiffToMerge}
+                  title={
+                    hasConflicts
+                      ? '存在合并冲突，请先派回船员 Rebase 或手动解决冲突'
+                      : noDiffToMerge
+                        ? '当前无新增代码变更，可直接点击「放弃并回收」'
+                        : '选择 Squash 或 Merge 合并'
+                  }
+                  onClick={onOpenMergeModal}
+                >
+                  合并变更…
+                </button>
+              );
+            })()}
           </div>
         )}
       </div>
@@ -2955,13 +2869,13 @@ export const EmbeddedGitDiffView: React.FC<{
       {/* File list + Diff Viewer (Responsive layout controlled by styles.css `.v2-split`) */}
       <div className="v2-split" style={{ flex: 1, minHeight: 0 }}>
         <div
-          className="v2-card"
+          className="capy-diff-file-list"
           style={{
             display: 'flex',
             flexDirection: 'column',
-            gap: 3,
+            gap: 2,
             overflowY: 'auto',
-            padding: 8,
+            padding: 6,
             minHeight: 0,
           }}
         >
@@ -2974,22 +2888,22 @@ export const EmbeddedGitDiffView: React.FC<{
                 style={{ width: '100%', height: 28, padding: '0 8px', fontSize: 12 }}
                 onClick={() => setSelectedFilePath(f.path)}
               >
-                <span className="badge" style={{ fontSize: 10 }}>
+                <span className="capy-diff-status-char">
                   {f.status[0]?.toUpperCase() || 'M'}
                 </span>
-                <span
-                  className="capy-crew-title mask-fade-r"
+                <OverflowFadeText
+                  className="capy-crew-title"
                   style={{ textAlign: 'left', fontFamily: 'var(--font-code)' }}
                   title={f.path}
                 >
                   {f.path}
-                </span>
+                </OverflowFadeText>
                 <span style={{ fontSize: 11, color: 'var(--diff-add)' }}>+{f.additions}</span>
                 <span style={{ fontSize: 11, color: 'var(--diff-del)' }}>-{f.deletions}</span>
               </button>
             ))
           ) : (
-            <div className="rp-empty-inline">
+            <div className="capy-rp-empty">
               {loading ? '正在计算变更…' : '工作区干净，暂无未提交变更'}
             </div>
           )}
@@ -2999,7 +2913,7 @@ export const EmbeddedGitDiffView: React.FC<{
           {activeFile ? (
             <PatchViewer patch={activeFile.patch} mode={viewMode} />
           ) : (
-            <div className="rp-empty-inline">
+            <div className="capy-rp-empty">
               {loading ? '加载 Diff 中…' : '选择左侧文件查看差异，或等待船员产出代码修改'}
             </div>
           )}
@@ -3017,15 +2931,25 @@ const PatchViewer: React.FC<{ patch: string; mode: 'stacked' | 'split' }> = Reac
     setShowFull(false);
   }, [patch]);
 
-  const allLines = useMemo(() => (patch || '').split('\n'), [patch]);
-  const isTruncated = !showFull && allLines.length > MAX_INITIAL_PATCH_LINES;
-  const lines = isTruncated ? allLines.slice(0, MAX_INITIAL_PATCH_LINES) : allLines;
-  const remainingCount = allLines.length - lines.length;
+  const { classifiedLines, isTruncated, remainingCount, totalLines } = useMemo(() => {
+    const allLines = (patch || '').split('\n');
+    const truncated = !showFull && allLines.length > MAX_INITIAL_PATCH_LINES;
+    const slice = truncated ? allLines.slice(0, MAX_INITIAL_PATCH_LINES) : allLines;
+    return {
+      classifiedLines: slice.map<DiffLineEntry>((line) => ({
+        kind: classifyDiffLineKind(line, false),
+        text: line,
+      })),
+      isTruncated: truncated,
+      remainingCount: allLines.length - slice.length,
+      totalLines: allLines.length,
+    };
+  }, [patch, showFull]);
 
   const truncateBanner = isTruncated ? (
     <div style={{ padding: '10px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderTop: '1px solid var(--border-secondary)', background: 'var(--bg-secondary)' }}>
       <span style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
-        单文件 Diff 较长（共 {allLines.length} 行），当前仅渲染前 {MAX_INITIAL_PATCH_LINES} 行以保持流畅
+        单文件 Diff 较长（共 {totalLines} 行），当前仅渲染前 {MAX_INITIAL_PATCH_LINES} 行以保持流畅
       </span>
       <button type="button" className="btn sm" onClick={() => setShowFull(true)}>
         展开剩余 {remainingCount} 行
@@ -3036,41 +2960,27 @@ const PatchViewer: React.FC<{ patch: string; mode: 'stacked' | 'split' }> = Reac
   if (mode === 'stacked') {
     return (
       <div className="diff-stacked">
-        {lines.map((line, i) => {
-          const cls =
-            line.startsWith('+') && !line.startsWith('+++')
-              ? 'add'
-              : line.startsWith('-') && !line.startsWith('---')
-                ? 'del'
-                : line.startsWith('@@')
-                  ? 'hunk'
-                  : '';
-          return (
-            <div key={i} className={`diff-line ${cls}`}>
-              {line || ' '}
-            </div>
-          );
-        })}
+        <DiffLineList lines={classifiedLines} />
         {truncateBanner}
       </div>
     );
   }
 
-  const leftLines: Array<{ text: string; cls: string }> = [];
-  const rightLines: Array<{ text: string; cls: string }> = [];
-  for (const line of lines) {
-    if (line.startsWith('@@')) {
-      leftLines.push({ text: line, cls: 'hunk' });
-      rightLines.push({ text: line, cls: 'hunk' });
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      leftLines.push({ text: line, cls: 'del' });
-      rightLines.push({ text: ' ', cls: '' });
-    } else if (line.startsWith('+') && !line.startsWith('+++')) {
-      leftLines.push({ text: ' ', cls: '' });
-      rightLines.push({ text: line, cls: 'add' });
+  const leftLines: DiffLineEntry[] = [];
+  const rightLines: DiffLineEntry[] = [];
+  for (const item of classifiedLines) {
+    if (item.kind === 'hunk') {
+      leftLines.push(item);
+      rightLines.push(item);
+    } else if (item.kind === 'del') {
+      leftLines.push(item);
+      rightLines.push({ kind: 'ctx', text: ' ' });
+    } else if (item.kind === 'add') {
+      leftLines.push({ kind: 'ctx', text: ' ' });
+      rightLines.push(item);
     } else {
-      leftLines.push({ text: line, cls: '' });
-      rightLines.push({ text: line, cls: '' });
+      leftLines.push(item);
+      rightLines.push(item);
     }
   }
 
@@ -3078,18 +2988,10 @@ const PatchViewer: React.FC<{ patch: string; mode: 'stacked' | 'split' }> = Reac
     <div style={{ display: 'flex', flexDirection: 'column' }}>
       <div className="diff-split">
         <div style={{ borderRight: '1px solid var(--border-secondary)', minWidth: 0, overflowX: 'auto' }}>
-          {leftLines.map((l, i) => (
-            <div key={i} className={`diff-line ${l.cls}`}>
-              {l.text || ' '}
-            </div>
-          ))}
+          <DiffLineList lines={leftLines} />
         </div>
         <div style={{ minWidth: 0, overflowX: 'auto' }}>
-          {rightLines.map((l, i) => (
-            <div key={i} className={`diff-line ${l.cls}`}>
-              {l.text || ' '}
-            </div>
-          ))}
+          <DiffLineList lines={rightLines} />
         </div>
       </div>
       {truncateBanner}

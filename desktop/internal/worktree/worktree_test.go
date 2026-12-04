@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+
+	"agy-captain-desktop/internal/store"
 )
 
 func initTestRepo(t *testing.T) string {
@@ -700,5 +704,650 @@ func TestParseDiffHeaderPathsWithSpacesAndRepoLocksCleanup(t *testing.T) {
 	repoLocksMu.Unlock()
 	if stillPresent {
 		t.Fatalf("expected repoLocks entry for %s to be reclaimed after all unlocks", normKey)
+	}
+}
+
+func TestMergeReturnsErrNothingToMergeWhenClean(t *testing.T) {
+	repo := initTestRepo(t)
+	wtRoot := filepath.Join(t.TempDir(), "worktrees")
+	wt, err := Create(repo, "jam_CLEAN_WT_01", wtRoot)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	_, err = MergeWithOptions(context.Background(), wt, MergeOptions{Strategy: "merge"})
+	if !errors.Is(err, ErrNothingToMerge) {
+		t.Fatalf("expected ErrNothingToMerge for clean worktree with 0 ahead commits, got %v", err)
+	}
+}
+
+func TestDiscardIfCleanAndRejectBaseDirInsideRepo(t *testing.T) {
+	repo := initTestRepo(t)
+	insideBase := filepath.Join(repo, "nested-wt")
+	if _, err := Create(repo, "jam_INSIDE_BASE", insideBase); err == nil {
+		t.Fatalf("expected Create inside repo to be rejected")
+	}
+
+	outsideBase := filepath.Join(t.TempDir(), "worktrees")
+	wtClean, err := Create(repo, "jam_CLEAN_DISCARD", outsideBase)
+	if err != nil {
+		t.Fatalf("Create outside repo failed: %v", err)
+	}
+	if err := DiscardIfClean(wtClean); err != nil {
+		t.Fatalf("expected DiscardIfClean on untouched worktree to succeed, got %v", err)
+	}
+	if _, err := os.Stat(wtClean.WtPath); !os.IsNotExist(err) {
+		t.Fatalf("expected clean worktree dir to be removed, stat err=%v", err)
+	}
+
+	wtDirty, err := Create(repo, "jam_DIRTY_DISCARD", outsideBase)
+	if err != nil {
+		t.Fatalf("Create dirty failed: %v", err)
+	}
+	newFile := filepath.Join(wtDirty.WtPath, "late-edit.txt")
+	if err := os.WriteFile(newFile, []byte("unmerged"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := DiscardIfClean(wtDirty); !errors.Is(err, ErrWorktreeNotClean) {
+		t.Fatalf("expected ErrWorktreeNotClean when worktree has new file, got %v", err)
+	}
+	if _, err := os.Stat(newFile); err != nil {
+		t.Fatalf("expected late-edit.txt to remain preserved after ErrWorktreeNotClean, err=%v", err)
+	}
+
+	// Detached HEAD clean worktree with ahead commit must ALSO be detected as ErrWorktreeNotClean.
+	wtDetached, err := Create(repo, "jam_DETACHED_HEAD_COMMIT", outsideBase)
+	if err != nil {
+		t.Fatalf("Create detached test wt failed: %v", err)
+	}
+	if detRes := runGit(wtDetached.WtPath, "checkout", "--detach", "HEAD"); detRes.code != 0 {
+		t.Fatalf("checkout --detach HEAD failed: %s", detRes.stderr)
+	}
+	detFile := filepath.Join(wtDetached.WtPath, "detached.txt")
+	if err := os.WriteFile(detFile, []byte("detached commit"), 0o644); err != nil {
+		t.Fatalf("WriteFile detached: %v", err)
+	}
+	if addRes := runGit(wtDetached.WtPath, "add", "detached.txt"); addRes.code != 0 {
+		t.Fatalf("add detached.txt failed: %s", addRes.stderr)
+	}
+	if cRes := runGit(wtDetached.WtPath, "commit", "-m", "detached commit"); cRes.code != 0 {
+		t.Fatalf("commit detached failed: %s", cRes.stderr)
+	}
+	if err := CheckClean(wtDetached); !errors.Is(err, ErrWorktreeNotClean) {
+		t.Fatalf("expected CheckClean on detached HEAD ahead commit to return ErrWorktreeNotClean, got %v", err)
+	}
+	if err := DiscardIfClean(wtDetached); !errors.Is(err, ErrWorktreeNotClean) {
+		t.Fatalf("expected DiscardIfClean on detached HEAD ahead commit to return ErrWorktreeNotClean, got %v", err)
+	}
+	if _, err := os.Stat(detFile); err != nil {
+		t.Fatalf("expected detached commit file to remain preserved, err=%v", err)
+	}
+}
+
+func TestMergeConditionalBranchDeleteRefusesMovedBranchWhenDirMissing(t *testing.T) {
+	// Does NOT call worktree.Create so it runs deterministically even when host C: < 50 GiB.
+	repo := initTestRepo(t)
+	if strat, err := ValidateMergeStrategy(""); err != nil || strat != "merge" {
+		t.Fatalf("expected default strategy=merge, got %q err=%v", strat, err)
+	}
+	if _, err := ValidateMergeStrategy("rebase"); err == nil {
+		t.Fatalf("expected invalid strategy rebase to error")
+	}
+
+	wtBase := t.TempDir()
+	wtPath := filepath.Join(wtBase, "wt-moved")
+	branch := "crew/test-moved-branch"
+	mustGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+
+	if err := os.WriteFile(filepath.Join(wtPath, "feat.txt"), []byte("commit-1\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile commit-1: %v", err)
+	}
+	mustGit(t, wtPath, "add", "feat.txt")
+	mustGit(t, wtPath, "commit", "-m", "commit 1")
+	oldSHA := mustGit(t, repo, "rev-parse", "--verify", "refs/heads/"+branch)
+
+	// Simulate branch advancing to a newer commit, while worktree directory is already gone.
+	if err := os.WriteFile(filepath.Join(wtPath, "feat2.txt"), []byte("unmerged-commit-2\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile commit-2: %v", err)
+	}
+	mustGit(t, wtPath, "add", "feat2.txt")
+	mustGit(t, wtPath, "commit", "-m", "commit 2")
+	newSHA := mustGit(t, repo, "rev-parse", "--verify", "refs/heads/"+branch)
+	if oldSHA == newSHA {
+		t.Fatalf("expected commit 2 SHA to advance beyond oldSHA")
+	}
+	mustGit(t, repo, "worktree", "remove", "--force", wtPath)
+
+	wtRec := &store.WorktreeRecord{
+		ID:       "wt_moved_test",
+		RepoRoot: repo,
+		WtPath:   wtPath,
+		Branch:   branch,
+		Status:   "active",
+	}
+
+	// Conditional branch delete pinned to oldSHA MUST refuse to delete moved refs/heads/<branch>!
+	if err := removeWorktreeAndConditionalBranch(wtRec, oldSHA); err == nil {
+		t.Fatalf("expected removeWorktreeAndConditionalBranch(oldSHA) to fail when branch moved to %s", newSHA)
+	}
+	gotSHA := mustGit(t, repo, "rev-parse", "--verify", "refs/heads/"+branch)
+	if gotSHA != newSHA {
+		t.Fatalf("expected branch ref preserved at %s, got %s", newSHA, gotSHA)
+	}
+
+	// Clean conditional delete matching newSHA after merging MUST succeed.
+	if _, err := MergeWithOptions(context.Background(), wtRec, MergeOptions{Strategy: "invalid-strat"}); err == nil {
+		t.Fatalf("expected MergeWithOptions invalid strategy to fail")
+	}
+	res, err := MergeWithOptions(context.Background(), wtRec, MergeOptions{Strategy: "merge"})
+	if err != nil {
+		t.Fatalf("MergeWithOptions failed: %v", err)
+	}
+	if res.CommitSHA == "" || wtRec.Status != "merged" {
+		t.Fatalf("unexpected MergeResult: %+v wt=%+v", res, wtRec)
+	}
+	if brRes := runGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); brRes.code == 0 {
+		t.Fatalf("expected branch %s deleted only after verified merge", branch)
+	}
+
+	// Verify DiscardIfClean also removes clean worktree & branch via conditional update-ref -d.
+	wtCleanPath := filepath.Join(wtBase, "wt-clean")
+	cleanBranch := "crew/test-clean-discard"
+	mustGit(t, repo, "worktree", "add", "-b", cleanBranch, wtCleanPath)
+	cleanWt := &store.WorktreeRecord{
+		ID:       "wt_clean_test",
+		RepoRoot: repo,
+		WtPath:   wtCleanPath,
+		Branch:   cleanBranch,
+		Status:   "active",
+	}
+	if err := DiscardIfClean(cleanWt); err != nil {
+		t.Fatalf("DiscardIfClean failed: %v", err)
+	}
+	if cleanWt.Status != "discarded" {
+		t.Fatalf("expected discarded status, got %q", cleanWt.Status)
+	}
+	if brRes := runGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/"+cleanBranch); brRes.code == 0 {
+		t.Fatalf("expected clean branch %s removed", cleanBranch)
+	}
+}
+
+func TestMergeNormalNonForcedRefusesUntrackedFileCreatedAfterCommit(t *testing.T) {
+	repo := initTestRepo(t)
+	wtBase := t.TempDir()
+	wtPath := filepath.Join(wtBase, "wt-late-write")
+	branch := "crew/test-late-write"
+	mustGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+
+	if err := os.WriteFile(filepath.Join(wtPath, "feat.txt"), []byte("committed-change\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile feat.txt: %v", err)
+	}
+	mustGit(t, wtPath, "add", "feat.txt")
+	mustGit(t, wtPath, "commit", "-m", "feat commit")
+
+	wtRec := &store.WorktreeRecord{
+		ID:       "wt_late_write",
+		RepoRoot: repo,
+		WtPath:   wtPath,
+		Branch:   branch,
+		Status:   "active",
+	}
+
+	lateFile := filepath.Join(wtPath, "external-editor-unsaved.txt")
+	_, err := MergeWithOptions(context.Background(), wtRec, MergeOptions{
+		Strategy: "squash",
+		OnMergedCommit: func(commitSHA, branchHead string) error {
+			// Simulate external editor writing an uncommitted file between commit creation and cleanup.
+			return os.WriteFile(lateFile, []byte("keep-me\n"), 0o644)
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected MergeWithOptions non-forced cleanup to fail when untracked file appeared after commit")
+	}
+	data, readErr := os.ReadFile(lateFile)
+	if readErr != nil || string(data) != "keep-me\n" {
+		t.Fatalf("expected late external file preserved intact, got data=%q err=%v", string(data), readErr)
+	}
+	if brRes := runGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); brRes.code != 0 {
+		t.Fatalf("expected branch %s preserved when worktree cleanup was refused", branch)
+	}
+}
+
+func TestDiscardRefusesLockedWorktreeAndRefLockError(t *testing.T) {
+	repo := initTestRepo(t)
+	wtBase := t.TempDir()
+	wtPath := filepath.Join(wtBase, "wt-locked")
+	branch := "crew/test-locked-discard"
+	mustGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+
+	wtRec := &store.WorktreeRecord{
+		ID:       "wt_locked_test",
+		RepoRoot: repo,
+		WtPath:   wtPath,
+		Branch:   branch,
+		Status:   "active",
+	}
+
+	// 1. Git locked worktree MUST cause Discard to fail WITHOUT deleting wtPath!
+	mustGit(t, repo, "worktree", "lock", "--reason", "in-use-external", wtPath)
+	if err := Discard(wtRec); err == nil {
+		t.Fatalf("expected Discard to refuse locked Git worktree")
+	}
+	if _, statErr := os.Stat(wtPath); statErr != nil {
+		t.Fatalf("expected locked worktree directory preserved when Git refused removal, err=%v", statErr)
+	}
+	if wtRec.Status != "active" {
+		t.Fatalf("expected worktree status still active after failed Discard, got %q", wtRec.Status)
+	}
+
+	// 2. Unlock worktree, then lock refs/heads/<branch>.lock -> directory removed, branch delete fails, Discard MUST return error!
+	mustGit(t, repo, "worktree", "unlock", wtPath)
+	refLockPath := filepath.Join(repo, ".git", "refs", "heads", filepath.FromSlash(branch)+".lock")
+	if err := os.MkdirAll(filepath.Dir(refLockPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll refLock: %v", err)
+	}
+	if err := os.WriteFile(refLockPath, []byte("locked"), 0o600); err != nil {
+		t.Fatalf("WriteFile refLock: %v", err)
+	}
+	defer func() { _ = os.Remove(refLockPath) }()
+
+	if err := Discard(wtRec); err == nil {
+		t.Fatalf("expected Discard to fail when branch deletion fails on ref lock")
+	}
+	if !IsWorktreePartiallyRemoved(context.Background(), wtRec) {
+		t.Fatalf("expected IsWorktreePartiallyRemoved=true when dir removed but branch remains")
+	}
+	if brRes := runGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); brRes.code != 0 {
+		t.Fatalf("expected locked branch %s still present", branch)
+	}
+}
+
+func TestVerifyPendingMergeCompletedRecoversSquashCommitWithoutPendingCommitSHA(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	baseRes := runGit(repo, "rev-parse", "--verify", "HEAD")
+	if baseRes.code != 0 {
+		t.Fatalf("rev-parse HEAD: %s", baseRes.stderr)
+	}
+	baseHead := strings.TrimSpace(baseRes.stdout)
+
+	wtBase := t.TempDir()
+	wtPath := filepath.Join(wtBase, "wt-squash-crash")
+	branch := "crew/test-squash-crash"
+	mustGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+
+	if err := os.WriteFile(filepath.Join(wtPath, "squash_feature.txt"), []byte("squash content\n"), 0o644); err != nil {
+		t.Fatalf("write feature: %v", err)
+	}
+	mustGit(t, wtPath, "add", "squash_feature.txt")
+	mustGit(t, wtPath, "commit", "-m", "squash branch commit")
+	brRes := runGit(wtPath, "rev-parse", "--verify", "HEAD")
+	if brRes.code != 0 {
+		t.Fatalf("rev-parse branch: %s", brRes.stderr)
+	}
+	branchHead := strings.TrimSpace(brRes.stdout)
+
+	// Unrelated branch commit on main MUST NOT satisfy VerifyPendingMergeCompleted.
+	unrelatedRepo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(unrelatedRepo, "other.txt"), []byte("unrelated\n"), 0o644); err != nil {
+		t.Fatalf("write unrelated: %v", err)
+	}
+	mustGit(t, unrelatedRepo, "add", "other.txt")
+	mustGit(t, unrelatedRepo, "commit", "-m", "unrelated main advance")
+	unrelatedHead := strings.TrimSpace(runGit(unrelatedRepo, "rev-parse", "--verify", "HEAD").stdout)
+	_ = unrelatedHead
+
+	// Perform squash merge commit on repo main WITHOUT recording PendingCommitSHA (crash before SaveWorktree).
+	mustGit(t, repo, "merge", "--squash", branchHead)
+	mustGit(t, repo, "commit", "-m", "Squashed feature")
+	commitSHA := strings.TrimSpace(runGit(repo, "rev-parse", "--verify", "HEAD").stdout)
+
+	wtRec := &store.WorktreeRecord{
+		ID:                "wt_squash_crash",
+		RepoRoot:          repo,
+		WtPath:            wtPath,
+		Branch:            branch,
+		Status:            "active",
+		PendingOp:         "merge",
+		PendingStrategy:   "squash",
+		PendingBaseHead:   baseHead,
+		PendingBranchHead: branchHead,
+		PendingCommitSHA:  "", // Intentionally missing!
+	}
+
+	completed, recoveredSHA, err := VerifyPendingMergeCompleted(ctx, wtRec)
+	if err != nil || !completed {
+		t.Fatalf("expected VerifyPendingMergeCompleted to recover squash commit without PendingCommitSHA, completed=%v sha=%q err=%v", completed, recoveredSHA, err)
+	}
+	if recoveredSHA != commitSHA {
+		t.Fatalf("expected recovered commit SHA %s, got %s", commitSHA, recoveredSHA)
+	}
+	if _, statErr := os.Stat(wtPath); statErr == nil {
+		t.Fatalf("expected worktree directory cleaned after squash recovery")
+	}
+	if brChk := runGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); brChk.code == 0 {
+		t.Fatalf("expected branch %s deleted after squash recovery", branch)
+	}
+
+	// Negative check: unrelated commit on main MUST NOT falsely recover a squash without PendingCommitSHA.
+	repoNeg := initTestRepo(t)
+	negBase := strings.TrimSpace(runGit(repoNeg, "rev-parse", "--verify", "HEAD").stdout)
+	wtNegPath := filepath.Join(t.TempDir(), "wt-squash-neg")
+	negBranch := "crew/test-squash-neg"
+	mustGit(t, repoNeg, "worktree", "add", "-b", negBranch, wtNegPath)
+	if err := os.WriteFile(filepath.Join(wtNegPath, "feat.txt"), []byte("real feat\n"), 0o644); err != nil {
+		t.Fatalf("write feat: %v", err)
+	}
+	mustGit(t, wtNegPath, "add", "feat.txt")
+	mustGit(t, wtNegPath, "commit", "-m", "neg branch commit")
+	negBrHead := strings.TrimSpace(runGit(wtNegPath, "rev-parse", "--verify", "HEAD").stdout)
+
+	if err := os.WriteFile(filepath.Join(repoNeg, "unrelated.txt"), []byte("noise\n"), 0o644); err != nil {
+		t.Fatalf("write unrelated: %v", err)
+	}
+	mustGit(t, repoNeg, "add", "unrelated.txt")
+	mustGit(t, repoNeg, "commit", "-m", "unrelated advance")
+
+	wtNeg := &store.WorktreeRecord{
+		ID:                "wt_squash_neg",
+		RepoRoot:          repoNeg,
+		WtPath:            wtNegPath,
+		Branch:            negBranch,
+		Status:            "active",
+		PendingOp:         "merge",
+		PendingStrategy:   "squash",
+		PendingBaseHead:   negBase,
+		PendingBranchHead: negBrHead,
+	}
+	compNeg, _, errNeg := VerifyPendingMergeCompleted(ctx, wtNeg)
+	if compNeg || errNeg != nil {
+		t.Fatalf("expected unrelated commit NOT to match squash recovery, got completed=%v err=%v", compNeg, errNeg)
+	}
+}
+
+func TestDiscardRefusesUnregisteredReplacementDir(t *testing.T) {
+	repo := initTestRepo(t)
+	wtBase := t.TempDir()
+	wtPath := filepath.Join(wtBase, "wt-replaced")
+	branch := "crew/test-replaced"
+	mustGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+
+	// Remove real worktree cleanly via git so registration is gone, then create an unrelated user folder at WtPath.
+	mustGit(t, repo, "worktree", "remove", "--force", wtPath)
+	mustGit(t, repo, "worktree", "prune")
+	if err := os.MkdirAll(wtPath, 0o755); err != nil {
+		t.Fatalf("mkdir replacement: %v", err)
+	}
+	keepFile := filepath.Join(wtPath, "keep.txt")
+	if err := os.WriteFile(keepFile, []byte("precious user file\n"), 0o644); err != nil {
+		t.Fatalf("write keep.txt: %v", err)
+	}
+
+	wtRec := &store.WorktreeRecord{
+		ID:       "wt_replaced",
+		RepoRoot: repo,
+		WtPath:   wtPath,
+		Branch:   branch,
+		Status:   "active",
+	}
+	if err := Discard(wtRec); err == nil {
+		t.Fatalf("expected Discard to refuse deleting unregistered replacement dir at %s", wtPath)
+	}
+	data, err := os.ReadFile(keepFile)
+	if err != nil || string(data) != "precious user file\n" {
+		t.Fatalf("expected replacement dir and keep.txt completely preserved, err=%v data=%q", err, string(data))
+	}
+
+	// Verify orphaned worktree dir whose .git file genuinely points into <repo>/.git/worktrees/* CAN still be cleaned after prune.
+	orphanPath := filepath.Join(wtBase, "wt-orphan")
+	orphanBranch := "crew/test-orphan"
+	mustGit(t, repo, "worktree", "add", "-b", orphanBranch, orphanPath)
+	mustGit(t, repo, "worktree", "remove", "--force", orphanPath)
+	mustGit(t, repo, "worktree", "prune")
+	if err := os.MkdirAll(orphanPath, 0o755); err != nil {
+		t.Fatalf("mkdir orphan: %v", err)
+	}
+	fakeGitDir := filepath.ToSlash(filepath.Join(repo, ".git", "worktrees", "wt-orphan"))
+	if err := os.WriteFile(filepath.Join(orphanPath, ".git"), []byte("gitdir: "+fakeGitDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write orphan .git file: %v", err)
+	}
+	orphanRec := &store.WorktreeRecord{
+		ID:       "wt_orphan",
+		RepoRoot: repo,
+		WtPath:   orphanPath,
+		Branch:   orphanBranch,
+		Status:   "active",
+	}
+	if err := Discard(orphanRec); err != nil {
+		t.Fatalf("expected owned pruned worktree dir cleanup to succeed, got %v", err)
+	}
+	if _, err := os.Stat(orphanPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected owned pruned dir deleted, statErr=%v", err)
+	}
+}
+
+func TestCountUnmergedCommitsDetachedHeadAhead(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	wtPath := filepath.Join(t.TempDir(), "wt-detached")
+	branch := "crew/detached-head"
+	mustGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+
+	// Switch worktree to detached HEAD and create 2 commits while recorded branch stays even with main HEAD!
+	mustGit(t, wtPath, "checkout", "--detach", "HEAD")
+	for i := 1; i <= 2; i++ {
+		fname := fmt.Sprintf("det_%d.txt", i)
+		if err := os.WriteFile(filepath.Join(wtPath, fname), []byte("detached commit\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", fname, err)
+		}
+		mustGit(t, wtPath, "add", fname)
+		mustGit(t, wtPath, "commit", "-m", fmt.Sprintf("detached %d", i))
+	}
+
+	wtRec := &store.WorktreeRecord{
+		ID:       "wt_detached",
+		RepoRoot: repo,
+		WtPath:   wtPath,
+		Branch:   branch,
+		Status:   "active",
+	}
+	cnt, err := CountUnmergedCommits(ctx, wtRec)
+	if err != nil {
+		t.Fatalf("CountUnmergedCommits failed: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("expected CountUnmergedCommits=2 for detached HEAD ahead of main, got %d", cnt)
+	}
+}
+
+func TestVerifyPendingMergeCompletedRecoversPreparedSquashStaging(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	baseHead := strings.TrimSpace(runGit(repo, "rev-parse", "--verify", "HEAD").stdout)
+	wtPath := filepath.Join(t.TempDir(), "wt-prepared-squash")
+	branch := "crew/prepared-squash"
+	mustGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+
+	if err := os.WriteFile(filepath.Join(wtPath, "squash_staged.txt"), []byte("staged feature\n"), 0o644); err != nil {
+		t.Fatalf("write feature: %v", err)
+	}
+	mustGit(t, wtPath, "add", "squash_staged.txt")
+	mustGit(t, wtPath, "commit", "-m", "squash staged commit")
+	branchHead := strings.TrimSpace(runGit(wtPath, "rev-parse", "--verify", "HEAD").stdout)
+
+	// Simulate crash right after `git merge --squash` staged index + SQUASH_MSG, before `git commit` ran!
+	mustGit(t, repo, "merge", "--squash", branchHead)
+	wtRec := &store.WorktreeRecord{
+		ID:                "wt_prep_squash",
+		RepoRoot:          repo,
+		WtPath:            wtPath,
+		Branch:            branch,
+		Status:            "active",
+		PendingOp:         "merge",
+		PendingStrategy:   "squash",
+		PendingBaseHead:   baseHead,
+		PendingBranchHead: branchHead,
+	}
+
+	completed, _, err := VerifyPendingMergeCompleted(ctx, wtRec)
+	if err != nil || completed {
+		t.Fatalf("expected prepared squash reset to yield completed=false err=nil, got completed=%v err=%v", completed, err)
+	}
+	if st := strings.TrimSpace(runGit(repo, "status", "--porcelain").stdout); st != "" {
+		t.Fatalf("expected main repo index/workdir clean after resetting interrupted squash staging, got %q", st)
+	}
+	if _, sqErr := os.Stat(filepath.Join(repo, ".git", "SQUASH_MSG")); !errors.Is(sqErr, os.ErrNotExist) {
+		t.Fatalf("expected SQUASH_MSG cleaned, err=%v", sqErr)
+	}
+
+	// Retry MergeWithOptions MUST now succeed cleanly!
+	res, mergeErr := MergeWithOptions(ctx, wtRec, MergeOptions{Strategy: "squash", CommitMessage: "Squash retry ok"})
+	if mergeErr != nil || res == nil || res.CommitSHA == "" {
+		t.Fatalf("expected MergeWithOptions to succeed after prepared squash cleanup, res=%+v err=%v", res, mergeErr)
+	}
+
+	// Negative case: if main ALSO has an unrelated dirty file alongside interrupted squash, MUST NOT wipe user file!
+	repoMix := initTestRepo(t)
+	mixBase := strings.TrimSpace(runGit(repoMix, "rev-parse", "--verify", "HEAD").stdout)
+	wtMixPath := filepath.Join(t.TempDir(), "wt-mix-squash")
+	mixBranch := "crew/mix-squash"
+	mustGit(t, repoMix, "worktree", "add", "-b", mixBranch, wtMixPath)
+	if err := os.WriteFile(filepath.Join(wtMixPath, "mix_feat.txt"), []byte("feat\n"), 0o644); err != nil {
+		t.Fatalf("write mix feat: %v", err)
+	}
+	mustGit(t, wtMixPath, "add", "mix_feat.txt")
+	mustGit(t, wtMixPath, "commit", "-m", "mix feat")
+	mixBrHead := strings.TrimSpace(runGit(wtMixPath, "rev-parse", "--verify", "HEAD").stdout)
+	mustGit(t, repoMix, "merge", "--squash", mixBrHead)
+	unrelatedPath := filepath.Join(repoMix, "user_untracked.txt")
+	if err := os.WriteFile(unrelatedPath, []byte("do not touch\n"), 0o644); err != nil {
+		t.Fatalf("write unrelated: %v", err)
+	}
+	wtMix := &store.WorktreeRecord{
+		ID:                "wt_mix_squash",
+		RepoRoot:          repoMix,
+		WtPath:            wtMixPath,
+		Branch:            mixBranch,
+		Status:            "active",
+		PendingOp:         "merge",
+		PendingStrategy:   "squash",
+		PendingBaseHead:   mixBase,
+		PendingBranchHead: mixBrHead,
+	}
+	compMix, _, errMix := VerifyPendingMergeCompleted(ctx, wtMix)
+	if errMix != nil || compMix {
+		t.Fatalf("expected mixed dirtiness left intact without error, got completed=%v err=%v", compMix, errMix)
+	}
+	if _, uErr := os.Stat(unrelatedPath); uErr != nil {
+		t.Fatalf("expected unrelated user file preserved, err=%v", uErr)
+	}
+	if st := strings.TrimSpace(runGit(repoMix, "status", "--porcelain").stdout); !strings.Contains(st, "mix_feat.txt") || !strings.Contains(st, "user_untracked.txt") {
+		t.Fatalf("expected mixed index/untracked state untouched, got %q", st)
+	}
+}
+
+func TestDiffAndDiscardSerializedByRepoLock(t *testing.T) {
+	repo := initTestRepo(t)
+	wt, err := Create(repo, "jam_diff_discard", "")
+	if err != nil {
+		t.Fatalf("Create worktree: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("dirty_%d.txt", i)
+		if err := os.WriteFile(filepath.Join(wt.WtPath, name), []byte("dirty content\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	firstDiffReady := make(chan struct{})
+	var readyOnce sync.Once
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				d, dErr := Diff(wt, false)
+				readyOnce.Do(func() { close(firstDiffReady) })
+				if dErr != nil {
+					t.Errorf("concurrent Diff returned error during Discard race: %v", dErr)
+					return
+				}
+				if d == nil {
+					t.Errorf("concurrent Diff returned nil without error")
+					return
+				}
+			}
+		}()
+	}
+
+	<-firstDiffReady
+	discardErr := Discard(wt)
+	stop.Store(true)
+	wg.Wait()
+
+	if discardErr != nil {
+		t.Fatalf("expected Discard serialized with concurrent Diff without Permission denied, got: %v", discardErr)
+	}
+	if _, statErr := os.Stat(wt.WtPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected wtPath removed after Discard, statErr=%v", statErr)
+	}
+}
+
+func TestChangedFileCountMatchesDiffWithoutMergeTree(t *testing.T) {
+	if _, err := ChangedFileCount(nil); err == nil {
+		t.Fatalf("expected error for nil worktree")
+	}
+
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "keep_modify.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("write keep_modify: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "old_name.txt"), []byte("rename me content line 1\nline 2\nline 3\n"), 0o644); err != nil {
+		t.Fatalf("write old_name: %v", err)
+	}
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "seed files")
+
+	wt, err := Create(repo, "jam_count_test", "")
+	if err != nil {
+		t.Fatalf("Create worktree: %v", err)
+	}
+	defer func() { _ = Discard(wt) }()
+
+	// Clean worktree has 0 changed files.
+	cnt0, err := ChangedFileCount(wt)
+	if err != nil || cnt0 != 0 {
+		t.Fatalf("expected 0 changed files on clean wt, got cnt=%d err=%v", cnt0, err)
+	}
+
+	// Modify 1 file, commit a rename, and add 1 untracked file (3 changed files total).
+	if err := os.WriteFile(filepath.Join(wt.WtPath, "keep_modify.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatalf("modify file: %v", err)
+	}
+	mustGit(t, wt.WtPath, "mv", "old_name.txt", "new_name.txt")
+	mustGit(t, wt.WtPath, "commit", "-m", "rename file")
+	if err := os.WriteFile(filepath.Join(wt.WtPath, "untracked_extra.txt"), []byte("new\n"), 0o644); err != nil {
+		t.Fatalf("write untracked: %v", err)
+	}
+
+	diff, err := Diff(wt, false)
+	if err != nil {
+		t.Fatalf("Diff: %v", err)
+	}
+	cnt, err := ChangedFileCount(wt)
+	if err != nil {
+		t.Fatalf("ChangedFileCount: %v", err)
+	}
+	if cnt != len(diff.Files) || cnt != 3 {
+		t.Fatalf("ChangedFileCount=%d, want len(diff.Files)=%d (expected 3)", cnt, len(diff.Files))
+	}
+
+	// Missing WtPath returns (0, nil), matching Diff behavior.
+	missing := *wt
+	missing.WtPath = filepath.Join(t.TempDir(), "does-not-exist")
+	cntMissing, err := ChangedFileCount(&missing)
+	if err != nil || cntMissing != 0 {
+		t.Fatalf("expected (0, nil) for missing WtPath, got (%d, %v)", cntMissing, err)
 	}
 }

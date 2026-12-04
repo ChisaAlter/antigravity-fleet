@@ -522,21 +522,28 @@ func TestBatchDispatchAtomicRollbackWorktreeAndGuards(t *testing.T) {
 		return j.Status == store.JamStatusDone || j.Status == store.JamStatusIdle
 	})
 
-	// 3. Make crew1's worktree dirty -> archive_crew without force/discardWorktree must fail!
+	// 3. Make crew1's worktree dirty -> archive_crew without force=true (even with discardWorktree=true) MUST fail!
 	wt1, _ := st.GetWorktree(crew1.WorktreeID)
 	if err := os.WriteFile(filepath.Join(wt1.WtPath, "dirty.txt"), []byte("uncommitted"), 0o644); err != nil {
 		t.Fatalf("write dirty file: %v", err)
 	}
 	if _, isErr := callMCPTool(t, srv, capJam.ID, "archive_crew", map[string]any{"crewId": crew1.Code}); !isErr {
-		t.Fatalf("archive_crew must reject dirty worktree without force/discardWorktree")
+		t.Fatalf("archive_crew must reject dirty worktree without force=true")
 	}
-	// With discardWorktree=true it succeeds and removes worktree dir + clears WorktreeID!
+	if _, isErr := callMCPTool(t, srv, capJam.ID, "archive_crew", map[string]any{
+		"crewId":          crew1.Code,
+		"discardWorktree": true,
+	}); !isErr {
+		t.Fatalf("archive_crew with discardWorktree=true alone (force=false) must STILL reject dirty worktree")
+	}
+	// With explicit force=true (and discardWorktree=true) it succeeds and removes worktree dir + clears WorktreeID!
 	archRes, isErr := callMCPTool(t, srv, capJam.ID, "archive_crew", map[string]any{
 		"crewId":          crew1.Code,
 		"discardWorktree": true,
+		"force":           true,
 	})
 	if isErr || archRes["archived"] != true {
-		t.Fatalf("archive_crew discardWorktree=true failed: err=%v res=%v", isErr, archRes)
+		t.Fatalf("archive_crew force=true failed: err=%v res=%v", isErr, archRes)
 	}
 	if _, statErr := os.Stat(wt1.WtPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected worktree dir removed after archive, statErr=%v", statErr)
@@ -1248,7 +1255,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 	setRes, _ := callRPC(t, conn, "set-v5-defaults", "settings.update", map[string]any{
 		"crewDefaults": map[string]any{
 			"defaultProfile": map[string]any{
-				"model":           "gemini-4-argon-medium",
+				"model":           "gemini-4-hydrogen-medium",
 				"thoughtLevel":    "medium",
 				"mode":            "auto",
 				"executionTarget": "local",
@@ -1261,7 +1268,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 					"executionTarget": "local",
 				},
 				"explorer": map[string]any{
-					"model":           "gemini-3.8-flash-medium",
+					"model":           "gemini-4-hydrogen-low",
 					"thoughtLevel":    "low",
 					"mode":            "plan",
 					"executionTarget": "lightweight",
@@ -1308,7 +1315,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 		"crewOverrides": map[string]any{
 			"roleProfiles": map[string]any{
 				"reviewer": map[string]any{
-					"model":        "gemini-4-argon-high",
+					"model":        "gemini-4-hydrogen-high",
 					"thoughtLevel": "max", // verify normalized to xhigh
 				},
 			},
@@ -1339,14 +1346,14 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 		t.Fatalf("captain.updateConfig partial failed: %+v", capCfgRes2.Error)
 	}
 	capAfterPartial, _ := st.GetCaptain(capJam.ID)
-	if capAfterPartial.CrewOverrides == nil || capAfterPartial.CrewOverrides.RoleProfiles["reviewer"].Model != "gemini-4-argon-high" {
+	if capAfterPartial.CrewOverrides == nil || capAfterPartial.CrewOverrides.RoleProfiles["reviewer"].Model != "gemini-4-hydrogen-high" {
 		t.Fatalf("partial captain.updateConfig unexpectedly dropped crewOverrides: %+v", capAfterPartial.CrewOverrides)
 	}
 
 	// Dispatch 4 crews in one batch via MCP dispatch_crew:
 	// 1. coder -> global coder profile + auto worktree=true
 	// 2. explorer -> global explorer profile + lightweight + auto worktree=false + skills=["blast-radius"]
-	// 3. reviewer -> captain override model (gemini-4-argon-high, xhigh) + auto worktree=false + skills=["thermos"]
+	// 3. reviewer -> captain override model (gemini-4-hydrogen-high, xhigh) + auto worktree=false + skills=["thermos"]
 	// 4. remote_ssh coder with explicit useWorktree=true -> explicit model wins AND remote_ssh forces worktree=false!
 	dRes, isErr := callMCPTool(t, srv, capJam.ID, "dispatch_crew", map[string]any{
 		"tasks": []map[string]any{
@@ -1386,7 +1393,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 	}
 
 	// Assertions for explorer
-	if explorerJam.CrewRole != store.CrewRoleExplorer || explorerJam.Model != "gemini-3.8-flash-medium" || explorerJam.AcpThoughtLevel != "low" || explorerJam.ExecutionTarget != store.ExecTargetLightweight {
+	if explorerJam.CrewRole != store.CrewRoleExplorer || explorerJam.Model != "gemini-4-hydrogen-low" || explorerJam.AcpThoughtLevel != "low" || explorerJam.ExecutionTarget != store.ExecTargetLightweight {
 		t.Fatalf("unexpected explorer profile: %+v", explorerJam)
 	}
 	if explorerJam.WorktreeID != "" {
@@ -1397,7 +1404,7 @@ func TestV5ThreeLevelRoleRoutingRemoteSSHNoWorktreeAndConfirmMode(t *testing.T) 
 	}
 
 	// Assertions for reviewer (Captain override > Global)
-	if reviewerJam.CrewRole != store.CrewRoleReviewer || reviewerJam.Model != "gemini-4-argon-high" || reviewerJam.AcpThoughtLevel != "xhigh" || reviewerJam.AcpMode != "plan" {
+	if reviewerJam.CrewRole != store.CrewRoleReviewer || reviewerJam.Model != "gemini-4-hydrogen-high" || reviewerJam.AcpThoughtLevel != "xhigh" || reviewerJam.AcpMode != "plan" {
 		t.Fatalf("unexpected reviewer profile (Captain override should win): %+v", reviewerJam)
 	}
 	if reviewerJam.WorktreeID != "" {
@@ -2996,5 +3003,388 @@ func TestTaskUpdateDoneReturnsRemainingOpenAndClearsCrewUnread(t *testing.T) {
 	}
 	if !sawClearedUnreadPatch {
 		t.Fatalf("expected state_patch broadcasting crew1 Unread=false")
+	}
+}
+
+func TestWSIncrementalReconnectDoesNotMissConcurrentEvents(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "增量重连竞态验证船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+
+	var baselineSeq int64
+	for i := 0; i < 5; i++ {
+		ev, err := st.AppendEvent(capJam.ID, "notification", map[string]any{
+			"key":     "baseline",
+			"summary": fmt.Sprintf("init-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("AppendEvent baseline %d: %v", i, err)
+		}
+		baselineSeq = ev.Seq
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: &mockClientFactory{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	conn := dialWSAndAuth(t, srv, srv.Token())
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+	if authOK := readFrame(t, conn, 3*time.Second); authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %+v", authOK)
+	}
+
+	const concurrentCount = 40
+	expectedSeqs := make(chan int64, concurrentCount)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for i := 0; i < concurrentCount; i++ {
+			ev, err := st.AppendEvent(capJam.ID, "notification", map[string]any{
+				"key":     "concurrent",
+				"summary": fmt.Sprintf("conc-%d", i),
+			})
+			if err == nil {
+				expectedSeqs <- ev.Seq
+				srv.BroadcastEvent(ev)
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+
+	time.Sleep(2 * time.Millisecond)
+	subBytes, _ := json.Marshal(map[string]any{
+		"type":        "subscribe",
+		"sinceSeq":    baselineSeq,
+		"incremental": true,
+	})
+	if err := conn.Write(context.Background(), websocket.MessageText, subBytes); err != nil {
+		t.Fatalf("write incremental subscribe: %v", err)
+	}
+	<-writerDone
+	close(expectedSeqs)
+
+	want := make(map[int64]bool, concurrentCount)
+	for seq := range expectedSeqs {
+		want[seq] = true
+	}
+	if len(want) != concurrentCount {
+		t.Fatalf("expected %d appended events, recorded %d", concurrentCount, len(want))
+	}
+
+	got := make(map[int64]bool, concurrentCount)
+	sawSnapshot := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (!sawSnapshot || len(got) < len(want)) {
+		f := readFrame(t, conn, 2*time.Second)
+		if f.Type == "snapshot" {
+			sawSnapshot = true
+			continue
+		}
+		if f.Type == "event" && f.Seq > baselineSeq {
+			got[f.Seq] = true
+		}
+	}
+	if !sawSnapshot {
+		t.Fatalf("expected snapshot frame during incremental subscribe")
+	}
+	for seq := range want {
+		if !got[seq] {
+			t.Fatalf("incremental WS reconnect missed event seq=%d (got %d/%d)", seq, len(got), len(want))
+		}
+	}
+}
+
+func TestWSIncrementalReconnectCrossJamDoesNotDropEvents(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	capA, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "跨Jam重放船长A"})
+	if err != nil {
+		t.Fatalf("CreateCaptain A: %v", err)
+	}
+	capB, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "跨Jam重放船长B"})
+	if err != nil {
+		t.Fatalf("CreateCaptain B: %v", err)
+	}
+
+	var baselineSeq int64
+	for i := 0; i < 4; i++ {
+		evA, _ := st.AppendEvent(capA.ID, "notification", map[string]any{"key": "base", "summary": fmt.Sprintf("a-%d", i)})
+		evB, _ := st.AppendEvent(capB.ID, "notification", map[string]any{"key": "base", "summary": fmt.Sprintf("b-%d", i)})
+		baselineSeq = evB.Seq
+		_ = evA
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: &mockClientFactory{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	conn := dialWSAndAuth(t, srv, srv.Token())
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+	if authOK := readFrame(t, conn, 3*time.Second); authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %+v", authOK)
+	}
+
+	const perJamCount = 40
+	expectedSeqs := make(chan int64, perJamCount*2)
+	var writersWG sync.WaitGroup
+	for _, jid := range []string{capA.ID, capB.ID} {
+		jamID := jid
+		writersWG.Add(1)
+		go func() {
+			defer writersWG.Done()
+			for i := 0; i < perJamCount; i++ {
+				ev, err := st.AppendEvent(jamID, "notification", map[string]any{
+					"key":     "cross_jam",
+					"summary": fmt.Sprintf("%s-%d", jamID, i),
+				})
+				if err == nil {
+					expectedSeqs <- ev.Seq
+					srv.BroadcastEvent(ev)
+				}
+				time.Sleep(50 * time.Microsecond)
+			}
+		}()
+	}
+
+	time.Sleep(1 * time.Millisecond)
+	subBytes, _ := json.Marshal(map[string]any{
+		"type":        "subscribe",
+		"sinceSeq":    baselineSeq,
+		"incremental": true,
+	})
+	if err := conn.Write(context.Background(), websocket.MessageText, subBytes); err != nil {
+		t.Fatalf("write incremental subscribe: %v", err)
+	}
+	writersWG.Wait()
+	close(expectedSeqs)
+
+	want := make(map[int64]bool, perJamCount*2)
+	for seq := range expectedSeqs {
+		want[seq] = true
+	}
+	got := make(map[int64]bool, perJamCount*2)
+	sawSnapshot := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (!sawSnapshot || len(got) < len(want)) {
+		f := readFrame(t, conn, 2*time.Second)
+		if f.Type == "snapshot" {
+			sawSnapshot = true
+			continue
+		}
+		if f.Type == "event" && f.Seq > baselineSeq {
+			got[f.Seq] = true
+		}
+	}
+	if !sawSnapshot {
+		t.Fatalf("expected snapshot frame during cross-Jam incremental subscribe")
+	}
+	for seq := range want {
+		if !got[seq] {
+			t.Fatalf("cross-Jam incremental WS reconnect missed event seq=%d (got %d/%d)", seq, len(got), len(want))
+		}
+	}
+}
+
+func TestWSBacklogResyncFlushesPostSnapshotPendingEventsAndOverflow(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	wsDir := t.TempDir()
+	capJam, _, _ := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "WS超阈值重同步补发测试船长",
+		DefaultWorkspacePath: wsDir,
+	})
+
+	for i := 0; i < wsResyncThreshold+25; i++ {
+		if _, err := st.AppendEvent(capJam.ID, "notification", map[string]any{
+			"key":     "backlog_fill",
+			"summary": fmt.Sprintf("fill-%d", i),
+		}); err != nil {
+			t.Fatalf("AppendEvent backlog %d: %v", i, err)
+		}
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: &mockClientFactory{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	// Part A: backlogResynced without pendingBuf overflow MUST flush events committed after re-snapshot.
+	var postSeq1, postSeq2 int64
+	var onceA sync.Once
+	srv.onAfterSubscribeSnapshot = func(_ int64) {
+		onceA.Do(func() {
+			ev1, err1 := st.AppendEvent(capJam.ID, "notification", map[string]any{"key": "post_snap", "summary": "post-1"})
+			if err1 == nil {
+				postSeq1 = ev1.Seq
+				srv.BroadcastEvent(ev1)
+			}
+			ev2, err2 := st.AppendEvent(capJam.ID, "notification", map[string]any{"key": "post_snap", "summary": "post-2"})
+			if err2 == nil {
+				postSeq2 = ev2.Seq
+				srv.BroadcastEvent(ev2)
+			}
+		})
+	}
+
+	connA := dialWSAndAuth(t, srv, srv.Token())
+	defer func() { _ = connA.Close(websocket.StatusNormalClosure, "doneA") }()
+	if authOK := readFrame(t, connA, 3*time.Second); authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok A, got %+v", authOK)
+	}
+	subBytesA, _ := json.Marshal(map[string]any{"type": "subscribe", "sinceSeq": 1, "incremental": true})
+	if err := connA.Write(context.Background(), websocket.MessageText, subBytesA); err != nil {
+		t.Fatalf("write subA: %v", err)
+	}
+
+	sawBacklogResync := false
+	sawSnapshotA := false
+	postCounts := map[int64]int{}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (!sawSnapshotA || postSeq1 == 0 || postCounts[postSeq1] == 0 || postCounts[postSeq2] == 0) {
+		f := readFrame(t, connA, 2*time.Second)
+		switch f.Type {
+		case "resync_required":
+			if pm, _ := f.Payload.(map[string]any); pm["reason"] == "backlog_exceeded" {
+				sawBacklogResync = true
+			}
+		case "snapshot":
+			sawSnapshotA = true
+		case "event":
+			if f.Seq == postSeq1 || f.Seq == postSeq2 {
+				postCounts[f.Seq]++
+			}
+		}
+	}
+	if !sawBacklogResync || !sawSnapshotA {
+		t.Fatalf("expected both backlog_exceeded and snapshot on Part A, got resync=%v snap=%v", sawBacklogResync, sawSnapshotA)
+	}
+	if postCounts[postSeq1] != 1 || postCounts[postSeq2] != 1 {
+		t.Fatalf("expected post-snapshot events [%d,%d] delivered exactly once without drop during backlogResynced, got counts=%+v", postSeq1, postSeq2, postCounts)
+	}
+
+	// Part B: pendingBuf overflow during backlogResynced MUST emit post-snapshot resync_required(subscribe_buffer_overflow).
+	var onceB sync.Once
+	srv.onAfterSubscribeSnapshot = func(_ int64) {
+		onceB.Do(func() {
+			for i := 0; i < wsResyncThreshold+5; i++ {
+				if ev, err := st.AppendEvent(capJam.ID, "notification", map[string]any{"key": "overflow", "summary": fmt.Sprintf("ov-%d", i)}); err == nil {
+					srv.BroadcastEvent(ev)
+				}
+			}
+		})
+	}
+
+	connB := dialWSAndAuth(t, srv, srv.Token())
+	defer func() { _ = connB.Close(websocket.StatusNormalClosure, "doneB") }()
+	if authOK := readFrame(t, connB, 3*time.Second); authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok B, got %+v", authOK)
+	}
+	if err := connB.Write(context.Background(), websocket.MessageText, subBytesA); err != nil {
+		t.Fatalf("write subB: %v", err)
+	}
+
+	var snapSeqB int64
+	sawSnapB := false
+	sawOverflowAfterSnap := false
+	deadlineB := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadlineB) && !sawOverflowAfterSnap {
+		f := readFrame(t, connB, 10*time.Second)
+		if f.Type == "snapshot" {
+			sawSnapB = true
+			if f.Snapshot != nil {
+				snapSeqB = f.Snapshot.LatestSeq
+			}
+		} else if sawSnapB && f.Type == "resync_required" {
+			if pm, _ := f.Payload.(map[string]any); pm["reason"] == "subscribe_buffer_overflow" {
+				sawOverflowAfterSnap = true
+			}
+		}
+	}
+	if !sawOverflowAfterSnap || snapSeqB <= 0 {
+		t.Fatalf("expected subscribe_buffer_overflow after snapshot when pendingBuf overflowed during backlogResynced, snapSeqB=%d overflow=%v", snapSeqB, sawOverflowAfterSnap)
+	}
+
+	// Verify paginated chat.eventsSince recovers every event after snapSeqB with zero gaps across pages.
+	cursor := snapSeqB
+	var caughtUpSeqs []int64
+	pages := 0
+	for {
+		pages++
+		resFrame, _ := callRPC(t, connB, fmt.Sprintf("resync-page-%d", pages), "chat.eventsSince", map[string]any{
+			"sinceSeq": cursor,
+			"limit":    150,
+		})
+		if resFrame.Error != nil {
+			t.Fatalf("chat.eventsSince page %d failed: %+v", pages, resFrame.Error)
+		}
+		resMap, _ := resFrame.Result.(map[string]any)
+		rawEvts, _ := resMap["events"].([]any)
+		for _, item := range rawEvts {
+			evMap, _ := item.(map[string]any)
+			seqF, _ := evMap["seq"].(float64)
+			caughtUpSeqs = append(caughtUpSeqs, int64(seqF))
+		}
+		hasMore, _ := resMap["hasMore"].(bool)
+		nextSinceF, _ := resMap["nextSinceSeq"].(float64)
+		nextCursor := int64(nextSinceF)
+		if !hasMore {
+			cursor = nextCursor
+			break
+		}
+		if len(rawEvts) != 150 {
+			t.Fatalf("expected full page size 150 while hasMore=true, got %d", len(rawEvts))
+		}
+		if nextCursor <= cursor {
+			t.Fatalf("non-advancing nextSinceSeq=%d from cursor=%d", nextCursor, cursor)
+		}
+		cursor = nextCursor
+		if pages > 10 {
+			t.Fatalf("unexpectedly high page count %d", pages)
+		}
+	}
+	if pages < 3 {
+		t.Fatalf("expected multi-page cursor pagination (>=3 pages for %d overflow events), got %d", wsResyncThreshold+5, pages)
+	}
+	if len(caughtUpSeqs) != wsResyncThreshold+5 {
+		t.Fatalf("expected %d overflow events recovered cleanly, got %d", wsResyncThreshold+5, len(caughtUpSeqs))
+	}
+	for i, gotSeq := range caughtUpSeqs {
+		wantSeq := snapSeqB + int64(i) + 1
+		if gotSeq != wantSeq {
+			t.Fatalf("gap/mismatch at overflow index %d: want seq %d, got %d", i, wantSeq, gotSeq)
+		}
+	}
+
+	metaFrame, _ := callRPC(t, connB, "resync-meta", "state.snapshot", map[string]any{"omitEvents": true})
+	if metaFrame.Error != nil {
+		t.Fatalf("state.snapshot(omitEvents=true) failed: %+v", metaFrame.Error)
+	}
+	metaMap, _ := metaFrame.Result.(map[string]any)
+	metaLatestF, _ := metaMap["latestSeq"].(float64)
+	if int64(metaLatestF) < cursor {
+		t.Fatalf("expected omitEvents snapshot latestSeq >= %d, got %v", cursor, metaMap["latestSeq"])
 	}
 }
