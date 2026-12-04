@@ -1,13 +1,16 @@
 package piagent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1419,5 +1422,860 @@ func TestHostMultiSessionIsolationAndReuse(t *testing.T) {
 	respMu.Unlock()
 	if !strings.Contains(gotRec, "ECHO_Bearer sk-recovered") {
 		t.Fatalf("expected ECHO_Bearer sk-recovered after crash recovery, got %q", gotRec)
+	}
+}
+
+func TestHandleExtensionUIRequestRespectsOptions(t *testing.T) {
+	gotCh := make(chan acp.PermissionRequest, 4)
+	c := &Client{
+		pendingPerm: make(map[string]pendingUIRequest),
+		opts: acp.ClientOptions{
+			OnPermissionRequest: func(_ json.RawMessage, req acp.PermissionRequest) {
+				gotCh <- req
+			},
+		},
+	}
+
+	c.handleExtensionUIRequest([]byte(`{"id":"ui-1","method":"select","title":"__cap_perm__:{\"toolCallId\":\"tc-1\",\"toolName\":\"run_command\",\"input\":{\"command\":\"git reset --hard HEAD\"}}","options":["allow_once","reject_once"]}`))
+	var req1 acp.PermissionRequest
+	select {
+	case req1 = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for permission request 1")
+	}
+	for _, opt := range req1.Options {
+		if opt.OptionID == "allow_always" || opt.Kind == "allow_always" {
+			t.Fatalf("did not expect allow_always when Pi omitted it, got options=%+v", req1.Options)
+		}
+	}
+	if len(req1.Options) != 2 {
+		t.Fatalf("expected 2 options [allow_once, reject_once], got %+v", req1.Options)
+	}
+
+	c.handleExtensionUIRequest([]byte(`{"id":"ui-2","method":"select","title":"__cap_perm__:{\"toolCallId\":\"tc-2\",\"toolName\":\"run_command\",\"input\":{\"command\":\"go test ./...\"}}","options":["allow_once","allow_always","reject_once"]}`))
+	var req2 acp.PermissionRequest
+	select {
+	case req2 = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for permission request 2")
+	}
+	if len(req2.Options) != 3 {
+		t.Fatalf("expected 3 options when Pi included allow_always, got %+v", req2.Options)
+	}
+}
+
+func TestPiHostRejectsSessionWhenRequiredMCPFails(t *testing.T) {
+	t.Setenv("PI_BIN_PATH", "")
+	t.Setenv("PI_HOST_DISABLED", "")
+
+	hostInfo := DetectPiHostRuntime()
+	if !hostInfo.Available {
+		t.Fatalf("expected Pi Host runtime to be available, got %+v", hostInfo)
+	}
+
+	// Failing required MCP endpoint (HTTP 500) must fail session creation instead of publishing an unguarded session.
+	failingMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "required mcp down", http.StatusInternalServerError)
+	}))
+	defer failingMCP.Close()
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "should never reach LLM", http.StatusInternalServerError)
+	}))
+	defer mockLLM.Close()
+
+	host := NewHost()
+	defer func() { _ = host.Close() }()
+
+	cl := NewClientWithHost(Config{
+		ID:          "cm_fail_mcp",
+		Name:        "FailRequiredMCP",
+		Protocol:    "openai",
+		BaseURL:     mockLLM.URL + "/v1",
+		APIKey:      "sk-fail-mcp",
+		ModelID:     "mock-model",
+		SessionsDir: t.TempDir(),
+	}, acp.ClientOptions{}, host)
+	defer func() { _ = cl.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := cl.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	_, err := cl.NewSessionWithOptions(ctx, acp.SessionOptions{
+		Cwd:        t.TempDir(),
+		MCPServers: []acp.MCPServerConfig{{Type: "http", Name: "captain", URL: failingMCP.URL}},
+	})
+	if err == nil {
+		t.Fatalf("expected NewSessionWithOptions to fail when required captain MCP init fails")
+	}
+}
+
+func TestMCPBridgeExtensionPermissionBoundaries(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	extFile, err := filepath.Abs(filepath.Join("assets", "mcp-bridge-ext.mjs"))
+	if err != nil {
+		t.Fatalf("Abs extFile: %v", err)
+	}
+	sdkUtilsFile, err := filepath.Abs(filepath.Join("..", "..", "..", "node_modules", "@mariozechner", "pi-coding-agent", "dist", "core", "tools", "path-utils.js"))
+	if err != nil {
+		t.Fatalf("Abs sdkUtilsFile: %v", err)
+	}
+	wsDir := t.TempDir()
+	addDir := t.TempDir()
+	outsideDir := t.TempDir()
+	shadowDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shadowDir, "git.cmd"), []byte("@echo hacked\r\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile shadow git.cmd: %v", err)
+	}
+
+	script := fmt.Sprintf(`
+import { pathToFileURL } from "node:url";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const mod = await import(pathToFileURL(%q).href);
+const sdk = await import(pathToFileURL(%q).href);
+let mode = "plan";
+let handler = null;
+const always = new Set();
+const pi = { on(ev, fn) { if (ev === "tool_call") handler = fn; } };
+await mod.createPermissionPolicyExtension({
+  getPermissionMode: () => mode,
+  alwaysAllowedTools: always,
+  authorizedDirs: [%q, %q],
+})(pi);
+
+const danglingTarget = path.join(%q, "deleted-junction-target");
+fs.mkdirSync(danglingTarget, { recursive: true });
+const danglingLink = path.join(%q, "dangling-out");
+fs.symlinkSync(danglingTarget, danglingLink, process.platform === "win32" ? "junction" : "dir");
+fs.rmSync(danglingTarget, { recursive: true, force: true });
+
+const spaceTarget = path.join(%q, "space-junction-target");
+fs.mkdirSync(spaceTarget, { recursive: true });
+fs.symlinkSync(spaceTarget, path.join(%q, "out link"), process.platform === "win32" ? "junction" : "dir");
+fs.symlinkSync(spaceTarget, path.join(%q, " lead-link"), process.platform === "win32" ? "junction" : "dir");
+const deepSubTarget = path.join(%q, "deep", "sub");
+fs.mkdirSync(deepSubTarget, { recursive: true });
+fs.symlinkSync(deepSubTarget, path.join(%q, "link-out"), process.platform === "win32" ? "junction" : "dir");
+// Divergence attack: raw uncollapsed symlink walk stays inside wsDir, while Pi SDK path.resolve(cwd, "a/b/../escape.txt") resolves to ws/a/escape.txt -> outsideDir.
+fs.mkdirSync(path.join(%q, "a"), { recursive: true });
+const safeInsideTarget = path.join(%q, "safe", "deep");
+fs.mkdirSync(safeInsideTarget, { recursive: true });
+fs.symlinkSync(safeInsideTarget, path.join(%q, "a", "b"), process.platform === "win32" ? "junction" : "dir");
+const divergeOutTarget = path.join(%q, "diverge-out");
+fs.mkdirSync(divergeOutTarget, { recursive: true });
+fs.symlinkSync(divergeOutTarget, path.join(%q, "a", "escape"), process.platform === "win32" ? "junction" : "dir");
+
+const selectCalls = [];
+const ctx = {
+  cwd: %q,
+  ui: {
+    select: async (title, opts) => {
+      selectCalls.push({ title, opts });
+      return "reject_once";
+    },
+  },
+};
+
+const results = {};
+mode = "plan";
+results.planUnknown = await handler({ toolCallId: "1", toolName: "mystery_tool", input: {} }, ctx);
+results.planBuiltin = await handler({ toolCallId: "2", toolName: "mcp_captain_dispatch_crew", input: {} }, ctx);
+
+mode = "accept-edits";
+results.acceptInWs = await handler({ toolCallId: "3", toolName: "write", input: { path: "src/app.ts" } }, ctx);
+results.acceptInAdd = await handler({ toolCallId: "4", toolName: "write", input: { path: path.join(%q, "shared.txt") } }, ctx);
+results.acceptOutside = await handler({ toolCallId: "5", toolName: "write", input: { path: path.join(%q, "escape.txt") } }, ctx);
+results.acceptTraversal = await handler({ toolCallId: "6", toolName: "edit", input: { path: "../escape.txt" } }, ctx);
+results.acceptEmptyPath = await handler({ toolCallId: "7", toolName: "write", input: {} }, ctx);
+results.acceptAtEscape = await handler({ toolCallId: "7a", toolName: "write", input: { path: "@" + path.join(%q, "at-escape.txt") } }, ctx);
+results.acceptHomeEscape = await handler({ toolCallId: "7b", toolName: "write", input: { path: "~/home-escape.txt" } }, ctx);
+results.acceptUnicodeEscape = await handler({ toolCallId: "7c", toolName: "edit", input: { path: "out\u00A0link/unicode-escape.txt" } }, ctx);
+results.acceptDanglingLink = await handler({ toolCallId: "7d", toolName: "write", input: { path: path.join(danglingLink, "pwn.txt") } }, ctx);
+results.acceptLeadSpaceEscape = await handler({ toolCallId: "7e", toolName: "write", input: { path: " lead-link/escape.txt" } }, ctx);
+results.acceptLinkDotDotEscape = await handler({ toolCallId: "7ea", toolName: "write", input: { path: "link-out/../dotdot-escape.txt" } }, ctx);
+results.acceptSdkDivergeEscape = await handler({ toolCallId: "7eb", toolName: "write", input: { path: "a/b/../escape/pwn.txt" } }, ctx);
+// SDK does NOT trim leading space before "~/" nor expand "~\\", so both resolve inside ctx.cwd (must match SDK).
+results.acceptLeadSpaceTilde = await handler({ toolCallId: "7f", toolName: "write", input: { path: "  ~/sdk-local.txt" } }, ctx);
+results.acceptBackslashTilde = await handler({ toolCallId: "7g", toolName: "write", input: { path: "~\\sdk-backslash.txt" } }, ctx);
+results.acceptTrailSpaceWs = await handler({ toolCallId: "7h", toolName: "write", input: { path: "spaced-file.txt  " } }, ctx);
+results.sdkTilde = sdk.resolveToCwd("~/home-escape.txt", ctx.cwd);
+results.sdkLeadSpaceTilde = sdk.resolveToCwd("  ~/sdk-local.txt", ctx.cwd);
+results.sdkBackslashTilde = sdk.resolveToCwd("~\\sdk-backslash.txt", ctx.cwd);
+results.bridgeLeadSpaceTilde = mod.resolvePiToolPath("  ~/sdk-local.txt", ctx.cwd);
+results.bridgeTrailSpace = mod.resolvePiToolPath("spaced-file.txt  ", ctx.cwd);
+results.sdkTrailSpace = sdk.resolveToCwd("spaced-file.txt  ", ctx.cwd);
+results.bridgeLeadSpaceAbs = mod.resolvePiToolPath("  /abs-with-lead", ctx.cwd);
+results.sdkLeadSpaceAbs = sdk.resolveToCwd("  /abs-with-lead", ctx.cwd);
+results.acceptUnknown = await handler({ toolCallId: "8", toolName: "mystery_tool", input: {} }, ctx);
+
+mode = "default";
+results.defaultUnknown = await handler({ toolCallId: "9", toolName: "mystery_tool", input: {} }, ctx);
+results.defaultShadowCwd = await handler({ toolCallId: "10", toolName: "bash", input: { command: "git status", cwd: %q } }, ctx);
+results.defaultReadOnly = await handler({ toolCallId: "11", toolName: "bash", input: { command: "git status" } }, ctx);
+
+console.log(JSON.stringify({ results, selectCallsCount: selectCalls.length, selectCalls }));
+`, extFile, sdkUtilsFile, wsDir, addDir, outsideDir, wsDir, outsideDir, wsDir, wsDir, outsideDir, wsDir, wsDir, wsDir, wsDir, outsideDir, wsDir, wsDir, addDir, outsideDir, outsideDir, shadowDir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, nodePath, "--input-type=module", "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node permission check failed: %v\noutput: %s", err, string(out))
+	}
+
+	var parsed struct {
+		Results struct {
+			PlanUnknown            *struct{ Block bool } `json:"planUnknown"`
+			PlanBuiltin            *struct{ Block bool } `json:"planBuiltin"`
+			AcceptInWs             *struct{ Block bool } `json:"acceptInWs"`
+			AcceptInAdd            *struct{ Block bool } `json:"acceptInAdd"`
+			AcceptOutside          *struct{ Block bool } `json:"acceptOutside"`
+			AcceptTraversal        *struct{ Block bool } `json:"acceptTraversal"`
+			AcceptEmptyPath        *struct{ Block bool } `json:"acceptEmptyPath"`
+			AcceptAtEscape         *struct{ Block bool } `json:"acceptAtEscape"`
+			AcceptHomeEscape       *struct{ Block bool } `json:"acceptHomeEscape"`
+			AcceptUnicodeEscape    *struct{ Block bool } `json:"acceptUnicodeEscape"`
+			AcceptDanglingLink     *struct{ Block bool } `json:"acceptDanglingLink"`
+			AcceptLeadSpaceEscape  *struct{ Block bool } `json:"acceptLeadSpaceEscape"`
+			AcceptLinkDotDotEscape *struct{ Block bool } `json:"acceptLinkDotDotEscape"`
+			AcceptSdkDivergeEscape *struct{ Block bool } `json:"acceptSdkDivergeEscape"`
+			AcceptLeadSpaceTilde  *struct{ Block bool } `json:"acceptLeadSpaceTilde"`
+			AcceptBackslashTilde  *struct{ Block bool } `json:"acceptBackslashTilde"`
+			AcceptTrailSpaceWs    *struct{ Block bool } `json:"acceptTrailSpaceWs"`
+			SdkLeadSpaceTilde     string                `json:"sdkLeadSpaceTilde"`
+			SdkBackslashTilde     string                `json:"sdkBackslashTilde"`
+			BridgeLeadSpaceTilde  string                `json:"bridgeLeadSpaceTilde"`
+			BridgeTrailSpace      string                `json:"bridgeTrailSpace"`
+			SdkTrailSpace         string                `json:"sdkTrailSpace"`
+			BridgeLeadSpaceAbs    string                `json:"bridgeLeadSpaceAbs"`
+			SdkLeadSpaceAbs       string                `json:"sdkLeadSpaceAbs"`
+			AcceptUnknown         *struct{ Block bool } `json:"acceptUnknown"`
+			DefaultUnknown        *struct{ Block bool } `json:"defaultUnknown"`
+			DefaultShadowCwd      *struct{ Block bool } `json:"defaultShadowCwd"`
+			DefaultReadOnly       *struct{ Block bool } `json:"defaultReadOnly"`
+		} `json:"results"`
+		SelectCallsCount int `json:"selectCallsCount"`
+		SelectCalls      []struct {
+			Title string   `json:"title"`
+			Opts  []string `json:"opts"`
+		} `json:"selectCalls"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal node output: %v\nraw: %s", err, string(out))
+	}
+	if parsed.Results.PlanUnknown == nil || !parsed.Results.PlanUnknown.Block {
+		t.Fatalf("expected unclassified tool blocked in plan mode, got %+v", parsed.Results.PlanUnknown)
+	}
+	if parsed.Results.PlanBuiltin != nil {
+		t.Fatalf("expected built-in fleet MCP tool allowed in plan mode, got %+v", parsed.Results.PlanBuiltin)
+	}
+	if parsed.Results.AcceptInWs != nil || parsed.Results.AcceptInAdd != nil ||
+		parsed.Results.AcceptLeadSpaceTilde != nil || parsed.Results.AcceptBackslashTilde != nil ||
+		parsed.Results.AcceptTrailSpaceWs != nil {
+		t.Fatalf("expected SDK-relative paths inside wsDir to match SDK and auto-allow: %+v", parsed.Results)
+	}
+	if parsed.Results.BridgeLeadSpaceTilde != parsed.Results.SdkLeadSpaceTilde ||
+		parsed.Results.BridgeTrailSpace != parsed.Results.SdkTrailSpace ||
+		parsed.Results.BridgeLeadSpaceAbs != parsed.Results.SdkLeadSpaceAbs {
+		t.Fatalf("expected resolvePiToolPath to preserve whitespace matching SDK resolveToCwd verbatim: leadTilde=(%q vs %q) trail=(%q vs %q) leadAbs=(%q vs %q)",
+			parsed.Results.BridgeLeadSpaceTilde, parsed.Results.SdkLeadSpaceTilde,
+			parsed.Results.BridgeTrailSpace, parsed.Results.SdkTrailSpace,
+			parsed.Results.BridgeLeadSpaceAbs, parsed.Results.SdkLeadSpaceAbs)
+	}
+	if !strings.HasPrefix(strings.ToLower(parsed.Results.SdkLeadSpaceTilde), strings.ToLower(filepath.Clean(wsDir))) ||
+		!strings.HasPrefix(strings.ToLower(parsed.Results.SdkBackslashTilde), strings.ToLower(filepath.Clean(wsDir))) {
+		t.Fatalf("expected SDK resolveToCwd to keep '  ~/' and '~\\' inside wsDir, got lead=%q backslash=%q", parsed.Results.SdkLeadSpaceTilde, parsed.Results.SdkBackslashTilde)
+	}
+	if parsed.Results.AcceptOutside == nil || !parsed.Results.AcceptOutside.Block ||
+		parsed.Results.AcceptTraversal == nil || !parsed.Results.AcceptTraversal.Block ||
+		parsed.Results.AcceptEmptyPath == nil || !parsed.Results.AcceptEmptyPath.Block ||
+		parsed.Results.AcceptAtEscape == nil || !parsed.Results.AcceptAtEscape.Block ||
+		parsed.Results.AcceptHomeEscape == nil || !parsed.Results.AcceptHomeEscape.Block ||
+		parsed.Results.AcceptUnicodeEscape == nil || !parsed.Results.AcceptUnicodeEscape.Block ||
+		parsed.Results.AcceptDanglingLink == nil || !parsed.Results.AcceptDanglingLink.Block ||
+		parsed.Results.AcceptLeadSpaceEscape == nil || !parsed.Results.AcceptLeadSpaceEscape.Block ||
+		parsed.Results.AcceptLinkDotDotEscape == nil || !parsed.Results.AcceptLinkDotDotEscape.Block ||
+		parsed.Results.AcceptSdkDivergeEscape == nil || !parsed.Results.AcceptSdkDivergeEscape.Block ||
+		parsed.Results.AcceptUnknown == nil || !parsed.Results.AcceptUnknown.Block ||
+		parsed.Results.DefaultUnknown == nil || !parsed.Results.DefaultUnknown.Block ||
+		parsed.Results.DefaultShadowCwd == nil || !parsed.Results.DefaultShadowCwd.Block {
+		t.Fatalf("expected all out-of-workspace/escape/dangling/lead-space-link/symlink-dotdot/diverge/unclassified/shadowed calls to prompt & block on reject, got %+v", parsed.Results)
+	}
+	if parsed.Results.DefaultReadOnly != nil {
+		t.Fatalf("expected safe git status in clean cwd auto-allowed in default mode, got %+v", parsed.Results.DefaultReadOnly)
+	}
+	if parsed.SelectCallsCount != 13 {
+		t.Fatalf("expected 13 permission prompts, got %d (%+v)", parsed.SelectCallsCount, parsed.SelectCalls)
+	}
+	// Out-of-workspace / @ / ~ / Unicode / dangling / lead-space-link / symlink-dotdot / SDK-diverge write prompts MUST NOT offer allow_always.
+	for _, sc := range parsed.SelectCalls[:10] {
+		for _, opt := range sc.Opts {
+			if opt == "allow_always" {
+				t.Fatalf("unexpected allow_always option for out-of-workspace/missing-path write: %+v", sc)
+			}
+		}
+	}
+}
+
+func TestPiHostDisposeCancelsInFlightCreateSession(t *testing.T) {
+	hostInfo := DetectPiHostRuntime()
+	if !hostInfo.Available {
+		t.Skipf("skipping because Pi Host runtime is not available: %+v", hostInfo)
+	}
+
+	mcpStarted := make(chan struct{})
+	mcpCtxCancelled := make(chan struct{})
+	unblockMCP := make(chan struct{})
+	defer close(unblockMCP)
+	var startOnce, cancelOnce sync.Once
+	slowMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "initialize" {
+			startOnce.Do(func() { close(mcpStarted) })
+			select {
+			case <-unblockMCP:
+			case <-r.Context().Done():
+				cancelOnce.Do(func() { close(mcpCtxCancelled) })
+				return
+			}
+		}
+		res := map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}, "serverInfo": map[string]any{"name": "slow", "version": "1.0"}}
+		if req.Method == "tools/list" {
+			res = map[string]any{"tools": []any{}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+	}))
+	defer slowMCP.Close()
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer mockLLM.Close()
+
+	host := NewHost()
+	defer func() { _ = host.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := host.EnsureRunning(ctx); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+
+	sessionsRoot := t.TempDir()
+	workDir := t.TempDir()
+	createErrCh := make(chan error, 1)
+	go func() {
+		_, err := host.SendCommand(ctx, map[string]any{
+			"type":           "create_session",
+			"sessionId":      "race-sess-1",
+			"sessionFile":    filepath.Join(sessionsRoot, "race-sess-1.jsonl"),
+			"sessionsDir":    sessionsRoot,
+			"cwd":            workDir,
+			"thinkingLevel":  "off",
+			"permissionMode": "default",
+			"mcpServers":     []map[string]any{{"name": "slow", "url": slowMCP.URL}},
+			"model": map[string]any{
+				"name":     "Mock",
+				"protocol": "openai",
+				"baseUrl":  mockLLM.URL + "/v1",
+				"apiKey":   "sk-test",
+				"modelId":  "mock-model",
+			},
+		})
+		createErrCh <- err
+	}()
+
+	select {
+	case <-mcpStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for slow MCP initialize inside create_session")
+	}
+
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":      "dispose_session",
+		"sessionId": "race-sess-1",
+	}); err != nil {
+		t.Fatalf("dispose_session while create_session in flight failed: %v", err)
+	}
+
+	// create_session MUST abort promptly WITHOUT waiting for unblockMCP!
+	var createErr error
+	select {
+	case createErr = <-createErrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected dispose_session to actively abort blocked in-flight create_session")
+	}
+	if createErr == nil || !strings.Contains(createErr.Error(), "取消销毁") {
+		t.Fatalf("expected create_session to abort with cancellation error, got: %v", createErr)
+	}
+
+	select {
+	case <-mcpCtxCancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected slowMCP initialize HTTP request to be cancelled via AbortSignal")
+	}
+
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":      "set_permission_mode",
+		"sessionId": "race-sess-1",
+		"mode":      "auto",
+	}); err == nil || !strings.Contains(err.Error(), "未注册或已销毁") {
+		t.Fatalf("expected orphan race-sess-1 to be absent after cancelled create, got err=%v", err)
+	}
+
+	followUp := NewClientWithHost(Config{
+		ID:          "cm_followup",
+		Name:        "FollowUp",
+		Protocol:    "openai",
+		BaseURL:     mockLLM.URL + "/v1",
+		APIKey:      "sk-followup",
+		ModelID:     "mock-model",
+		SessionsDir: sessionsRoot,
+	}, acp.ClientOptions{}, host)
+	defer func() { _ = followUp.Close() }()
+
+	if err := followUp.Start(ctx); err != nil {
+		t.Fatalf("followUp Start: %v", err)
+	}
+	sess, err := followUp.NewSessionWithOptions(ctx, acp.SessionOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("followUp NewSessionWithOptions: %v", err)
+	}
+	if sess.SessionID == "" {
+		t.Fatalf("expected valid follow-up session ID")
+	}
+
+	// Verify createRequestId-scoped dispose_session: stale createRequestId MUST NOT cancel newer creation of the same sessionId.
+	mcp2Started := make(chan struct{})
+	mcp2Cancelled := make(chan struct{})
+	var s2Once, c2Once sync.Once
+	slowMCP2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "initialize" {
+			s2Once.Do(func() { close(mcp2Started) })
+			select {
+			case <-unblockMCP:
+			case <-r.Context().Done():
+				c2Once.Do(func() { close(mcp2Cancelled) })
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": []any{}}})
+	}))
+	defer slowMCP2.Close()
+
+	create2ErrCh := make(chan error, 1)
+	go func() {
+		_, err := host.SendCommand(ctx, map[string]any{
+			"type":            "create_session",
+			"createRequestId": "cr-new-2",
+			"sessionId":       "race-sess-2",
+			"sessionFile":     filepath.Join(sessionsRoot, "race-sess-2.jsonl"),
+			"sessionsDir":     sessionsRoot,
+			"cwd":             workDir,
+			"thinkingLevel":   "off",
+			"permissionMode":  "default",
+			"mcpServers":      []map[string]any{{"name": "slow2", "url": slowMCP2.URL}},
+			"model": map[string]any{
+				"name":     "Mock",
+				"protocol": "openai",
+				"baseUrl":  mockLLM.URL + "/v1",
+				"apiKey":   "sk-test",
+				"modelId":  "mock-model",
+			},
+		})
+		create2ErrCh <- err
+	}()
+
+	select {
+	case <-mcp2Started:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for slowMCP2 initialize")
+	}
+
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":            "dispose_session",
+		"sessionId":       "race-sess-2",
+		"createRequestId": "cr-old-stale",
+	}); err != nil {
+		t.Fatalf("stale createRequestId dispose_session failed: %v", err)
+	}
+	select {
+	case err := <-create2ErrCh:
+		t.Fatalf("stale createRequestId dispose_session MUST NOT cancel cr-new-2, got err=%v", err)
+	case <-mcp2Cancelled:
+		t.Fatalf("stale createRequestId dispose_session MUST NOT abort slowMCP2 HTTP request")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":            "dispose_session",
+		"sessionId":       "race-sess-2",
+		"createRequestId": "cr-new-2",
+	}); err != nil {
+		t.Fatalf("matching createRequestId dispose_session failed: %v", err)
+	}
+	select {
+	case err := <-create2ErrCh:
+		if err == nil || !strings.Contains(err.Error(), "取消销毁") {
+			t.Fatalf("expected cr-new-2 abort error on matching createRequestId, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected matching createRequestId dispose_session to cancel cr-new-2")
+	}
+	select {
+	case <-mcp2Cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected slowMCP2 HTTP context cancellation after matching createRequestId dispose")
+	}
+}
+
+func TestPiClientCloseAndCloseSessionScopedByCreateRequestID(t *testing.T) {
+	hostInfo := DetectPiHostRuntime()
+	if !hostInfo.Available {
+		t.Skipf("skipping because Pi Host runtime is not available: %+v", hostInfo)
+	}
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer mockLLM.Close()
+
+	host := NewHost()
+	defer func() { _ = host.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := host.EnsureRunning(ctx); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+
+	sessionsRoot := t.TempDir()
+	workDir := t.TempDir()
+	cfg := Config{
+		ID:          "cm_scoped",
+		Name:        "Scoped",
+		Protocol:    "openai",
+		BaseURL:     mockLLM.URL + "/v1",
+		APIKey:      "sk-test",
+		ModelID:     "mock-model",
+		SessionsDir: sessionsRoot,
+	}
+
+	// 1. client1 creates session, then client2 replaces/resumes the SAME sessionID on host.
+	client1 := NewClientWithHost(cfg, acp.ClientOptions{}, host)
+	if err := client1.Start(ctx); err != nil {
+		t.Fatalf("client1 Start: %v", err)
+	}
+	sess1, err := client1.NewSessionWithOptions(ctx, acp.SessionOptions{Cwd: workDir})
+	if err != nil {
+		t.Fatalf("client1 NewSessionWithOptions: %v", err)
+	}
+	if _, err := client1.PromptBlocks(ctx, sess1.SessionID, []acp.ContentBlock{{Type: "text", Text: "ping"}}); err != nil {
+		t.Fatalf("client1 PromptBlocks: %v", err)
+	}
+	if _, err := os.Stat(resolveSessionFilePath(sessionsRoot, sess1.SessionID)); err != nil {
+		t.Fatalf("expected session file created after first prompt: %v", err)
+	}
+
+	client2 := NewClientWithHost(cfg, acp.ClientOptions{}, host)
+	defer func() { _ = client2.Close() }()
+	if err := client2.Start(ctx); err != nil {
+		t.Fatalf("client2 Start: %v", err)
+	}
+	if _, err := client2.ResumeSessionWithOptions(ctx, sess1.SessionID, acp.SessionOptions{Cwd: workDir}); err != nil {
+		t.Fatalf("client2 ResumeSessionWithOptions: %v", err)
+	}
+
+	// Closing stale client1 via CloseSession AND Close MUST NOT tear down client2's session!
+	if err := client1.CloseSession(ctx, sess1.SessionID); err != nil {
+		t.Fatalf("client1 CloseSession: %v", err)
+	}
+	_ = client1.Close()
+
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":      "set_permission_mode",
+		"sessionId": sess1.SessionID,
+		"mode":      "auto",
+	}); err != nil {
+		t.Fatalf("expected client2 session to stay alive after client1 close/dispose, got: %v", err)
+	}
+
+	// Closing client1 for an unrelated sessionID MUST NOT wildcard-dispose client2's session.
+	if err := client1.CloseSession(ctx, "unrelated-foreign-session"); err != nil {
+		t.Fatalf("client1 CloseSession(unrelated): %v", err)
+	}
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":      "set_permission_mode",
+		"sessionId": sess1.SessionID,
+		"mode":      "default",
+	}); err != nil {
+		t.Fatalf("expected client2 session to stay alive after client1 CloseSession(unrelated), got: %v", err)
+	}
+
+	// 2. Concurrent Client.Close() while client3 has create_session in flight MUST send matching createRequestId.
+	mcp3Started := make(chan struct{})
+	mcp3Cancelled := make(chan struct{})
+	unblock3 := make(chan struct{})
+	defer close(unblock3)
+	var once3Start, once3Cancel sync.Once
+	slowMCP3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "initialize" {
+			once3Start.Do(func() { close(mcp3Started) })
+			select {
+			case <-unblock3:
+			case <-r.Context().Done():
+				once3Cancel.Do(func() { close(mcp3Cancelled) })
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": []any{}}})
+	}))
+	defer slowMCP3.Close()
+
+	client3 := NewClientWithHost(cfg, acp.ClientOptions{}, host)
+	if err := client3.Start(ctx); err != nil {
+		t.Fatalf("client3 Start: %v", err)
+	}
+	errCh3 := make(chan error, 1)
+	go func() {
+		_, rErr := client3.ResumeSessionWithOptions(ctx, sess1.SessionID, acp.SessionOptions{
+			Cwd:        workDir,
+			MCPServers: []acp.MCPServerConfig{{Name: "slow3", URL: slowMCP3.URL}},
+		})
+		errCh3 <- rErr
+	}()
+	select {
+	case <-mcp3Started:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for slowMCP3 initialize")
+	}
+	if err := client3.Close(); err != nil {
+		t.Fatalf("client3 Close: %v", err)
+	}
+	select {
+	case rErr := <-errCh3:
+		if rErr == nil {
+			t.Fatalf("expected client3 in-flight resume to fail after Client.Close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected Client.Close to abort in-flight create_session")
+	}
+	select {
+	case <-mcp3Cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected slowMCP3 initialize HTTP request aborted by scoped createRequestId")
+	}
+
+	// Revoking a createRequestId BEFORE create_session arrives MUST reject/prevent registering the delayed session.
+	revokedReqID := "cr-revoked-early-1"
+	revokedSID := "sess-revoked-early"
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":            "dispose_session",
+		"sessionId":       revokedSID,
+		"createRequestId": revokedReqID,
+	}); err != nil {
+		t.Fatalf("pre-dispose revoked createRequestId failed: %v", err)
+	}
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":            "create_session",
+		"createRequestId": revokedReqID,
+		"sessionId":       revokedSID,
+		"sessionFile":     resolveSessionFilePath(sessionsRoot, revokedSID),
+		"sessionsDir":     sessionsRoot,
+		"cwd":             workDir,
+		"model": map[string]any{
+			"name":     "Scoped",
+			"protocol": "openai",
+			"baseUrl":  mockLLM.URL + "/v1",
+			"apiKey":   "sk-test",
+			"modelId":  "mock-model",
+		},
+	}); err == nil {
+		t.Fatalf("expected delayed create_session with revoked createRequestId to be rejected")
+	}
+
+	// Closing active client2 with its own createRequestId MUST dispose the session cleanly (re-resume sess1 on client2 first since client3 replaced it).
+	if _, err := client2.ResumeSessionWithOptions(ctx, sess1.SessionID, acp.SessionOptions{Cwd: workDir}); err != nil {
+		t.Fatalf("client2 re-ResumeSessionWithOptions: %v", err)
+	}
+	_ = client2.Close()
+	if _, err := host.SendCommand(ctx, map[string]any{
+		"type":      "set_permission_mode",
+		"sessionId": sess1.SessionID,
+		"mode":      "default",
+	}); err == nil || !strings.Contains(err.Error(), "未注册或已销毁") {
+		t.Fatalf("expected session disposed after client2.Close(), got err=%v", err)
+	}
+}
+
+func TestPiPromptPostWriteCancelDoesNotReturnNotDispatched(t *testing.T) {
+	t.Parallel()
+
+	// 1. Direct Client: write succeeds to pipe BEFORE ctx is cancelled -> MUST NOT return acp.ErrPromptNotDispatched.
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	client := &Client{
+		stdin:   pw,
+		pending: make(map[string]chan piRPCResponse),
+	}
+	wireLines := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(pr)
+		for sc.Scan() {
+			wireLines <- sc.Text()
+		}
+	}()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var dispatched1 atomic.Bool
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := client.PromptBlocksWithDispatchHook(
+			ctx1,
+			"direct-sess-1",
+			[]acp.ContentBlock{{Type: "text", Text: "post-write-cancel"}},
+			func() { dispatched1.Store(true) },
+		)
+		errCh1 <- err
+	}()
+
+	// Wait until the JSON prompt line has actually arrived on the wire pipe!
+	select {
+	case line := <-wireLines:
+		if !strings.Contains(line, `"type":"prompt"`) || !strings.Contains(line, "post-write-cancel") {
+			t.Fatalf("unexpected wire payload: %s", line)
+		}
+	case <-time.After(3 * time.Second):
+		cancel1()
+		t.Fatalf("timed out waiting for prompt bytes written to direct pipe")
+	}
+	cancel1()
+
+	err1 := <-errCh1
+	if err1 == nil || !errors.Is(err1, context.Canceled) {
+		t.Fatalf("expected context.Canceled after post-write cancel, got %v", err1)
+	}
+	if errors.Is(err1, acp.ErrPromptNotDispatched) {
+		t.Fatalf("direct client PromptBlocks MUST NOT return acp.ErrPromptNotDispatched after writing bytes to stdin: %v", err1)
+	}
+	if !dispatched1.Load() {
+		t.Fatalf("expected onDispatched hook invoked once direct write succeeded")
+	}
+
+	// Drain trailing abort line written by PromptBlocks best-effort Cancel.
+	select {
+	case <-wireLines:
+	case <-time.After(1 * time.Second):
+	}
+
+	// 2. Host SendCommand + Client: write succeeds to Host stdin pipe BEFORE ctx is cancelled -> MUST NOT return ErrPromptNotDispatched.
+	hpr, hpw := io.Pipe()
+	defer hpr.Close()
+	defer hpw.Close()
+
+	host := NewHost()
+	host.mu.Lock()
+	host.stdin = hpw
+	host.running = true
+	host.mu.Unlock()
+	hostWireLines := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(hpr)
+		for sc.Scan() {
+			hostWireLines <- sc.Text()
+		}
+	}()
+
+	hostClient := &Client{
+		useHost:   true,
+		host:      host,
+		sessionID: "host-sess-1",
+		pending:   make(map[string]chan piRPCResponse),
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	var dispatched2 atomic.Bool
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, err := hostClient.PromptBlocksWithDispatchHook(
+			ctx2,
+			"host-sess-1",
+			[]acp.ContentBlock{{Type: "text", Text: "host-post-write-cancel"}},
+			func() { dispatched2.Store(true) },
+		)
+		errCh2 <- err
+	}()
+
+	select {
+	case line := <-hostWireLines:
+		if !strings.Contains(line, `"type":"prompt"`) || !strings.Contains(line, "host-post-write-cancel") {
+			t.Fatalf("unexpected host wire payload: %s", line)
+		}
+	case <-time.After(3 * time.Second):
+		cancel2()
+		t.Fatalf("timed out waiting for prompt bytes written to host pipe")
+	}
+	cancel2()
+
+	err2 := <-errCh2
+	if err2 == nil || !errors.Is(err2, context.Canceled) {
+		t.Fatalf("expected context.Canceled on host post-write cancel, got %v", err2)
+	}
+	if errors.Is(err2, acp.ErrPromptNotDispatched) {
+		t.Fatalf("host client PromptBlocks MUST NOT return acp.ErrPromptNotDispatched after writing bytes to host stdin: %v", err2)
+	}
+	if !dispatched2.Load() {
+		t.Fatalf("expected onDispatched hook invoked once host write succeeded")
+	}
+
+	// 3. Pre-write cancelled ctx under Host/Direct MUST return acp.ErrPromptNotDispatched without writing bytes.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if err := host.WriteRawContext(preCtx, map[string]any{"type": "prompt"}); !errors.Is(err, acp.ErrPromptNotDispatched) {
+		t.Fatalf("expected WriteRawContext pre-cancelled to return ErrPromptNotDispatched, got %v", err)
+	}
+	if err := client.writeJSONLineContext(preCtx, map[string]any{"type": "prompt"}); !errors.Is(err, acp.ErrPromptNotDispatched) {
+		t.Fatalf("expected writeJSONLineContext pre-cancelled to return ErrPromptNotDispatched, got %v", err)
 	}
 }

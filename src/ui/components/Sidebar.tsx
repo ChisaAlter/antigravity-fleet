@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CAPTAIN_ALIAS_MAX_LEN,
+  SESSION_TITLE_MAX_LEN,
   findAvatarPreset,
   stripMarkdownForPreview,
-  type CaptainGroupBy,
   type CaptainId,
   type CaptainMeta,
   type CaptainSortBy,
@@ -11,49 +12,67 @@ import {
   type JamId,
   type PendingAsk,
   type SidebarDensity,
-  type SidebarViewMode as ProtocolSidebarViewMode,
   type SidebarViewPrefs,
   type ThemePreference,
   type ThreadCard,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
-import { formatShortcut, isMacOS } from '../platform';
+import { formatShortcut, formatShortcutCombo } from '../platform';
+import {
+  isCaptainDrivePath,
+  loadLocalSidebarPrefs,
+  pathBasename,
+  sanitizeSidebarPrefs,
+  saveLocalSidebarPrefs,
+} from '../utils/paths';
+import { useToast } from './Toast';
+import { registerEscapeHandler } from './chrome/overlayEscapeStack';
+import { OverflowFadeText } from './chrome/AnchoredPortalMenu';
 import {
   CaptainAvatar,
   DotMatrix3x3,
+  extractCaptainInitials,
   formatRelativeTime,
   IconArchive,
+  IconArrowLeft,
+  IconAutomation,
   IconBranch,
+  IconBrandBadge,
   IconCheck,
   IconChevDown,
   IconChevRight,
   IconClose,
+  IconCloud,
+  IconCompass,
+  IconDrive,
   IconEdit,
+  IconEyeToggle,
   IconFolder,
+  IconFolderPlus,
+  IconGitPullRequest,
   IconHelm,
   IconInbox,
+  IconLaptop,
   IconMonitor,
   IconMoon,
   IconMoreH,
+  IconOverview,
   IconPause,
-  IconPin,
   IconPlay,
   IconPlus,
   IconRefresh,
-  IconSearch,
   IconSettings,
-  IconSidebar,
   IconSun,
   IconThread,
   IconTrash,
   IconUndo,
-  LiveTimer,
   parseHexColor,
-  type CaptainAvatarStatus,
+  resolveThreadVisualStatus,
   type IconProps,
+  type ThreadVisualStatus,
 } from './Icons';
 
-export type SidebarViewMode = 'captain' | 'session' | 'needs_you' | 'settings';
+export type SidebarViewMode = 'captain' | 'session' | 'new_session' | 'needs_you' | 'settings';
 
 export interface SidebarProps {
   captains: CaptainMeta[];
@@ -82,37 +101,95 @@ export interface SidebarProps {
   prefs?: SidebarViewPrefs;
   onPrefsChange?: (patch: Partial<SidebarViewPrefs>) => void;
   onEditCaptain?: (captain: CaptainMeta) => void;
-  collapsed?: boolean;
-  onToggleCollapse?: () => void;
   onSelectTask?: (captainId: string, taskId: string) => void;
+  onGoHome?: () => void;
+  onOpenUsage?: () => void;
+  onSelectSidebarNav?: (
+    nav: 'sessions' | 'issues' | 'prs' | 'automations' | 'explore' | 'drive',
+  ) => void;
 }
 
-type StatusFilter = 'all' | 'working' | 'needs_you';
-type CaptainStatusBucket = 'needs_you' | 'working' | 'unread' | 'idle' | 'paused';
 type DropPosition = 'before' | 'after';
+type SidebarNavKey = 'sessions' | 'issues' | 'prs' | 'automations' | 'explore' | 'drive';
+
+interface SidebarFolder {
+  id: string;
+  name: string;
+  captainIds: CaptainId[];
+  collapsed?: boolean;
+}
 
 const CREW_COLLAPSE_LIMIT = 6;
-const SIDEBAR_PREFS_STORAGE_KEY = 'agy-captain-sidebar-prefs-v1';
-const SIDEBAR_WIDTH_MIN = 196;
-const SIDEBAR_WIDTH_MAX = 380;
-const DEFAULT_SIDEBAR_WIDTH = 244;
+const SIDEBAR_FOLDERS_STORAGE_KEY = 'agy-captain-sidebar-folders-v1';
+
+// 折叠/展开侧栏时保留临时展开状态（模块级缓存，避免 unmount 丢失）
+const ephemeralSidebarUi: {
+  expandedCrewCaps: Record<CaptainId, boolean>;
+} = {
+  expandedCrewCaps: {},
+};
+const SIDEBAR_WIDTH_MIN = 224;
+const SIDEBAR_WIDTH_MAX = 330;
+const DEFAULT_SIDEBAR_WIDTH = 240;
 const CAPTAIN_DRAG_MIME = 'application/x-agy-sidebar-captain';
 
+function loadSidebarFolders(): SidebarFolder[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_FOLDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is SidebarFolder =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.name === 'string' &&
+          item.name.trim().length > 0 &&
+          Array.isArray(item.captainIds),
+      )
+      .map((item) => ({
+        id: item.id,
+        name: item.name.trim(),
+        captainIds: item.captainIds.filter((id): id is string => typeof id === 'string'),
+        collapsed: Boolean(item.collapsed),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function saveSidebarFolders(folders: SidebarFolder[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SIDEBAR_FOLDERS_STORAGE_KEY, JSON.stringify(folders));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function resolveWorkspaceMonogram(name: string): { code: string; tone: string } {
+  const code = extractCaptainInitials(name, 2);
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  const chartIdx = (hash % 8) + 1;
+  return { code, tone: `is-chart-${chartIdx}` };
+}
+
 interface ResolvedSidebarPrefs {
-  mode: ProtocolSidebarViewMode;
   density: SidebarDensity;
   sortBy: CaptainSortBy;
-  groupBy: CaptainGroupBy;
   widthPx: number;
   collapsedCaptainIds: CaptainId[];
   archivedOpen: boolean;
 }
 
 const DEFAULT_RESOLVED_PREFS: ResolvedSidebarPrefs = {
-  mode: 'list',
   density: 'comfortable',
   sortBy: 'manual',
-  groupBy: 'none',
   widthPx: DEFAULT_SIDEBAR_WIDTH,
   collapsedCaptainIds: [],
   archivedOpen: false,
@@ -125,54 +202,19 @@ const SORT_OPTIONS: Array<{ value: CaptainSortBy; label: string; short: string }
   { value: 'name', label: '按名称', short: '名称' },
 ];
 
-const GROUP_OPTIONS: Array<{ value: CaptainGroupBy; label: string; short: string }> = [
-  { value: 'none', label: '不分组', short: '无' },
-  { value: 'workspace', label: '按工作区', short: '工作区' },
-  { value: 'status', label: '按状态', short: '状态' },
-];
+let captainWorkspacePreloaded = false;
+function preloadCaptainWorkspace(): void {
+  if (captainWorkspacePreloaded) return;
+  captainWorkspacePreloaded = true;
+  void import('./CaptainWorkspace');
+}
 
-const STATUS_BUCKET_META: Record<
-  CaptainStatusBucket,
-  { rank: number; label: string; badgeText: string }
-> = {
-  needs_you: { rank: 0, label: '待你审批', badgeText: '待审批' },
-  working: { rank: 1, label: '运行中', badgeText: '运行中' },
-  unread: { rank: 2, label: '有未读', badgeText: '未读' },
-  idle: { rank: 3, label: '空闲', badgeText: '待命' },
-  paused: { rank: 4, label: '已暂停', badgeText: '已暂停' },
-};
+function prefetchCaptainResources(jamId: JamId): void {
+  preloadCaptainWorkspace();
+  void bridge.ensureJamEventsLoaded(jamId);
+}
 
-const STATUS_BUCKET_ORDER: CaptainStatusBucket[] = [
-  'needs_you',
-  'working',
-  'unread',
-  'idle',
-  'paused',
-];
-
-// ---------------------------------------------------------------------------
-// Local Sidebar View Icons (kept local to avoid editing Icons.tsx)
-// ---------------------------------------------------------------------------
-
-const IconViewList: React.FC<IconProps> = ({ size = 13, className }) => (
-  <svg
-    className={className}
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.9"
-    strokeLinecap="round"
-  >
-    <circle cx="5" cy="7" r="1.1" fill="currentColor" stroke="none" />
-    <circle cx="5" cy="12" r="1.1" fill="currentColor" stroke="none" />
-    <circle cx="5" cy="17" r="1.1" fill="currentColor" stroke="none" />
-    <path d="M9 7H19M9 12H19M9 17H19" />
-  </svg>
-);
-
-const IconViewGrid: React.FC<IconProps> = ({ size = 13, className }) => (
+const IconSortLines: React.FC<IconProps> = ({ size = 14, className }) => (
   <svg
     className={className}
     width={size}
@@ -182,33 +224,8 @@ const IconViewGrid: React.FC<IconProps> = ({ size = 13, className }) => (
     stroke="currentColor"
     strokeWidth="1.8"
     strokeLinecap="round"
-    strokeLinejoin="round"
   >
-    <rect x="4" y="4" width="6.8" height="6.8" rx="1.6" />
-    <rect x="13.2" y="4" width="6.8" height="6.8" rx="1.6" />
-    <rect x="4" y="13.2" width="6.8" height="6.8" rx="1.6" />
-    <rect x="13.2" y="13.2" width="6.8" height="6.8" rx="1.6" />
-  </svg>
-);
-
-const IconSliders: React.FC<IconProps> = ({ size = 13.5, className }) => (
-  <svg
-    className={className}
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.85"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <line x1="4" y1="7" x2="20" y2="7" />
-    <line x1="4" y1="12" x2="20" y2="12" />
-    <line x1="4" y1="17" x2="20" y2="17" />
-    <circle cx="9" cy="7" r="2" fill="var(--panel-bg)" />
-    <circle cx="15" cy="12" r="2" fill="var(--panel-bg)" />
-    <circle cx="10" cy="17" r="2" fill="var(--panel-bg)" />
+    <path d="M4 7h16M4 12h11M4 17h7" />
   </svg>
 );
 
@@ -223,98 +240,15 @@ function clampSidebarWidth(raw?: number | null): number {
   return Math.round(Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, raw)));
 }
 
-function isValidMode(val: unknown): val is ProtocolSidebarViewMode {
-  return val === 'list' || val === 'grid' || val === 'rail';
-}
-
-function isValidDensity(val: unknown): val is SidebarDensity {
-  return val === 'comfortable' || val === 'compact';
-}
-
-function isValidSortBy(val: unknown): val is CaptainSortBy {
-  return val === 'manual' || val === 'recent' || val === 'status' || val === 'name';
-}
-
-function isValidGroupBy(val: unknown): val is CaptainGroupBy {
-  return val === 'none' || val === 'workspace' || val === 'status';
-}
-
-function loadLocalSidebarPrefs(): SidebarViewPrefs {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(SIDEBAR_PREFS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const rec = parsed as Record<string, unknown>;
-    const out: SidebarViewPrefs = {};
-    if (isValidMode(rec.mode)) out.mode = rec.mode;
-    if (isValidDensity(rec.density)) out.density = rec.density;
-    if (isValidSortBy(rec.sortBy)) out.sortBy = rec.sortBy;
-    if (isValidGroupBy(rec.groupBy)) out.groupBy = rec.groupBy;
-    if (typeof rec.widthPx === 'number' && Number.isFinite(rec.widthPx) && rec.widthPx > 0) {
-      out.widthPx = clampSidebarWidth(rec.widthPx);
-    }
-    if (Array.isArray(rec.collapsedCaptainIds)) {
-      out.collapsedCaptainIds = rec.collapsedCaptainIds.filter(
-        (id): id is string => typeof id === 'string' && id.trim().length > 0,
-      );
-    }
-    if (typeof rec.archivedOpen === 'boolean') {
-      out.archivedOpen = rec.archivedOpen;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function saveLocalSidebarPrefs(prefs: SidebarViewPrefs): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(SIDEBAR_PREFS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Ignore storage quota or private-mode errors
-  }
-}
-
-function normalizeFsPath(pathStr?: string | null): string {
-  if (!pathStr) return '';
-  return pathStr.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
-
-function isCaptainDrivePath(pathStr?: string | null, driveDir?: string | null): boolean {
-  const norm = normalizeFsPath(pathStr);
-  if (!norm) return true;
-  const normDrive = normalizeFsPath(driveDir);
-  if (normDrive && (norm === normDrive || norm.startsWith(`${normDrive}/`))) {
-    return true;
-  }
-  if (/\/drives\/cap_[a-z0-9]+(?:\/|$)/i.test(norm)) {
-    return true;
-  }
-  const base = norm.split('/').filter(Boolean).pop() || '';
-  if (/^cap_[0-9a-z]{10,}$/i.test(base)) {
-    return true;
-  }
-  return false;
-}
-
 function realRepoShortLabel(pathStr?: string | null, driveDir?: string | null): string {
   if (!pathStr || isCaptainDrivePath(pathStr, driveDir)) return '';
-  return pathStr.split(/[\\/]/).filter(Boolean).pop() || '';
+  return pathBasename(pathStr);
 }
 
-function nextThemePreference(cur: ThemePreference): ThemePreference {
-  if (cur === 'light') return 'dark';
-  if (cur === 'dark') return 'system';
-  return 'light';
-}
-
-function themeTooltip(cur: ThemePreference): string {
-  if (cur === 'light') return '外观：浅色（点击切换深色）';
-  if (cur === 'dark') return '外观：深色（点击切换跟随系统）';
-  return '外观：跟随系统（点击切换浅色）';
+function themeLabel(cur: ThemePreference): string {
+  if (cur === 'light') return '浅色';
+  if (cur === 'dark') return '深色';
+  return '系统';
 }
 
 function safeTimestampMs(iso?: string | null): number {
@@ -323,7 +257,7 @@ function safeTimestampMs(iso?: string | null): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-function computeZoneReorderIds(
+function computeFlatReorderIds(
   orderedActive: CaptainViewModel[],
   archivedCaptains: CaptainMeta[],
   draggedId: CaptainId,
@@ -331,32 +265,16 @@ function computeZoneReorderIds(
   position: DropPosition,
 ): CaptainId[] | null {
   if (draggedId === targetId) return null;
-  const draggedItem = orderedActive.find((m) => m.cap.jamId === draggedId);
-  const targetItem = orderedActive.find((m) => m.cap.jamId === targetId);
-  if (!draggedItem || !targetItem) return null;
-
-  const samePinZone = Boolean(draggedItem.cap.pinned) === Boolean(targetItem.cap.pinned);
-  if (!samePinZone) return null;
-
-  const isPinnedZone = Boolean(draggedItem.cap.pinned);
-  const pinnedIds = orderedActive.filter((m) => Boolean(m.cap.pinned)).map((m) => m.cap.jamId);
-  const normalIds = orderedActive.filter((m) => !m.cap.pinned).map((m) => m.cap.jamId);
-  const zoneIds = isPinnedZone ? [...pinnedIds] : [...normalIds];
-
-  const fromIdx = zoneIds.indexOf(draggedId);
+  const ids = orderedActive.map((m) => m.cap.jamId);
+  const fromIdx = ids.indexOf(draggedId);
   if (fromIdx < 0) return null;
-  zoneIds.splice(fromIdx, 1);
+  ids.splice(fromIdx, 1);
 
-  const rawTargetIdx = zoneIds.indexOf(targetId);
+  const rawTargetIdx = ids.indexOf(targetId);
   if (rawTargetIdx < 0) return null;
   const insertIdx = position === 'after' ? rawTargetIdx + 1 : rawTargetIdx;
-  zoneIds.splice(insertIdx, 0, draggedId);
-
-  const nextActiveIds = isPinnedZone
-    ? [...zoneIds, ...normalIds]
-    : [...pinnedIds, ...zoneIds];
-  const archivedIds = archivedCaptains.map((c) => c.jamId);
-  return [...nextActiveIds, ...archivedIds];
+  ids.splice(insertIdx, 0, draggedId);
+  return [...ids, ...archivedCaptains.map((c) => c.jamId)];
 }
 
 function computeKeyboardReorderIds(
@@ -365,25 +283,50 @@ function computeKeyboardReorderIds(
   captainId: CaptainId,
   direction: -1 | 1,
 ): CaptainId[] | null {
-  const item = orderedActive.find((m) => m.cap.jamId === captainId);
-  if (!item) return null;
-  const isPinnedZone = Boolean(item.cap.pinned);
-  const pinnedIds = orderedActive.filter((m) => Boolean(m.cap.pinned)).map((m) => m.cap.jamId);
-  const normalIds = orderedActive.filter((m) => !m.cap.pinned).map((m) => m.cap.jamId);
-  const zoneIds = isPinnedZone ? [...pinnedIds] : [...normalIds];
-
-  const idx = zoneIds.indexOf(captainId);
+  const ids = orderedActive.map((m) => m.cap.jamId);
+  const idx = ids.indexOf(captainId);
   const nextIdx = idx + direction;
-  if (idx < 0 || nextIdx < 0 || nextIdx >= zoneIds.length) return null;
+  if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return null;
 
-  const tmp = zoneIds[idx];
-  zoneIds[idx] = zoneIds[nextIdx];
-  zoneIds[nextIdx] = tmp;
+  const tmp = ids[idx];
+  ids[idx] = ids[nextIdx];
+  ids[nextIdx] = tmp;
+  return [...ids, ...archivedCaptains.map((c) => c.jamId)];
+}
 
-  const nextActiveIds = isPinnedZone
-    ? [...zoneIds, ...normalIds]
-    : [...pinnedIds, ...zoneIds];
-  return [...nextActiveIds, ...archivedCaptains.map((c) => c.jamId)];
+function renderMutuallyExclusiveStatus(params: {
+  paused?: boolean;
+  asksCount: number;
+  visual: ThreadVisualStatus;
+  allowCountBadge?: boolean;
+}): React.ReactNode {
+  const { paused, asksCount, visual, allowCountBadge = false } = params;
+  if (paused) return null;
+  if (allowCountBadge && asksCount > 0) {
+    return (
+      <span className="capy-row-alert-badge" title={`${asksCount} 条待审批`}>
+        {asksCount}
+      </span>
+    );
+  }
+  if (visual.dotGrid === 'failed') {
+    return <DotMatrix3x3 state="failed" tone="danger" />;
+  }
+  if (visual.dotGrid === 'working') {
+    return <DotMatrix3x3 state="working" tone="primary" />;
+  }
+  if (visual.dotGrid === 'waiting') {
+    return <DotMatrix3x3 state="waiting" tone="muted" />;
+  }
+  if (visual.showAttentionDot) {
+    return (
+      <span
+        className="unread-blue-dot"
+        title={asksCount > 0 ? `${asksCount} 条待审批` : undefined}
+      />
+    );
+  }
+  return null;
 }
 
 interface CaptainViewModel {
@@ -399,25 +342,11 @@ interface CaptainViewModel {
   hasLiveAsk: boolean;
   hasUnread: boolean;
   hasAttention: boolean;
-  avatarStatus: CaptainAvatarStatus;
-  statusBucket: CaptainStatusBucket;
+  visual: ThreadVisualStatus;
   statusRank: number;
-  accentResolved: string;
   boundRepoLabel: string;
-  workspaceKey: string;
-  workspaceLabel: string;
-  workspaceTooltip: string;
   subText: string;
   latestActivityMs: number;
-  searchBlob: string;
-}
-
-interface CaptainGroupSection {
-  key: string;
-  title: string;
-  tooltip?: string;
-  items: CaptainViewModel[];
-  collapsible: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -453,25 +382,24 @@ const InlineRenameInput: React.FC<{
   />
 );
 
-export interface SidebarCrewRowProps {
+interface SidebarCrewRowProps {
   crew: Jam;
   captainId: CaptainId;
   isSelected: boolean;
   isMenuOpen: boolean;
   isBusy: boolean;
   asksCount: number;
-  hasTaskHandler: boolean;
   onSelectCrew: (captainId: CaptainId, crewJamId: JamId, openDiff?: boolean) => void;
+  onRequestArchiveCrew: (crewJam: Jam) => void;
   onOpenMenu: (
     e: React.MouseEvent,
     kind: 'crew',
     jamId: JamId,
     captainId: CaptainId,
   ) => void;
-  onSelectTask?: (captainId: string, taskId: string) => void;
 }
 
-export const SidebarCrewRow = React.memo<SidebarCrewRowProps>(
+const SidebarCrewRow = React.memo<SidebarCrewRowProps>(
   ({
     crew,
     captainId,
@@ -479,12 +407,19 @@ export const SidebarCrewRow = React.memo<SidebarCrewRowProps>(
     isMenuOpen,
     isBusy,
     asksCount,
-    hasTaskHandler,
     onSelectCrew,
+    onRequestArchiveCrew,
     onOpenMenu,
-    onSelectTask,
   }) => {
-    const crewWorking = crew.status === 'working';
+    const crewVisual = resolveThreadVisualStatus({
+      status: crew.status,
+      needsYou: asksCount > 0 || crew.finalState === 'pending_user',
+      unread: Boolean(crew.unread),
+    });
+    const crewStatusNode = renderMutuallyExclusiveStatus({
+      asksCount,
+      visual: crewVisual,
+    });
     return (
       <div
         draggable
@@ -494,7 +429,7 @@ export const SidebarCrewRow = React.memo<SidebarCrewRowProps>(
           e.dataTransfer.setData('text/plain', `agy-crew:${captainId}:${crew.id}`);
           e.dataTransfer.effectAllowed = 'copyMove';
         }}
-        className={`capy-crew-row ${isSelected ? 'selected' : ''} ${isMenuOpen ? 'menu-open' : ''}`}
+        className={`capy-crew-row ${isSelected ? 'selected' : ''} ${crewVisual.emphasizeTitle ? 'is-unread' : ''} ${isMenuOpen ? 'menu-open' : ''}`}
         onClick={() => onSelectCrew(captainId, crew.id, false)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -502,58 +437,53 @@ export const SidebarCrewRow = React.memo<SidebarCrewRowProps>(
         }}
         title={`${crew.code} · ${crew.title || '船员任务'}（可拖至顶部固定为标签）`}
       >
-        <span className="capy-crew-title mask-fade-r">{crew.title || crew.code}</span>
-        {crew.taskId && hasTaskHandler && (
+        <OverflowFadeText className={`capy-crew-title ${crewVisual.emphasizeTitle ? 'is-unread' : ''}`}>
+          {crew.title || crew.code}
+        </OverflowFadeText>
+
+        <span className="capy-row-trailing">
+          {crewStatusNode}
+          <span className="capy-row-time">{formatRelativeTime(crew.updatedAt)}</span>
+        </span>
+
+        <div
+          className="capy-row-hover-actions is-crew mask-fade-l"
+          onClick={(e) => e.stopPropagation()}
+        >
           <button
             type="button"
-            className="sidebar-crew-task-chip"
-            title="跳转到关联任务"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectTask?.(captainId, crew.taskId!);
-            }}
+            className="capy-row-hover-btn"
+            title="归档会话"
+            aria-label={`归档 ${crew.title || crew.code}`}
+            disabled={isBusy}
+            onClick={() => onRequestArchiveCrew(crew)}
           >
-            任务
+            <IconArchive size={14} />
           </button>
-        )}
-        {crewWorking ? (
-          <span className="capy-row-trailing row-time-hide">
-            <DotMatrix3x3 small />
-            <LiveTimer startedAt={crew.activeRunStartedAt || crew.updatedAt} />
-          </span>
-        ) : (
-          <span className="capy-row-trailing row-time-hide">
-            {asksCount > 0 ? (
-              <span className="capy-row-alert-dot" title="待审批" />
-            ) : crew.unread ? (
-              <span className="unread-blue-dot" />
-            ) : null}
-            <span className="capy-row-time">{formatRelativeTime(crew.updatedAt)}</span>
-          </span>
-        )}
-        <button
-          type="button"
-          className={`row-more-btn ${isMenuOpen ? 'open' : ''}`}
-          title={`操作 ${crew.code}`}
-          disabled={isBusy}
-          onClick={(e) => onOpenMenu(e, 'crew', crew.id, captainId)}
-        >
-          <IconMoreH size={12.5} />
-        </button>
+          <button
+            type="button"
+            className={`capy-row-hover-btn ${isMenuOpen ? 'open' : ''}`}
+            title="更多操作"
+            aria-label={`更多操作 ${crew.code}`}
+            disabled={isBusy}
+            onClick={(e) => onOpenMenu(e, 'crew', crew.id, captainId)}
+          >
+            <IconMoreH size={14} />
+          </button>
+        </div>
       </div>
     );
   },
 );
 SidebarCrewRow.displayName = 'SidebarCrewRow';
 
-export interface SidebarCaptainRowProps {
+interface SidebarCaptainRowProps {
   model: CaptainViewModel;
   density: SidebarDensity;
   isSelected: boolean;
   isEditing: boolean;
   editingTitle: string;
   isMenuOpen: boolean;
-  isBusy: boolean;
   isCrewCollapsed: boolean;
   isCrewListExpanded: boolean;
   selectedCrewId: JamId | null;
@@ -561,7 +491,6 @@ export interface SidebarCaptainRowProps {
   openCrewMenuId: JamId | null;
   busyCrewId: JamId | null;
   liveAsksByJamId: Map<JamId, number>;
-  hasTaskHandler: boolean;
   canReorder: boolean;
   isDragging: boolean;
   dropIndicator: DropPosition | null;
@@ -580,21 +509,21 @@ export interface SidebarCaptainRowProps {
     jamId: JamId,
     captainId: CaptainId,
   ) => void;
+  onRequestArchiveCrew: (crewJam: Jam) => void;
   onStartRename: (captain: CaptainMeta) => void;
   onEditingTitleChange: (val: string) => void;
   onCommitRename: () => void;
   onCancelRename: () => void;
   onSelectCrew: (captainId: CaptainId, crewJamId: JamId, openDiff?: boolean) => void;
-  onSelectTask?: (captainId: string, taskId: string) => void;
   onDragStartCaptain: (e: React.DragEvent, captainId: CaptainId) => void;
-  onDragOverCaptain: (e: React.DragEvent, targetCaptainId: CaptainId, layout: 'vertical' | 'grid') => void;
+  onDragOverCaptain: (e: React.DragEvent, targetCaptainId: CaptainId) => void;
   onDragLeaveCaptain: (targetCaptainId: CaptainId) => void;
-  onDropCaptain: (e: React.DragEvent, targetCaptainId: CaptainId, layout: 'vertical' | 'grid') => void;
+  onDropCaptain: (e: React.DragEvent, targetCaptainId: CaptainId) => void;
   onDragEndCaptain: () => void;
   onKeyDownCaptain: (e: React.KeyboardEvent, captainId: CaptainId) => void;
 }
 
-export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
+const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
   ({
     model,
     density,
@@ -602,7 +531,6 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
     isEditing,
     editingTitle,
     isMenuOpen,
-    isBusy,
     isCrewCollapsed,
     isCrewListExpanded,
     selectedCrewId,
@@ -610,7 +538,6 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
     openCrewMenuId,
     busyCrewId,
     liveAsksByJamId,
-    hasTaskHandler,
     canReorder,
     isDragging,
     dropIndicator,
@@ -619,12 +546,12 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
     onToggleExpandCrewMore,
     onOpenCaptainMenu,
     onOpenCrewMenu,
+    onRequestArchiveCrew,
     onStartRename,
     onEditingTitleChange,
     onCommitRename,
     onCancelRename,
     onSelectCrew,
-    onSelectTask,
     onDragStartCaptain,
     onDragOverCaptain,
     onDragLeaveCaptain,
@@ -632,10 +559,10 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
     onDragEndCaptain,
     onKeyDownCaptain,
   }) => {
-    const { cap, capJam, crewList, capAsksCount, isOwnWorking, hasAttention, avatarStatus, subText } =
+    const { cap, capJam, crewList, capAsksCount, hasAttention, visual: captainVisual, subText } =
       model;
     const isCompact = density === 'compact';
-    const avatarSize = isCompact ? 24 : 32;
+    const avatarSize = isCompact ? 20 : 32;
 
     const activeCrewInOverflow =
       Boolean(selectedCrewId || splitCrewId) &&
@@ -645,6 +572,13 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
     const showAllCrew = isCrewListExpanded || activeCrewInOverflow;
     const visibleCrew = showAllCrew ? crewList : crewList.slice(0, CREW_COLLAPSE_LIMIT);
     const hiddenCrewCount = Math.max(0, crewList.length - CREW_COLLAPSE_LIMIT);
+
+    const statusNode = renderMutuallyExclusiveStatus({
+      paused: Boolean(cap.paused),
+      asksCount: capAsksCount,
+      visual: captainVisual,
+      allowCountBadge: true,
+    });
 
     return (
       <div
@@ -657,12 +591,14 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
             if (!canReorder || isEditing) return;
             onDragStartCaptain(e, cap.jamId);
           }}
-          onDragOver={(e) => onDragOverCaptain(e, cap.jamId, 'vertical')}
+          onDragOver={(e) => onDragOverCaptain(e, cap.jamId)}
           onDragLeave={() => onDragLeaveCaptain(cap.jamId)}
-          onDrop={(e) => onDropCaptain(e, cap.jamId, 'vertical')}
+          onDrop={(e) => onDropCaptain(e, cap.jamId)}
           onDragEnd={onDragEndCaptain}
           onKeyDown={(e) => onKeyDownCaptain(e, cap.jamId)}
           className={`capy-captain-row ${isSelected ? 'selected' : ''} ${cap.paused ? 'paused' : ''} ${isMenuOpen ? 'menu-open' : ''}`}
+          onPointerEnter={() => prefetchCaptainResources(cap.jamId)}
+          onFocus={() => prefetchCaptainResources(cap.jamId)}
           onClick={() => onSelectCaptain(cap.jamId)}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -670,45 +606,22 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
           }}
           title={
             canReorder
-              ? `${cap.alias}（可拖拽或按 Alt+↑/↓ 调整顺序）`
+              ? `${cap.alias}（右键操作，或拖拽 / Alt+↑↓ 调整顺序）`
               : cap.alias
           }
         >
-          <span className="sidebar-cap-chevron-slot">
-            {crewList.length > 0 && (
-              <button
-                type="button"
-                className="sidebar-cap-chevron-btn"
-                aria-expanded={!isCrewCollapsed}
-                aria-label={isCrewCollapsed ? `展开 ${cap.alias} 的船员` : `收起 ${cap.alias} 的船员`}
-                title={isCrewCollapsed ? '展开下属船员' : '收起下属船员'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleCollapseCaptain(cap.jamId);
-                }}
-              >
-                {isCrewCollapsed ? <IconChevRight size={11} /> : <IconChevDown size={11} />}
-              </button>
-            )}
-          </span>
-
           <div className="capy-captain-avatar">
             <CaptainAvatar
               avatar={cap.avatar}
               name={cap.alias}
               size={avatarSize}
               accentColor={cap.accentColor}
-              status={avatarStatus}
+              flat
             />
           </div>
 
           <div className="capy-captain-meta">
             <div className="capy-captain-top">
-              {cap.pinned && (
-                <span className="sidebar-cap-pin-icon" title="已置顶">
-                  <IconPin size={10} />
-                </span>
-              )}
               {isEditing ? (
                 <InlineRenameInput
                   value={editingTitle}
@@ -717,83 +630,53 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
                   onCancel={onCancelRename}
                 />
               ) : (
-                <span
-                  className="capy-captain-name mask-fade-r"
+                <OverflowFadeText
+                  className={`capy-captain-name ${captainVisual.emphasizeTitle ? 'is-unread' : ''}`}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     onStartRename(cap);
                   }}
                 >
                   {cap.alias}
+                </OverflowFadeText>
+              )}
+
+              {crewList.length > 0 && (
+                <button
+                  type="button"
+                  className={`sidebar-cap-inline-chev ${isCrewCollapsed ? 'is-collapsed' : ''}`}
+                  aria-expanded={!isCrewCollapsed}
+                  aria-label={isCrewCollapsed ? `展开 ${cap.alias} 的船员` : `收起 ${cap.alias} 的船员`}
+                  title={isCrewCollapsed ? '展开下属船员' : '收起下属船员'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleCollapseCaptain(cap.jamId);
+                  }}
+                >
+                  {isCrewCollapsed ? <IconChevRight size={12} /> : <IconChevDown size={12} />}
+                </button>
+              )}
+
+              <span className="capy-captain-top-spacer" aria-hidden="true" />
+
+              {isCompact && statusNode && (
+                <span className="capy-row-trailing" style={{ marginLeft: 0 }}>
+                  {statusNode}
                 </span>
               )}
 
-              {!isCompact && cap.groupTag && (
-                <span className="sidebar-cap-tag-pill" title={`分组：${cap.groupTag}`}>
-                  {cap.groupTag}
-                </span>
-              )}
-
-              {isCompact && crewList.length > 0 && (
-                <span className="sidebar-cap-crew-badge row-time-hide" title={`${crewList.length} 名活跃船员`}>
-                  {crewList.length}
-                </span>
-              )}
-
-              {isOwnWorking ? (
-                <span className="row-time-hide">
-                  <LiveTimer startedAt={capJam.activeRunStartedAt || capJam.updatedAt} />
-                </span>
-              ) : (
-                <span className="capy-row-time row-time-hide">
-                  {formatRelativeTime(capJam.updatedAt)}
-                </span>
-              )}
-
-              {isCompact && !isOwnWorking && (
-                capAsksCount > 0 ? (
-                  <span className="capy-row-alert-badge row-time-hide" title={`${capAsksCount} 条待审批`}>
-                    {capAsksCount}
-                  </span>
-                ) : hasAttention ? (
-                  <span className="unread-blue-dot row-time-hide" />
-                ) : null
-              )}
-
-              {isCompact && isOwnWorking && (
-                <span className="row-time-hide">
-                  <DotMatrix3x3 small />
-                </span>
-              )}
-
-              <button
-                type="button"
-                className={`row-more-btn ${isMenuOpen ? 'open' : ''}`}
-                title={`操作 ${cap.alias}`}
-                disabled={isBusy}
-                onClick={(e) => onOpenCaptainMenu(e, 'captain', cap.jamId, cap.jamId)}
-              >
-                <IconMoreH size={13} />
-              </button>
+              <span className="capy-row-time">{formatRelativeTime(capJam.updatedAt)}</span>
             </div>
 
             {!isCompact && (
               <div className="capy-captain-sub-row">
-                <span
-                  className={`capy-captain-summary mask-fade-r ${hasAttention && !isOwnWorking ? 'has-attention' : ''}`}
+                <OverflowFadeText
+                  className={`capy-captain-summary ${hasAttention ? 'has-attention' : ''}`}
                   title={subText}
                 >
-                  {cap.paused ? `已暂停 · ${subText}` : subText}
-                </span>
-                {isOwnWorking ? (
-                  <DotMatrix3x3 small />
-                ) : capAsksCount > 0 ? (
-                  <span className="capy-row-alert-badge" title={`${capAsksCount} 条待审批`}>
-                    {capAsksCount}
-                  </span>
-                ) : hasAttention ? (
-                  <span className="unread-blue-dot" />
-                ) : null}
+                  {subText}
+                </OverflowFadeText>
+                {statusNode}
               </div>
             )}
           </div>
@@ -810,10 +693,9 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
                 isMenuOpen={openCrewMenuId === crew.id}
                 isBusy={busyCrewId === crew.id}
                 asksCount={liveAsksByJamId.get(crew.id) ?? 0}
-                hasTaskHandler={hasTaskHandler}
                 onSelectCrew={onSelectCrew}
+                onRequestArchiveCrew={onRequestArchiveCrew}
                 onOpenMenu={onOpenCrewMenu}
-                onSelectTask={onSelectTask}
               />
             ))}
 
@@ -833,193 +715,6 @@ export const SidebarCaptainRow = React.memo<SidebarCaptainRowProps>(
   },
 );
 SidebarCaptainRow.displayName = 'SidebarCaptainRow';
-
-export interface SidebarCaptainCardProps {
-  model: CaptainViewModel;
-  isSelected: boolean;
-  isEditing: boolean;
-  editingTitle: string;
-  isMenuOpen: boolean;
-  isBusy: boolean;
-  canReorder: boolean;
-  isDragging: boolean;
-  dropIndicator: DropPosition | null;
-  onSelectCaptain: (captainId: CaptainId) => void;
-  onOpenCaptainMenu: (
-    e: React.MouseEvent,
-    kind: 'captain',
-    jamId: JamId,
-    captainId: CaptainId,
-  ) => void;
-  onStartRename: (captain: CaptainMeta) => void;
-  onEditingTitleChange: (val: string) => void;
-  onCommitRename: () => void;
-  onCancelRename: () => void;
-  onDragStartCaptain: (e: React.DragEvent, captainId: CaptainId) => void;
-  onDragOverCaptain: (e: React.DragEvent, targetCaptainId: CaptainId, layout: 'vertical' | 'grid') => void;
-  onDragLeaveCaptain: (targetCaptainId: CaptainId) => void;
-  onDropCaptain: (e: React.DragEvent, targetCaptainId: CaptainId, layout: 'vertical' | 'grid') => void;
-  onDragEndCaptain: () => void;
-  onKeyDownCaptain: (e: React.KeyboardEvent, captainId: CaptainId) => void;
-}
-
-export const SidebarCaptainCard = React.memo<SidebarCaptainCardProps>(
-  ({
-    model,
-    isSelected,
-    isEditing,
-    editingTitle,
-    isMenuOpen,
-    isBusy,
-    canReorder,
-    isDragging,
-    dropIndicator,
-    onSelectCaptain,
-    onOpenCaptainMenu,
-    onStartRename,
-    onEditingTitleChange,
-    onCommitRename,
-    onCancelRename,
-    onDragStartCaptain,
-    onDragOverCaptain,
-    onDragLeaveCaptain,
-    onDropCaptain,
-    onDragEndCaptain,
-    onKeyDownCaptain,
-  }) => {
-    const {
-      cap,
-      crewList,
-      capAsksCount,
-      workingCrewCount,
-      isAnyWorking,
-      hasAttention,
-      avatarStatus,
-      accentResolved,
-      workspaceLabel,
-    } = model;
-
-    const crewCapsuleText =
-      crewList.length > 0
-        ? workingCrewCount > 0
-          ? `${workingCrewCount}/${crewList.length} 运行`
-          : `${crewList.length} 船员`
-        : cap.paused
-          ? '已暂停'
-          : '待命';
-
-    return (
-      <div
-        role="button"
-        tabIndex={0}
-        draggable={canReorder && !isEditing}
-        onDragStart={(e) => {
-          if (!canReorder || isEditing) return;
-          onDragStartCaptain(e, cap.jamId);
-        }}
-        onDragOver={(e) => onDragOverCaptain(e, cap.jamId, 'grid')}
-        onDragLeave={() => onDragLeaveCaptain(cap.jamId)}
-        onDrop={(e) => onDropCaptain(e, cap.jamId, 'grid')}
-        onDragEnd={onDragEndCaptain}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            if (!isEditing) {
-              e.preventDefault();
-              onSelectCaptain(cap.jamId);
-            }
-            return;
-          }
-          onKeyDownCaptain(e, cap.jamId);
-        }}
-        className={`sidebar-captain-card ${isSelected ? 'selected' : ''} ${cap.paused ? 'paused' : ''} ${isMenuOpen ? 'menu-open' : ''} ${isDragging ? 'is-dragging' : ''} ${dropIndicator ? `drop-${dropIndicator}` : ''}`}
-        style={
-          isSelected
-            ? {
-                borderColor: accentResolved,
-                boxShadow: `0 0 0 1px ${accentResolved}44, var(--sh-subtle)`,
-              }
-            : undefined
-        }
-        onClick={() => onSelectCaptain(cap.jamId)}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          onOpenCaptainMenu(e, 'captain', cap.jamId, cap.jamId);
-        }}
-        title={`${cap.alias} · ${workspaceLabel}${cap.groupTag ? ` · ${cap.groupTag}` : ''}${canReorder ? '（可拖拽或 Alt+↑/↓ 排序）' : ''}`}
-      >
-        <span
-          className="sidebar-card-accent-bar"
-          style={{ background: accentResolved }}
-          aria-hidden="true"
-        />
-
-        {cap.pinned && (
-          <span className="sidebar-card-top-left" title="已置顶">
-            <IconPin size={10} />
-          </span>
-        )}
-
-        <span className="sidebar-card-top-right">
-          {capAsksCount > 0 ? (
-            <span className="sidebar-card-ask-badge" title={`${capAsksCount} 条待审批`}>
-              {capAsksCount > 99 ? '99+' : capAsksCount}
-            </span>
-          ) : isAnyWorking ? (
-            <DotMatrix3x3 small />
-          ) : hasAttention ? (
-            <span className="unread-blue-dot" title="有未读更新" />
-          ) : null}
-        </span>
-
-        <button
-          type="button"
-          className="sidebar-card-more-btn"
-          title={`操作 ${cap.alias}`}
-          disabled={isBusy}
-          onClick={(e) => onOpenCaptainMenu(e, 'captain', cap.jamId, cap.jamId)}
-        >
-          <IconMoreH size={12} />
-        </button>
-
-        <div className="sidebar-card-avatar-slot">
-          <CaptainAvatar
-            avatar={cap.avatar}
-            name={cap.alias}
-            size={46}
-            accentColor={cap.accentColor}
-            status={avatarStatus}
-          />
-        </div>
-
-        {isEditing ? (
-          <InlineRenameInput
-            value={editingTitle}
-            onChange={onEditingTitleChange}
-            onCommit={onCommitRename}
-            onCancel={onCancelRename}
-          />
-        ) : (
-          <div
-            className="sidebar-card-name mask-fade-r"
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              onStartRename(cap);
-            }}
-          >
-            {cap.alias}
-          </div>
-        )}
-
-        <span
-          className={`sidebar-card-crew-pill ${workingCrewCount > 0 || isAnyWorking ? 'is-working' : cap.paused ? 'is-paused' : ''}`}
-        >
-          {crewCapsuleText}
-        </span>
-      </div>
-    );
-  },
-);
-SidebarCaptainCard.displayName = 'SidebarCaptainCard';
 
 // ---------------------------------------------------------------------------
 // Main Sidebar Component
@@ -1043,7 +738,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
   onNewCaptain,
   onCreateSession,
   onPromoteSession,
-  onOpenCommandPalette: _onOpenCommandPalette,
+  onOpenCommandPalette,
   onOpenDispatchCrew,
   onRequestArchiveCrew,
   onOpenSettings,
@@ -1051,33 +746,54 @@ const SidebarInner: React.FC<SidebarProps> = ({
   prefs: propsPrefs,
   onPrefsChange,
   onEditCaptain,
-  collapsed,
-  onToggleCollapse,
   onSelectTask,
+  onGoHome,
+  onOpenUsage,
+  onSelectSidebarNav,
 }) => {
-  const [localPrefs, setLocalPrefs] = useState<SidebarViewPrefs>(() => loadLocalSidebarPrefs());
+  const toast = useToast();
+  const [localPrefs, setLocalPrefs] = useState<SidebarViewPrefs>(() => loadLocalSidebarPrefs() ?? {});
   const [dragWidthPx, setDragWidthPx] = useState<number | null>(null);
   const [pendingWidthPx, setPendingWidthPx] = useState<number | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [displayMenuPos, setDisplayMenuPos] = useState<{ top: number; left: number } | null>(null);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [gridCrewPanelOpen, setGridCrewPanelOpen] = useState(true);
-  const [expandedCrewCaps, setExpandedCrewCaps] = useState<Record<CaptainId, boolean>>({});
+  const [folders, setFolders] = useState<SidebarFolder[]>(() => loadSidebarFolders());
+  const [creatingFolderName, setCreatingFolderName] = useState<string | null>(null);
+  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
+  const [editingFolderName, setEditingFolderName] = useState('');
+  const [optionsMenu, setOptionsMenu] = useState<{
+    anchor: 'captains' | 'sessions';
+    top: number;
+    left: number;
+    submenu: 'root' | 'sort' | 'density';
+  } | null>(null);
+  const [userMenu, setUserMenu] = useState<{
+    top: number;
+    left: number;
+    submenu: 'root' | 'theme' | 'support';
+  } | null>(null);
+  const [expandedCrewCaps, setExpandedCrewCaps] = useState<Record<CaptainId, boolean>>(
+    () => ephemeralSidebarUi.expandedCrewCaps,
+  );
   const [optimisticOrderIds, setOptimisticOrderIds] = useState<CaptainId[] | null>(null);
   const [draggingCaptainId, setDraggingCaptainId] = useState<CaptainId | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     captainId: CaptainId;
     position: DropPosition;
   } | null>(null);
+  const [scrollFadeState, setScrollFadeState] = useState({ top: false, bottom: false });
   const draggingCaptainRef = useRef<CaptainId | null>(null);
+  const scrollAreaRef = useRef<HTMLDivElement | null>(null);
 
-  const [railHover, setRailHover] = useState<{
-    captainId: CaptainId;
-    top: number;
-    left: number;
-  } | null>(null);
-  const railHoverCloseTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    ephemeralSidebarUi.expandedCrewCaps = expandedCrewCaps;
+  }, [expandedCrewCaps]);
+
+  const updateFolders = useCallback((updater: (prev: SidebarFolder[]) => SidebarFolder[]) => {
+    setFolders((prev) => {
+      const next = updater(prev);
+      saveSidebarFolders(next);
+      return next;
+    });
+  }, []);
 
   const [menuState, setMenuState] = useState<{
     kind: 'captain' | 'crew' | 'session';
@@ -1093,73 +809,35 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const [editingSessionId, setEditingSessionId] = useState<JamId | null>(null);
   const [editingSessionTitle, setEditingSessionTitle] = useState('');
   const [busyId, setBusyId] = useState<JamId | null>(null);
-  const [actionFeedback, setActionFeedback] = useState<{
-    kind: 'error' | 'info';
-    message: string;
-  } | null>(null);
 
-  const feedbackTimerRef = useRef<number | null>(null);
+  const menuTriggerRef = useRef<HTMLElement | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const toolbarMenuRef = useRef<HTMLDivElement>(null);
-  const displayButtonRef = useRef<HTMLButtonElement>(null);
-  const lastExpandedModeRef = useRef<'list' | 'grid'>('list');
+  const optionsMenuRef = useRef<HTMLDivElement>(null);
+  const captainsOptionsBtnRef = useRef<HTMLButtonElement>(null);
+  const sessionsOptionsBtnRef = useRef<HTMLButtonElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+  const userBtnRef = useRef<HTMLButtonElement>(null);
 
   const resolvedPrefs = useMemo<ResolvedSidebarPrefs>(() => {
-    const rawMode = isValidMode(propsPrefs?.mode)
-      ? propsPrefs.mode
-      : isValidMode(localPrefs.mode)
-        ? localPrefs.mode
-        : DEFAULT_RESOLVED_PREFS.mode;
-    const mode: ProtocolSidebarViewMode = rawMode === 'rail' ? 'list' : rawMode;
-    const density: SidebarDensity = isValidDensity(propsPrefs?.density)
-      ? propsPrefs.density
-      : isValidDensity(localPrefs.density)
-        ? localPrefs.density
-        : DEFAULT_RESOLVED_PREFS.density;
-    const sortBy: CaptainSortBy = isValidSortBy(propsPrefs?.sortBy)
-      ? propsPrefs.sortBy
-      : isValidSortBy(localPrefs.sortBy)
-        ? localPrefs.sortBy
-        : DEFAULT_RESOLVED_PREFS.sortBy;
-    const groupBy: CaptainGroupBy = isValidGroupBy(propsPrefs?.groupBy)
-      ? propsPrefs.groupBy
-      : isValidGroupBy(localPrefs.groupBy)
-        ? localPrefs.groupBy
-        : DEFAULT_RESOLVED_PREFS.groupBy;
-    const rawPropsWidth =
-      typeof propsPrefs?.widthPx === 'number' && propsPrefs.widthPx > 0
-        ? propsPrefs.widthPx
-        : undefined;
-    const widthPx = clampSidebarWidth(
-      pendingWidthPx ?? rawPropsWidth ?? localPrefs.widthPx ?? DEFAULT_RESOLVED_PREFS.widthPx,
-    );
-    const collapsedCaptainIds =
-      propsPrefs?.collapsedCaptainIds ??
-      localPrefs.collapsedCaptainIds ??
-      DEFAULT_RESOLVED_PREFS.collapsedCaptainIds;
-    const archivedOpen =
-      typeof propsPrefs?.archivedOpen === 'boolean'
-        ? propsPrefs.archivedOpen
-        : typeof localPrefs.archivedOpen === 'boolean'
-          ? localPrefs.archivedOpen
-          : DEFAULT_RESOLVED_PREFS.archivedOpen;
+    const cleanProps = sanitizeSidebarPrefs(propsPrefs);
+    const cleanLocal = sanitizeSidebarPrefs(localPrefs);
+    const widthPx =
+      pendingWidthPx !== null
+        ? clampSidebarWidth(pendingWidthPx)
+        : (cleanProps.widthPx ?? cleanLocal.widthPx ?? DEFAULT_RESOLVED_PREFS.widthPx);
 
     return {
-      mode,
-      density,
-      sortBy,
-      groupBy,
+      density: cleanProps.density ?? cleanLocal.density ?? DEFAULT_RESOLVED_PREFS.density,
+      sortBy: cleanProps.sortBy ?? cleanLocal.sortBy ?? DEFAULT_RESOLVED_PREFS.sortBy,
       widthPx,
-      collapsedCaptainIds,
-      archivedOpen,
+      collapsedCaptainIds:
+        cleanProps.collapsedCaptainIds ??
+        cleanLocal.collapsedCaptainIds ??
+        DEFAULT_RESOLVED_PREFS.collapsedCaptainIds,
+      archivedOpen:
+        cleanProps.archivedOpen ?? cleanLocal.archivedOpen ?? DEFAULT_RESOLVED_PREFS.archivedOpen,
     };
   }, [propsPrefs, localPrefs, pendingWidthPx]);
-
-  useEffect(() => {
-    if (resolvedPrefs.mode === 'list' || resolvedPrefs.mode === 'grid') {
-      lastExpandedModeRef.current = resolvedPrefs.mode;
-    }
-  }, [resolvedPrefs.mode]);
 
   useEffect(() => {
     if (pendingWidthPx === null) return;
@@ -1190,82 +868,169 @@ const SidebarInner: React.FC<SidebarProps> = ({
     [onPrefsChange],
   );
 
-  const isRail = Boolean(collapsed) || resolvedPrefs.mode === 'rail';
   const effectiveWidth = dragWidthPx !== null ? dragWidthPx : resolvedPrefs.widthPx;
-  const gridCols = effectiveWidth >= 280 ? 3 : 2;
 
-  const showFeedback = useCallback((kind: 'error' | 'info', message: string) => {
-    if (feedbackTimerRef.current !== null) {
-      window.clearTimeout(feedbackTimerRef.current);
-      feedbackTimerRef.current = null;
-    }
-    setActionFeedback({ kind, message });
-    if (kind === 'info') {
-      feedbackTimerRef.current = window.setTimeout(() => {
-        setActionFeedback(null);
-        feedbackTimerRef.current = null;
-      }, 3200);
-    }
+  const updateScrollFades = useCallback(() => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 4;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setScrollFadeState((prev) =>
+      prev.top === top && prev.bottom === bottom ? prev : { top, bottom },
+    );
   }, []);
 
   useEffect(() => {
-    return () => {
-      if (feedbackTimerRef.current !== null) {
-        window.clearTimeout(feedbackTimerRef.current);
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    updateScrollFades();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => updateScrollFades());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [updateScrollFades, captains.length, jams.length, folders.length, resolvedPrefs.archivedOpen]);
+
+  const showFeedback = useCallback(
+    (kind: 'error' | 'info', message: string) => {
+      if (kind === 'error') {
+        toast.error(message);
+      } else {
+        toast.info(message);
       }
-      if (railHoverCloseTimerRef.current !== null) {
-        window.clearTimeout(railHoverCloseTimerRef.current);
-      }
-    };
-  }, []);
+    },
+    [toast],
+  );
 
   useEffect(() => {
-    if (!menuState && !confirmDeleteSettledId && !displayMenuPos) return;
-    const handleMouseDown = (e: MouseEvent) => {
+    if (!menuState) return;
+    const raf = window.requestAnimationFrame(() => {
+      const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+      first?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [menuState]);
+
+  useEffect(() => {
+    if (!optionsMenu) return;
+    const raf = window.requestAnimationFrame(() => {
+      const first = optionsMenuRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      );
+      first?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [optionsMenu?.anchor, optionsMenu?.submenu]);
+
+  useEffect(() => {
+    if (!userMenu) return;
+    const raf = window.requestAnimationFrame(() => {
+      const first = userMenuRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      );
+      first?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [userMenu?.submenu]);
+
+  useEffect(() => {
+    if (!menuState && !confirmDeleteSettledId && !optionsMenu && !userMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (menuState && menuRef.current && !menuRef.current.contains(target)) {
         setMenuState(null);
         setConfirmDeleteId(null);
       }
       if (
-        displayMenuPos &&
-        toolbarMenuRef.current &&
-        !toolbarMenuRef.current.contains(target) &&
-        (!displayButtonRef.current || !displayButtonRef.current.contains(target))
+        optionsMenu &&
+        optionsMenuRef.current &&
+        !optionsMenuRef.current.contains(target) &&
+        !captainsOptionsBtnRef.current?.contains(target) &&
+        !sessionsOptionsBtnRef.current?.contains(target)
       ) {
-        setDisplayMenuPos(null);
+        setOptionsMenu(null);
+      }
+      if (
+        userMenu &&
+        userMenuRef.current &&
+        !userMenuRef.current.contains(target) &&
+        !userBtnRef.current?.contains(target)
+      ) {
+        setUserMenu(null);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      const activeMenuContainer = menuState
+        ? menuRef.current
+        : optionsMenu
+          ? optionsMenuRef.current
+          : userMenu
+            ? userMenuRef.current
+            : null;
+      if (
+        activeMenuContainer &&
+        (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')
+      ) {
+        const items = Array.from(
+          activeMenuContainer.querySelectorAll<HTMLButtonElement>(
+            '[role="menuitem"]:not(:disabled)',
+          ),
+        );
+        if (items.length === 0) return;
         e.preventDefault();
         e.stopPropagation();
-        e.stopImmediatePropagation();
-        setMenuState(null);
-        setConfirmDeleteId(null);
-        setConfirmDeleteSettledId(null);
-        setDisplayMenuPos(null);
-        setRailHover(null);
+        const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+        let nextIdx = 0;
+        if (e.key === 'ArrowDown') {
+          nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
+        } else if (e.key === 'ArrowUp') {
+          nextIdx = idx <= 0 ? items.length - 1 : idx - 1;
+        } else if (e.key === 'End') {
+          nextIdx = items.length - 1;
+        }
+        items[nextIdx]?.focus();
       }
     };
-    document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown, true);
+    const unregisterEscape = registerEscapeHandler(() => {
+      const hadMenu = Boolean(menuState);
+      const hadOptions = Boolean(optionsMenu);
+      const hadUser = Boolean(userMenu);
+      setMenuState(null);
+      setConfirmDeleteId(null);
+      setConfirmDeleteSettledId(null);
+      setOptionsMenu(null);
+      setUserMenu(null);
+      if (hadMenu) {
+        menuTriggerRef.current?.focus();
+      } else if (hadOptions) {
+        (optionsMenu?.anchor === 'sessions'
+          ? sessionsOptionsBtnRef.current
+          : captainsOptionsBtnRef.current)?.focus();
+      } else if (hadUser) {
+        userBtnRef.current?.focus();
+      }
+      return true;
+    });
+    const handleResize = () => {
+      setMenuState(null);
+      setConfirmDeleteId(null);
+      setOptionsMenu(null);
+      setUserMenu(null);
     };
-  }, [menuState, confirmDeleteSettledId, displayMenuPos]);
-
-  useEffect(() => {
-    if (!isRail) {
-      setRailHover(null);
-    }
-  }, [isRail]);
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      unregisterEscape();
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [menuState, confirmDeleteSettledId, optionsMenu, userMenu]);
 
   // Right-edge resize drag handling
   const handleResizePointerDown = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (e.button !== 0 || isRail) return;
+      if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       const startX = e.clientX;
@@ -1299,7 +1064,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
       window.addEventListener('mouseup', finish);
       window.addEventListener('blur', finish);
     },
-    [effectiveWidth, isRail, resolvedPrefs.widthPx, updatePrefs],
+    [effectiveWidth, resolvedPrefs.widthPx, updatePrefs],
   );
 
   const handleResizeDoubleClick = useCallback(
@@ -1312,15 +1077,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
     },
     [updatePrefs],
   );
-
-  const handleExpandFromRail = useCallback(() => {
-    if (collapsed && onToggleCollapse) {
-      onToggleCollapse();
-    }
-    if (resolvedPrefs.mode === 'rail') {
-      updatePrefs({ mode: lastExpandedModeRef.current });
-    }
-  }, [collapsed, onToggleCollapse, resolvedPrefs.mode, updatePrefs]);
 
   // Core Memoized Maps
   const jamsById = useMemo(() => new Map(jams.map((j) => [j.id, j])), [jams]);
@@ -1385,50 +1141,45 @@ const SidebarInner: React.FC<SidebarProps> = ({
       if (!capJam) return;
       const card = cardsByJamId.get(cap.jamId);
       const crewList = activeCrewByCaptainId.get(cap.jamId) ?? [];
-      const capAsksCount = liveAsksByCaptainId.get(cap.jamId) ?? 0;
-      const isOwnWorking = capJam.status === 'working';
-      const workingCrewCount = crewList.filter((c) => c.status === 'working').length;
+      const capAsksCount = cap.paused ? 0 : liveAsksByCaptainId.get(cap.jamId) ?? 0;
+      const isOwnWorking = !cap.paused && capJam.status === 'working';
+      const workingCrewCount = cap.paused
+        ? 0
+        : crewList.filter((c) => c.status === 'working').length;
       const isAnyWorking = isOwnWorking || workingCrewCount > 0;
       const hasLiveAsk =
-        capAsksCount > 0 || Boolean(card?.needsYou) || Boolean(card?.crewNeedsYou);
-      const hasUnread = Boolean(
-        capJam.unread || card?.unread || crewList.some((c) => c.unread),
-      );
-      const hasAttention = Boolean(capJam.unread || card?.needsYou || capAsksCount > 0);
+        !cap.paused &&
+        (capAsksCount > 0 || Boolean(card?.needsYou) || Boolean(card?.crewNeedsYou));
+      const hasUnread =
+        !cap.paused &&
+        Boolean(capJam.unread || card?.unread || crewList.some((c) => c.unread));
+      const hasAttention =
+        !cap.paused && Boolean(capAsksCount > 0 || card?.needsYou || capJam.unread);
+      const visual = resolveThreadVisualStatus({
+        status: capJam.status,
+        paused: cap.paused,
+        hasWorkingCrew: workingCrewCount > 0,
+        needsYou: capAsksCount > 0 || Boolean(card?.needsYou),
+        unread: Boolean(capJam.unread),
+      });
 
-      const avatarStatus: CaptainAvatarStatus = cap.paused
-        ? 'paused'
-        : capAsksCount > 0 || card?.needsYou
-          ? 'needs_you'
-          : isOwnWorking
-            ? 'working'
-            : 'idle';
-
-      const statusBucket: CaptainStatusBucket = hasLiveAsk
-        ? 'needs_you'
+      const statusRank = hasLiveAsk
+        ? 0
         : cap.paused
-          ? 'paused'
+          ? 4
           : isAnyWorking
-            ? 'working'
+            ? 1
             : hasUnread
-              ? 'unread'
-              : 'idle';
-      const statusRank = STATUS_BUCKET_META[statusBucket].rank;
+              ? 2
+              : 3;
 
       const rawWsPath = cap.defaultWorkspacePath || capJam.workspacePath;
       const boundRepoLabel = realRepoShortLabel(rawWsPath, cap.driveDir);
-      const workspaceKey = boundRepoLabel ? normalizeFsPath(rawWsPath) : '__drive__';
-      const workspaceLabel = boundRepoLabel || '独立 Drive 工作区';
-      const workspaceTooltip = boundRepoLabel ? rawWsPath : '独立 Captain Drive 工作区';
-
-      const parsedAccent = parseHexColor(cap.accentColor);
-      const accentResolved = parsedAccent
-        ? parsedAccent.hex
-        : (cap.accentColor ?? '').trim() || findAvatarPreset(cap.avatar).color;
 
       const summaryPreview = stripMarkdownForPreview(capJam.lastSummary || '', 72);
       const descPreview = stripMarkdownForPreview(cap.description || '', 72);
-      const subText = summaryPreview || descPreview || boundRepoLabel || '就绪 · 待命';
+      const subText =
+        summaryPreview || descPreview || boundRepoLabel || capJam.title || '';
 
       let latestActivityMs = Math.max(
         safeTimestampMs(capJam.updatedAt),
@@ -1438,20 +1189,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
         const cMs = safeTimestampMs(c.updatedAt);
         if (cMs > latestActivityMs) latestActivityMs = cMs;
       }
-
-      const crewSearchText = crewList
-        .map((c) => `${c.code} ${c.title || ''}`)
-        .join(' ');
-      const searchBlob = [
-        cap.alias,
-        cap.groupTag || '',
-        cap.description || '',
-        boundRepoLabel,
-        rawWsPath || '',
-        crewSearchText,
-      ]
-        .join(' ')
-        .toLowerCase();
 
       list.push({
         cap,
@@ -1466,42 +1203,15 @@ const SidebarInner: React.FC<SidebarProps> = ({
         hasLiveAsk,
         hasUnread,
         hasAttention,
-        avatarStatus,
-        statusBucket,
+        visual,
         statusRank,
-        accentResolved,
         boundRepoLabel,
-        workspaceKey,
-        workspaceLabel,
-        workspaceTooltip,
         subText,
         latestActivityMs,
-        searchBlob,
       });
     });
     return list;
   }, [activeCaptains, jamsById, cardsByJamId, activeCrewByCaptainId, liveAsksByCaptainId]);
-
-  const statusCounts = useMemo(() => {
-    let working = 0;
-    let needsYou = 0;
-    for (const m of captainModels) {
-      if (m.isAnyWorking) working += 1;
-      if (m.hasLiveAsk || m.hasUnread) needsYou += 1;
-    }
-    return { all: captainModels.length, working, needsYou };
-  }, [captainModels]);
-
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-
-  const filteredModels = useMemo(() => {
-    return captainModels.filter((m) => {
-      if (statusFilter === 'working' && !m.isAnyWorking) return false;
-      if (statusFilter === 'needs_you' && !m.hasLiveAsk && !m.hasUnread) return false;
-      if (normalizedQuery && !m.searchBlob.includes(normalizedQuery)) return false;
-      return true;
-    });
-  }, [captainModels, statusFilter, normalizedQuery]);
 
   const optimisticIndexMap = useMemo(() => {
     if (!optimisticOrderIds) return null;
@@ -1528,16 +1238,9 @@ const SidebarInner: React.FC<SidebarProps> = ({
   );
 
   const sortedModels = useMemo(() => {
-    const arr = [...filteredModels];
+    const arr = [...captainModels];
     const sortBy = resolvedPrefs.sortBy;
     arr.sort((a, b) => {
-      // Keep pinned captains prioritized at top in all views except when grouped by status
-      if (resolvedPrefs.groupBy !== 'status') {
-        const aPin = a.cap.pinned ? 0 : 1;
-        const bPin = b.cap.pinned ? 0 : 1;
-        if (aPin !== bPin) return aPin - bPin;
-      }
-
       if (sortBy === 'recent') {
         if (b.latestActivityMs !== a.latestActivityMs) {
           return b.latestActivityMs - a.latestActivityMs;
@@ -1567,147 +1270,44 @@ const SidebarInner: React.FC<SidebarProps> = ({
       return compareManual(a, b);
     });
     return arr;
-  }, [filteredModels, resolvedPrefs.sortBy, resolvedPrefs.groupBy, compareManual]);
-
-  const groupedSections = useMemo<CaptainGroupSection[]>(() => {
-    const groupBy = resolvedPrefs.groupBy;
-    if (groupBy === 'none') {
-      const pinnedItems = sortedModels.filter((m) => Boolean(m.cap.pinned));
-      const normalItems = sortedModels.filter((m) => !m.cap.pinned);
-      if (pinnedItems.length > 0 && normalItems.length > 0) {
-        return [
-          { key: '__pinned__', title: '置顶', items: pinnedItems, collapsible: false },
-          { key: '__normal__', title: '船长', items: normalItems, collapsible: false },
-        ];
-      }
-      return [{ key: '__all__', title: '', items: sortedModels, collapsible: false }];
-    }
-
-    if (groupBy === 'status') {
-      const byStatus = new Map<CaptainStatusBucket, CaptainViewModel[]>();
-      for (const m of sortedModels) {
-        const arr = byStatus.get(m.statusBucket) ?? [];
-        arr.push(m);
-        byStatus.set(m.statusBucket, arr);
-      }
-      const sections: CaptainGroupSection[] = [];
-      for (const bucket of STATUS_BUCKET_ORDER) {
-        const items = byStatus.get(bucket);
-        if (!items || items.length === 0) continue;
-        items.sort((a, b) => (a.cap.pinned ? 0 : 1) - (b.cap.pinned ? 0 : 1));
-        sections.push({
-          key: `status:${bucket}`,
-          title: STATUS_BUCKET_META[bucket].label,
-          items,
-          collapsible: true,
-        });
-      }
-      return sections;
-    }
-
-    // groupBy === 'workspace'
-    const byWs = new Map<string, { title: string; tooltip: string; items: CaptainViewModel[] }>();
-    for (const m of sortedModels) {
-      const existing = byWs.get(m.workspaceKey);
-      if (existing) {
-        existing.items.push(m);
-      } else {
-        byWs.set(m.workspaceKey, {
-          title: m.workspaceLabel,
-          tooltip: m.workspaceTooltip,
-          items: [m],
-        });
-      }
-    }
-    const entries = Array.from(byWs.entries());
-    entries.sort(([keyA, valA], [keyB, valB]) => {
-      if (keyA === '__drive__' && keyB !== '__drive__') return 1;
-      if (keyB === '__drive__' && keyA !== '__drive__') return -1;
-      return valA.title.localeCompare(valB.title, 'zh-Hans-CN', { sensitivity: 'base' });
-    });
-    return entries.map(([key, val]) => ({
-      key: `ws:${key}`,
-      title: val.title,
-      tooltip: val.tooltip,
-      items: val.items,
-      collapsible: true,
-    }));
-  }, [sortedModels, resolvedPrefs.groupBy]);
-
-  // Flat active order for manual reorder in rail (always ungrouped & pinned-first)
-  const railSortedModels = useMemo(() => {
-    const arr = [...captainModels];
-    arr.sort((a, b) => {
-      const aPin = a.cap.pinned ? 0 : 1;
-      const bPin = b.cap.pinned ? 0 : 1;
-      if (aPin !== bPin) return aPin - bPin;
-      if (resolvedPrefs.sortBy === 'recent') {
-        return b.latestActivityMs - a.latestActivityMs || compareManual(a, b);
-      }
-      if (resolvedPrefs.sortBy === 'status') {
-        return a.statusRank - b.statusRank || b.latestActivityMs - a.latestActivityMs || compareManual(a, b);
-      }
-      if (resolvedPrefs.sortBy === 'name') {
-        return (
-          a.cap.alias.localeCompare(b.cap.alias, 'zh-Hans-CN', {
-            sensitivity: 'base',
-            numeric: true,
-          }) || compareManual(a, b)
-        );
-      }
-      return compareManual(a, b);
-    });
-    return arr;
   }, [captainModels, resolvedPrefs.sortBy, compareManual]);
 
-  const canReorderFull =
-    resolvedPrefs.sortBy === 'manual' &&
-    resolvedPrefs.groupBy === 'none' &&
-    statusFilter === 'all' &&
-    !normalizedQuery;
-  const canReorderRail = resolvedPrefs.sortBy === 'manual';
+  const canReorderFull = resolvedPrefs.sortBy === 'manual';
 
   const collapsedCaptainSet = useMemo(
     () => new Set(resolvedPrefs.collapsedCaptainIds),
     [resolvedPrefs.collapsedCaptainIds],
   );
 
-  const selectedGridCaptainModel = useMemo(() => {
-    if (activeCaptainId) {
-      const activeMatch = captainModels.find((m) => m.cap.jamId === activeCaptainId);
-      if (activeMatch) return activeMatch;
-    }
-    return sortedModels[0] ?? captainModels[0] ?? null;
-  }, [activeCaptainId, captainModels, sortedModels]);
+  const { folderGroups, ungroupedModels, folderIdByCaptainId } = useMemo(() => {
+    const modelById = new Map(sortedModels.map((m) => [m.cap.jamId, m]));
+    const assigned = new Set<CaptainId>();
+    const mapByCap = new Map<CaptainId, string>();
+    const builtFolders: Array<{ folder: SidebarFolder; items: CaptainViewModel[] }> = [];
 
-  const hasUnfilteredSessions = useMemo(
-    () => jams.some((j) => j.role === 'session' && j.status !== 'archived' && !j.settledAt),
-    [jams],
-  );
+    for (const folder of folders) {
+      const items: CaptainViewModel[] = [];
+      for (const cid of folder.captainIds) {
+        if (assigned.has(cid)) continue;
+        const m = modelById.get(cid);
+        if (!m) continue;
+        assigned.add(cid);
+        mapByCap.set(cid, folder.id);
+        items.push(m);
+      }
+      builtFolders.push({ folder, items });
+    }
+
+    const ungrouped = sortedModels.filter((m) => !assigned.has(m.cap.jamId));
+    return { folderGroups: builtFolders, ungroupedModels: ungrouped, folderIdByCaptainId: mapByCap };
+  }, [sortedModels, folders]);
 
   const activeSessions = useMemo(
     () =>
       jams
-        .filter((j) => {
-          if (j.role !== 'session' || j.status === 'archived' || Boolean(j.settledAt)) {
-            return false;
-          }
-          if (statusFilter === 'working' && j.status !== 'working') return false;
-          if (
-            statusFilter === 'needs_you' &&
-            (liveAsksByJamId.get(j.id) ?? 0) === 0 &&
-            !j.unread
-          ) {
-            return false;
-          }
-          if (normalizedQuery) {
-            const txt = `${j.title || ''} ${j.code || ''}`.toLowerCase();
-            if (!txt.includes(normalizedQuery)) return false;
-          }
-          return true;
-        })
+        .filter((j) => j.role === 'session' && j.status !== 'archived' && !Boolean(j.settledAt))
         .sort((a, b) => safeTimestampMs(b.updatedAt) - safeTimestampMs(a.updatedAt)),
-    [jams, statusFilter, normalizedQuery, liveAsksByJamId],
+    [jams],
   );
 
   const settledItems = useMemo(
@@ -1740,18 +1340,27 @@ const SidebarInner: React.FC<SidebarProps> = ({
       captainId?: CaptainId,
     ) => {
       e.stopPropagation();
-      setDisplayMenuPos(null);
-      setRailHover(null);
-      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-      const menuWidth = 184;
+      setOptionsMenu(null);
+      setUserMenu(null);
+      menuTriggerRef.current = e.currentTarget as HTMLElement;
+      const rect = menuTriggerRef.current.getBoundingClientRect();
+      const menuWidth = 196;
       const menuHeight = kind === 'captain' ? 304 : kind === 'session' ? 172 : 176;
       const preferredLeft =
-        rect.right - menuWidth < 8 ? rect.right + 6 : rect.right - menuWidth;
+        e.type === 'contextmenu' && e.clientX > 0
+          ? e.clientX
+          : rect.right - menuWidth < 8
+            ? rect.right + 6
+            : rect.right - menuWidth;
+      const preferredTop =
+        e.type === 'contextmenu' && e.clientY > 0
+          ? e.clientY
+          : rect.bottom + 4;
       const left = Math.max(8, Math.min(preferredLeft, window.innerWidth - menuWidth - 8));
       const top =
-        rect.bottom + 4 + menuHeight > window.innerHeight
-          ? Math.max(8, rect.top - menuHeight - 4)
-          : rect.bottom + 4;
+        preferredTop + menuHeight > window.innerHeight
+          ? Math.max(8, (e.type === 'contextmenu' ? preferredTop : rect.top) - menuHeight - 4)
+          : preferredTop;
       setConfirmDeleteId(null);
       setMenuState((prev) =>
         prev?.jamId === jamId ? null : { kind, jamId, captainId, top, left },
@@ -1797,7 +1406,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
     (e: React.DragEvent, captainId: CaptainId) => {
       draggingCaptainRef.current = captainId;
       setDraggingCaptainId(captainId);
-      setRailHover(null);
       // Intentionally do NOT set 'text/plain' so CaptainWorkspace tab dropzone ignores captain drag
       e.dataTransfer.setData(CAPTAIN_DRAG_MIME, captainId);
       e.dataTransfer.effectAllowed = 'move';
@@ -1806,31 +1414,17 @@ const SidebarInner: React.FC<SidebarProps> = ({
   );
 
   const handleDragOverCaptain = useCallback(
-    (e: React.DragEvent, targetCaptainId: CaptainId, layout: 'vertical' | 'grid') => {
-      const canDropHere = isRail ? canReorderRail : canReorderFull;
-      if (!canDropHere) return;
+    (e: React.DragEvent, targetCaptainId: CaptainId) => {
+      if (!canReorderFull) return;
       const draggedId = draggingCaptainRef.current;
       if (!draggedId || draggedId === targetCaptainId) return;
       if (!e.dataTransfer.types.includes(CAPTAIN_DRAG_MIME) && !draggingCaptainRef.current) return;
-
-      const listForOrder = isRail ? railSortedModels : sortedModels;
-      const draggedItem = listForOrder.find((m) => m.cap.jamId === draggedId);
-      const targetItem = listForOrder.find((m) => m.cap.jamId === targetCaptainId);
-      if (!draggedItem || !targetItem) return;
-      if (Boolean(draggedItem.cap.pinned) !== Boolean(targetItem.cap.pinned)) return;
 
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
 
       const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-      const position: DropPosition =
-        layout === 'grid'
-          ? e.clientX < rect.left + rect.width / 2
-            ? 'before'
-            : 'after'
-          : e.clientY < rect.top + rect.height / 2
-            ? 'before'
-            : 'after';
+      const position: DropPosition = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
 
       setDropTarget((prev) =>
         prev && prev.captainId === targetCaptainId && prev.position === position
@@ -1838,7 +1432,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
           : { captainId: targetCaptainId, position },
       );
     },
-    [isRail, canReorderRail, canReorderFull, railSortedModels, sortedModels],
+    [canReorderFull],
   );
 
   const handleDragLeaveCaptain = useCallback((targetCaptainId: CaptainId) => {
@@ -1846,30 +1440,21 @@ const SidebarInner: React.FC<SidebarProps> = ({
   }, []);
 
   const handleDropCaptain = useCallback(
-    (e: React.DragEvent, targetCaptainId: CaptainId, layout: 'vertical' | 'grid') => {
-      const canDropHere = isRail ? canReorderRail : canReorderFull;
+    (e: React.DragEvent, targetCaptainId: CaptainId) => {
       const draggedId =
         e.dataTransfer.getData(CAPTAIN_DRAG_MIME) || draggingCaptainRef.current;
       setDropTarget(null);
       draggingCaptainRef.current = null;
       setDraggingCaptainId(null);
 
-      if (!canDropHere || !draggedId || draggedId === targetCaptainId) return;
+      if (!canReorderFull || !draggedId || draggedId === targetCaptainId) return;
       e.preventDefault();
 
       const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-      const position: DropPosition =
-        layout === 'grid'
-          ? e.clientX < rect.left + rect.width / 2
-            ? 'before'
-            : 'after'
-          : e.clientY < rect.top + rect.height / 2
-            ? 'before'
-            : 'after';
+      const position: DropPosition = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
 
-      const baseOrder = isRail ? railSortedModels : sortedModels;
-      const orderedIds = computeZoneReorderIds(
-        baseOrder,
+      const orderedIds = computeFlatReorderIds(
+        sortedModels,
         archivedCaptains,
         draggedId,
         targetCaptainId,
@@ -1879,15 +1464,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
         void persistReorderIds(orderedIds);
       }
     },
-    [
-      isRail,
-      canReorderRail,
-      canReorderFull,
-      railSortedModels,
-      sortedModels,
-      archivedCaptains,
-      persistReorderIds,
-    ],
+    [canReorderFull, sortedModels, archivedCaptains, persistReorderIds],
   );
 
   const handleDragEndCaptain = useCallback(() => {
@@ -1899,28 +1476,20 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const handleKeyDownCaptain = useCallback(
     (e: React.KeyboardEvent, captainId: CaptainId) => {
       if (!e.altKey) return;
-      const isPrev = e.key === 'ArrowUp' || (resolvedPrefs.mode === 'grid' && e.key === 'ArrowLeft');
-      const isNext =
-        e.key === 'ArrowDown' || (resolvedPrefs.mode === 'grid' && e.key === 'ArrowRight');
+      const isPrev = e.key === 'ArrowUp';
+      const isNext = e.key === 'ArrowDown';
       if (!isPrev && !isNext) return;
 
       e.preventDefault();
       e.stopPropagation();
 
-      const canReorderHere = isRail ? canReorderRail : canReorderFull;
-      if (!canReorderHere) {
-        showFeedback(
-          'info',
-          isRail
-            ? '请切换为「手动排序」后再调整船长顺序'
-            : '请切换为「手动排序」且关闭分组/筛选后再调整船长顺序',
-        );
+      if (!canReorderFull) {
+        showFeedback('info', '请切换为「手动排序」后再调整船长顺序');
         return;
       }
 
-      const baseOrder = isRail ? railSortedModels : sortedModels;
       const orderedIds = computeKeyboardReorderIds(
-        baseOrder,
+        sortedModels,
         archivedCaptains,
         captainId,
         isPrev ? -1 : 1,
@@ -1929,17 +1498,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
         void persistReorderIds(orderedIds);
       }
     },
-    [
-      resolvedPrefs.mode,
-      isRail,
-      canReorderRail,
-      canReorderFull,
-      railSortedModels,
-      sortedModels,
-      archivedCaptains,
-      persistReorderIds,
-      showFeedback,
-    ],
+    [canReorderFull, sortedModels, archivedCaptains, persistReorderIds, showFeedback],
   );
 
   const startRenameCaptain = useCallback((cap: CaptainMeta) => {
@@ -1984,7 +1543,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const commitRenameSession = async () => {
     if (!editingSessionId) return;
     const targetId = editingSessionId;
-    const trimmed = Array.from(editingSessionTitle.trim()).slice(0, 64).join('');
+    const trimmed = Array.from(editingSessionTitle.trim()).slice(0, SESSION_TITLE_MAX_LEN).join('');
     const existing = jamsById.get(targetId);
     setEditingSessionId(null);
     if (!trimmed || !existing || trimmed === existing.title) return;
@@ -1993,23 +1552,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
       showFeedback('info', `已重命名会话为「${trimmed}」`);
     } catch (err) {
       showFeedback('error', `重命名会话失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-
-  const handleTogglePinCaptain = async (cap: CaptainMeta) => {
-    setMenuState(null);
-    setBusyId(cap.jamId);
-    const nextPinned = !cap.pinned;
-    try {
-      await bridge.updateCaptain({ captainId: cap.jamId, pinned: nextPinned });
-      showFeedback('info', nextPinned ? `已置顶船长 ${cap.alias}` : `已取消置顶 ${cap.alias}`);
-    } catch (err) {
-      showFeedback(
-        'error',
-        `${nextPinned ? '置顶' : '取消置顶'}失败：${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      setBusyId(null);
     }
   };
 
@@ -2034,15 +1576,21 @@ const SidebarInner: React.FC<SidebarProps> = ({
     }
   };
 
-  const handleArchiveSession = async (session: Jam) => {
+  const handleArchiveSession = async (session: Jam, mode: 'archive' | 'settle' = 'archive') => {
     setMenuState(null);
     setConfirmDeleteId(null);
     setBusyId(session.id);
     try {
       await bridge.archiveSession(session.id);
-      showFeedback('info', `已归档会话 ${session.title || session.code}`);
+      showFeedback(
+        'info',
+        `${mode === 'settle' ? '已落定' : '已归档'}会话 ${session.title || session.code}`,
+      );
     } catch (err) {
-      showFeedback('error', `归档会话失败：${err instanceof Error ? err.message : String(err)}`);
+      showFeedback(
+        'error',
+        `${mode === 'settle' ? '落定' : '归档'}会话失败：${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       setBusyId(null);
     }
@@ -2152,86 +1700,155 @@ const SidebarInner: React.FC<SidebarProps> = ({
     }
   };
 
-  // Rail hover floating card helpers
-  const cancelRailHoverClose = useCallback(() => {
-    if (railHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(railHoverCloseTimerRef.current);
-      railHoverCloseTimerRef.current = null;
-    }
-  }, []);
-
-  const scheduleRailHoverClose = useCallback(() => {
-    cancelRailHoverClose();
-    railHoverCloseTimerRef.current = window.setTimeout(() => {
-      setRailHover(null);
-      railHoverCloseTimerRef.current = null;
-    }, 140);
-  }, [cancelRailHoverClose]);
-
-  const openRailHoverFor = useCallback(
-    (el: HTMLElement, captainId: CaptainId) => {
-      cancelRailHoverClose();
-      const rect = el.getBoundingClientRect();
-      const cardHeightEstimate = 260;
-      const top = Math.max(
-        10,
-        Math.min(rect.top, window.innerHeight - cardHeightEstimate - 12),
-      );
-      const left = Math.min(rect.right + 8, window.innerWidth - 260);
-      setRailHover({ captainId, top, left });
-    },
-    [cancelRailHoverClose],
-  );
-
-  const railHoverModel = useMemo(
-    () =>
-      railHover ? railSortedModels.find((m) => m.cap.jamId === railHover.captainId) ?? null : null,
-    [railHover, railSortedModels],
-  );
-
   const menuCaptain =
     menuState?.captainId ? captainsById.get(menuState.captainId) ?? null : null;
   const menuCrew = menuState?.kind === 'crew' ? jamsById.get(menuState.jamId) ?? null : null;
   const menuSession =
     menuState?.kind === 'session' ? jamsById.get(menuState.jamId) ?? null : null;
 
-  const isFiltering = statusFilter !== 'all' || normalizedQuery.length > 0;
-  const hasCustomDisplay =
-    isFiltering || resolvedPrefs.sortBy !== 'manual' || resolvedPrefs.groupBy !== 'none';
+  const isCompactList = resolvedPrefs.density === 'compact';
 
-  const handleToggleDisplayMenu = useCallback(
+  const handleToggleOptionsMenu = useCallback(
+    (anchor: 'captains' | 'sessions', e: React.MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      setMenuState(null);
+      setConfirmDeleteId(null);
+      setUserMenu(null);
+      if (optionsMenu?.anchor === anchor) {
+        setOptionsMenu(null);
+        return;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      const popWidth = 240;
+      const popMaxHeight = 260;
+      const left = Math.max(8, Math.min(rect.right - popWidth, window.innerWidth - popWidth - 8));
+      const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - popMaxHeight));
+      setOptionsMenu({ anchor, top, left, submenu: 'root' });
+    },
+    [optionsMenu?.anchor],
+  );
+
+  const handleToggleUserMenu = useCallback(
     (e: React.MouseEvent<HTMLButtonElement>) => {
       e.stopPropagation();
       setMenuState(null);
       setConfirmDeleteId(null);
-      if (displayMenuPos) {
-        setDisplayMenuPos(null);
+      setOptionsMenu(null);
+      if (userMenu) {
+        setUserMenu(null);
         return;
       }
       const rect = e.currentTarget.getBoundingClientRect();
-      const popWidth = 228;
-      const popMaxHeight = 320;
-      const left = Math.max(8, Math.min(rect.right - popWidth, window.innerWidth - popWidth - 8));
-      const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - popMaxHeight));
-      setDisplayMenuPos({ top, left });
+      const popWidth = 224;
+      const estHeight = 292;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popWidth - 8));
+      const top = Math.max(8, rect.top - estHeight - 8);
+      setUserMenu({ top, left, submenu: 'root' });
     },
-    [displayMenuPos],
+    [userMenu],
   );
 
-  // Shared context menu renderer (used across list, grid, and rail views)
+  const handleCreateFolderCommit = () => {
+    const clean = creatingFolderName?.trim() ?? '';
+    setCreatingFolderName(null);
+    if (!clean) return;
+    const newFolder: SidebarFolder = {
+      id: `folder-${Date.now().toString(36)}`,
+      name: clean,
+      captainIds: [],
+      collapsed: false,
+    };
+    updateFolders((prev) => [newFolder, ...prev]);
+  };
+
+  const handleCommitRenameFolder = () => {
+    if (!editingFolderId) return;
+    const clean = editingFolderName.trim();
+    const targetId = editingFolderId;
+    setEditingFolderId(null);
+    if (!clean) return;
+    updateFolders((prev) =>
+      prev.map((f) => (f.id === targetId ? { ...f, name: clean } : f)),
+    );
+  };
+
+  const handleAssignCaptainFolder = (captainId: CaptainId, targetFolderId: string | null) => {
+    setMenuState(null);
+    updateFolders((prev) =>
+      prev.map((f) => {
+        const filtered = f.captainIds.filter((id) => id !== captainId);
+        if (targetFolderId && f.id === targetFolderId) {
+          return { ...f, captainIds: [...filtered, captainId], collapsed: false };
+        }
+        return { ...f, captainIds: filtered };
+      }),
+    );
+  };
+
+  const handleLogoutAcp = async () => {
+    setUserMenu(null);
+    try {
+      await bridge.logoutAcp();
+      showFeedback('info', '已退出当前 ACP 登录会话');
+    } catch (err) {
+      showFeedback('error', `退出登录失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSidebarNavAction = (nav: SidebarNavKey) => {
+    if (nav === 'sessions') {
+      if (onSelectSidebarNav) {
+        onSelectSidebarNav('sessions');
+      } else if (onGoHome) {
+        onGoHome();
+      } else {
+        onCreateSession();
+      }
+      return;
+    }
+    if (nav === 'issues') {
+      if (onSelectSidebarNav) {
+        onSelectSidebarNav('issues');
+      } else {
+        onSelectNeedsYou();
+      }
+      return;
+    }
+    if (onSelectSidebarNav) {
+      onSelectSidebarNav(nav);
+      return;
+    }
+    const labels: Record<Exclude<SidebarNavKey, 'sessions' | 'issues'>, string> = {
+      prs: '拉取请求',
+      automations: '自动化',
+      explore: '探索',
+      drive: '云盘',
+    };
+    showFeedback('info', `${labels[nav]}面板即将打开`);
+  };
+
   const renderContextMenu = () => {
-    if (!menuState) return null;
-    return (
+    if (!menuState || typeof document === 'undefined') return null;
+    const assignedFolderId = menuCaptain ? folderIdByCaptainId.get(menuCaptain.jamId) : undefined;
+    return createPortal(
       <div
         ref={menuRef}
-        className="popover-menu"
+        role="menu"
+        aria-label={
+          menuState.kind === 'captain'
+            ? '船长操作菜单'
+            : menuState.kind === 'crew'
+              ? '船员操作菜单'
+              : '会话操作菜单'
+        }
+        className="popover-menu sidebar-context-menu"
         style={{
           position: 'fixed',
           top: menuState.top,
           left: menuState.left,
           right: 'auto',
-          minWidth: 180,
-          zIndex: 95,
+          minWidth: 196,
+          zIndex: 'var(--z-popover)',
         }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -2239,6 +1856,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
           <>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => {
                 setMenuState(null);
@@ -2249,64 +1867,94 @@ const SidebarInner: React.FC<SidebarProps> = ({
                 }
               }}
             >
-              <IconEdit size={13} />
+              <IconEdit size={14} />
               <span>编辑资料与头像</span>
             </button>
             <button
               type="button"
-              className="popover-menu-item"
-              onClick={() => void handleTogglePinCaptain(menuCaptain)}
-            >
-              <IconPin size={13} />
-              <span>{menuCaptain.pinned ? '取消置顶' : '置顶船长'}</span>
-            </button>
-            <button
-              type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => startRenameCaptain(menuCaptain)}
             >
-              <IconEdit size={13} />
+              <IconEdit size={14} />
               <span>快速重命名</span>
             </button>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => {
                 setMenuState(null);
                 onOpenDispatchCrew(menuCaptain.jamId);
               }}
             >
-              <IconPlus size={13} />
+              <IconPlus size={14} />
               <span>手动派发船员</span>
             </button>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => void handleResetContext(menuCaptain.jamId)}
             >
-              <IconRefresh size={13} />
+              <IconRefresh size={14} />
               <span>清空对话上下文</span>
             </button>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => void handleTogglePause(menuCaptain)}
             >
-              {menuCaptain.paused ? <IconPlay size={13} /> : <IconPause size={13} />}
+              {menuCaptain.paused ? <IconPlay size={14} /> : <IconPause size={14} />}
               <span>{menuCaptain.paused ? '恢复船长' : '暂停船长'}</span>
             </button>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => void handleToggleArchiveCaptain(menuCaptain)}
             >
-              <IconArchive size={13} />
+              <IconArchive size={14} />
               <span>{menuCaptain.archived ? '取消归档' : '归档船长'}</span>
             </button>
+            {folders.length > 0 && (
+              <>
+                <div role="separator" className="popover-divider" />
+                {assignedFolderId && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-menu-item"
+                    onClick={() => handleAssignCaptainFolder(menuCaptain.jamId, null)}
+                  >
+                    <IconFolder size={14} />
+                    <span>移出当前文件夹</span>
+                  </button>
+                )}
+                {folders
+                  .filter((f) => f.id !== assignedFolderId)
+                  .slice(0, 4)
+                  .map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      role="menuitem"
+                      className="popover-menu-item"
+                      onClick={() => handleAssignCaptainFolder(menuCaptain.jamId, f.id)}
+                    >
+                      <IconFolder size={14} />
+                      <OverflowFadeText>移入「{f.name}」</OverflowFadeText>
+                    </button>
+                  ))}
+              </>
+            )}
+            <div role="separator" className="popover-divider" />
             {confirmDeleteId === menuCaptain.jamId ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '4px 6px' }}>
                 <button
                   type="button"
+                  role="menuitem"
                   className="btn sm danger"
                   style={{ flex: 1, height: 26 }}
                   onClick={() => void handleDeleteCaptain(menuCaptain.jamId)}
@@ -2315,6 +1963,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="btn sm"
                   style={{ height: 26 }}
                   onClick={() => setConfirmDeleteId(null)}
@@ -2325,10 +1974,11 @@ const SidebarInner: React.FC<SidebarProps> = ({
             ) : (
               <button
                 type="button"
+                role="menuitem"
                 className="popover-menu-item danger"
                 onClick={() => setConfirmDeleteId(menuCaptain.jamId)}
               >
-                <IconTrash size={13} />
+                <IconTrash size={14} />
                 <span>删除船长</span>
               </button>
             )}
@@ -2339,6 +1989,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
           <>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => {
                 const capId = menuState.captainId;
@@ -2346,12 +1997,13 @@ const SidebarInner: React.FC<SidebarProps> = ({
                 if (capId) onSelectCrew(capId, menuCrew.id, false);
               }}
             >
-              <IconBranch size={13} />
+              <IconBranch size={14} />
               <span>围观船员对话</span>
             </button>
             {menuCrew.worktreeId && (
               <button
                 type="button"
+                role="menuitem"
                 className="popover-menu-item"
                 onClick={() => {
                   const capId = menuState.captainId;
@@ -2359,13 +2011,14 @@ const SidebarInner: React.FC<SidebarProps> = ({
                   if (capId) onSelectCrew(capId, menuCrew.id, true);
                 }}
               >
-                <IconBranch size={13} />
+                <IconBranch size={14} />
                 <span>查看代码变更</span>
               </button>
             )}
             {menuCrew.taskId && onSelectTask && (
               <button
                 type="button"
+                role="menuitem"
                 className="popover-menu-item"
                 onClick={() => {
                   const capId = menuState.captainId;
@@ -2374,25 +2027,28 @@ const SidebarInner: React.FC<SidebarProps> = ({
                   if (capId && tId) onSelectTask(capId, tId);
                 }}
               >
-                <IconCheck size={13} />
+                <IconCheck size={14} />
                 <span>查看关联任务</span>
               </button>
             )}
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => {
                 setMenuState(null);
                 onRequestArchiveCrew(menuCrew);
               }}
             >
-              <IconArchive size={13} />
+              <IconArchive size={14} />
               <span>归档船员</span>
             </button>
+            <div role="separator" className="popover-divider" />
             {confirmDeleteId === menuCrew.id ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '4px 6px' }}>
                 <button
                   type="button"
+                  role="menuitem"
                   className="btn sm danger"
                   style={{ flex: 1, height: 26 }}
                   onClick={() => void handleDeleteCrew(menuCrew.id)}
@@ -2401,6 +2057,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="btn sm"
                   style={{ height: 26 }}
                   onClick={() => setConfirmDeleteId(null)}
@@ -2411,10 +2068,11 @@ const SidebarInner: React.FC<SidebarProps> = ({
             ) : (
               <button
                 type="button"
+                role="menuitem"
                 className="popover-menu-item danger"
                 onClick={() => setConfirmDeleteId(menuCrew.id)}
               >
-                <IconTrash size={13} />
+                <IconTrash size={14} />
                 <span>删除船员</span>
               </button>
             )}
@@ -2425,35 +2083,40 @@ const SidebarInner: React.FC<SidebarProps> = ({
           <>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => {
                 setMenuState(null);
                 onPromoteSession(menuSession);
               }}
             >
-              <IconHelm size={13} />
+              <IconHelm size={14} />
               <span>升级为船长</span>
             </button>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
               onClick={() => startRenameSession(menuSession)}
             >
-              <IconEdit size={13} />
+              <IconEdit size={14} />
               <span>重命名</span>
             </button>
             <button
               type="button"
+              role="menuitem"
               className="popover-menu-item"
-              onClick={() => void handleArchiveSession(menuSession)}
+              onClick={() => void handleArchiveSession(menuSession, 'archive')}
             >
-              <IconArchive size={13} />
+              <IconArchive size={14} />
               <span>归档</span>
             </button>
+            <div role="separator" className="popover-divider" />
             {confirmDeleteId === menuSession.id ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '4px 6px' }}>
                 <button
                   type="button"
+                  role="menuitem"
                   className="btn sm danger"
                   style={{ flex: 1, height: 26 }}
                   onClick={() => void handleDeleteSession(menuSession.id)}
@@ -2462,6 +2125,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="btn sm"
                   style={{ height: 26 }}
                   onClick={() => setConfirmDeleteId(null)}
@@ -2472,380 +2136,78 @@ const SidebarInner: React.FC<SidebarProps> = ({
             ) : (
               <button
                 type="button"
+                role="menuitem"
                 className="popover-menu-item danger"
                 onClick={() => setConfirmDeleteId(menuSession.id)}
               >
-                <IconTrash size={13} />
+                <IconTrash size={14} />
                 <span>删除</span>
               </button>
             )}
           </>
         )}
-      </div>
+      </div>,
+      document.body,
     );
   };
 
   // -------------------------------------------------------------------------
-  // Render Mode: Minimal 60px Icon Rail
+  // Render Helpers (Flat Capy List + User Folders)
   // -------------------------------------------------------------------------
 
-  if (isRail) {
-    let lastPinnedState: boolean | null = null;
+  const renderCaptainModelRow = (model: CaptainViewModel) => {
+    const capId = model.cap.jamId;
+    const isCaptainViewMode = viewMode === 'captain';
+    const isSelected = isCaptainViewMode && activeJamId === capId;
+    const isThisCaptainActive = isCaptainViewMode && activeCaptainId === capId;
+    const selectedCrewId = isThisCaptainActive ? activeJamId : null;
+    const splitCrewIdForCap = isThisCaptainActive ? (splitCrewJamId ?? null) : null;
+    const openCrewMenuId =
+      menuState?.kind === 'crew' && menuState.captainId === capId ? menuState.jamId : null;
+    const busyCrewId =
+      busyId && model.crewList.some((c) => c.id === busyId) ? busyId : null;
+
     return (
-      <aside
-        className="sidebar capy-sidebar is-rail"
-        style={{ width: 60, minWidth: 60, maxWidth: 60 }}
-        aria-label="舰队极简图标轨"
-      >
-        <div className="sidebar-rail-scroll">
-          {railSortedModels.map((model) => {
-            const { cap, capAsksCount, hasUnread, avatarStatus, isAnyWorking } = model;
-            const isSelected = viewMode === 'captain' && activeJamId === cap.jamId;
-            const isSecondarySelected =
-              viewMode === 'captain' && activeCaptainId === cap.jamId && !isSelected;
-            const showPinnedDivider =
-              lastPinnedState === true && !cap.pinned;
-            lastPinnedState = Boolean(cap.pinned);
-
-            return (
-              <React.Fragment key={cap.jamId}>
-                {showPinnedDivider && <div className="sidebar-rail-divider" aria-hidden="true" />}
-                <div
-                  className={`sidebar-rail-item sidebar-reorder-item ${draggingCaptainId === cap.jamId ? 'is-dragging' : ''} ${dropTarget?.captainId === cap.jamId ? `drop-${dropTarget.position}` : ''}`}
-                >
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    draggable={canReorderRail}
-                    onDragStart={(e) => {
-                      if (!canReorderRail) return;
-                      handleDragStartCaptain(e, cap.jamId);
-                    }}
-                    onDragOver={(e) => handleDragOverCaptain(e, cap.jamId, 'vertical')}
-                    onDragLeave={() => handleDragLeaveCaptain(cap.jamId)}
-                    onDrop={(e) => handleDropCaptain(e, cap.jamId, 'vertical')}
-                    onDragEnd={handleDragEndCaptain}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectCaptain(cap.jamId);
-                        return;
-                      }
-                      handleKeyDownCaptain(e, cap.jamId);
-                    }}
-                    onMouseEnter={(e) => openRailHoverFor(e.currentTarget, cap.jamId)}
-                    onMouseLeave={scheduleRailHoverClose}
-                    onClick={() => {
-                      setRailHover(null);
-                      onSelectCaptain(cap.jamId);
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setRailHover(null);
-                      openMenu(e, 'captain', cap.jamId, cap.jamId);
-                    }}
-                    className={`sidebar-rail-avatar-btn ${isSelected || isSecondarySelected ? 'selected' : ''}`}
-                    aria-label={cap.alias}
-                  >
-                    <CaptainAvatar
-                      avatar={cap.avatar}
-                      name={cap.alias}
-                      size={36}
-                      accentColor={cap.accentColor}
-                      status={avatarStatus}
-                    />
-                    {cap.pinned && (
-                      <span className="sidebar-rail-pin-dot" title="已置顶">
-                        <IconPin size={7.5} />
-                      </span>
-                    )}
-                    {capAsksCount > 0 ? (
-                      <span className="sidebar-rail-ask-badge" title={`${capAsksCount} 条待审批`}>
-                        {capAsksCount > 99 ? '99+' : capAsksCount}
-                      </span>
-                    ) : !cap.paused && model.isAnyWorking && !model.isOwnWorking ? (
-                      <span
-                        className="sidebar-rail-working-dot"
-                        title={`${model.workingCrewCount} 名船员运行中`}
-                      />
-                    ) : !cap.paused && hasUnread ? (
-                      <span className="sidebar-rail-unread-dot" title="有未读消息" />
-                    ) : null}
-                  </div>
-                </div>
-              </React.Fragment>
-            );
-          })}
-
-          {railSortedModels.length === 0 && (
-            <button
-              type="button"
-              className="sidebar-rail-dock-btn"
-              title="新建船长"
-              onClick={onNewCaptain}
-            >
-              <IconPlus size={16} />
-            </button>
-          )}
-        </div>
-
-        <footer className="sidebar-rail-dock" aria-label="图标轨快捷操作">
-          <button
-            type="button"
-            className="sidebar-rail-dock-btn"
-            title={`新建船长 (${formatShortcut('N')})`}
-            aria-label="新建船长"
-            onClick={onNewCaptain}
-          >
-            <IconPlus size={15} />
-          </button>
-
-          <button
-            type="button"
-            className={`sidebar-rail-dock-btn ${viewMode === 'needs_you' ? 'active' : ''}`}
-            title={liveAsks.length > 0 ? `待你审批 (${liveAsks.length})` : '待你审批'}
-            aria-label="待你审批"
-            onClick={onSelectNeedsYou}
-          >
-            <IconInbox size={15} />
-            {liveAsks.length > 0 && (
-              <span className="capy-dock-badge">
-                {liveAsks.length > 99 ? '99+' : liveAsks.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="sidebar-rail-dock-btn"
-            title="展开侧栏"
-            aria-label="展开侧栏"
-            onClick={handleExpandFromRail}
-          >
-            <IconSidebar size={15} />
-          </button>
-
-          <button
-            type="button"
-            className={`sidebar-rail-dock-btn ${viewMode === 'settings' ? 'active' : ''}`}
-            title={`设置 (${formatShortcut(',')})`}
-            aria-label="打开设置"
-            onClick={onOpenSettings}
-          >
-            <IconSettings size={15} />
-          </button>
-        </footer>
-
-        {railHover && railHoverModel && (
-          <div
-            className="sidebar-rail-hover-card"
-            style={{ top: railHover.top, left: railHover.left }}
-            onMouseEnter={cancelRailHoverClose}
-            onMouseLeave={scheduleRailHoverClose}
-          >
-            <div
-              className="sidebar-rail-hover-head"
-              onClick={() => {
-                setRailHover(null);
-                onSelectCaptain(railHoverModel.cap.jamId);
-              }}
-            >
-              <CaptainAvatar
-                avatar={railHoverModel.cap.avatar}
-                name={railHoverModel.cap.alias}
-                size={28}
-                accentColor={railHoverModel.cap.accentColor}
-                status={railHoverModel.avatarStatus}
-              />
-              <div className="sidebar-rail-hover-title-col">
-                <div className="sidebar-rail-hover-title-row">
-                  <span className="sidebar-rail-hover-name">{railHoverModel.cap.alias}</span>
-                  {railHoverModel.cap.pinned && (
-                    <span className="sidebar-cap-pin-icon" title="已置顶">
-                      <IconPin size={10} />
-                    </span>
-                  )}
-                </div>
-                <span
-                  className="sidebar-rail-hover-ws"
-                  title={railHoverModel.workspaceTooltip}
-                >
-                  <IconFolder size={10.5} />
-                  <span>{railHoverModel.workspaceLabel}</span>
-                </span>
-              </div>
-              {onEditCaptain && (
-                <button
-                  type="button"
-                  className="capy-sidebar-icon-btn"
-                  title="编辑资料与头像"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const cap = railHoverModel.cap;
-                    setRailHover(null);
-                    onEditCaptain(cap);
-                  }}
-                >
-                  <IconEdit size={12} />
-                </button>
-              )}
-              <button
-                type="button"
-                className="capy-sidebar-icon-btn"
-                title="操作菜单"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openMenu(
-                    e,
-                    'captain',
-                    railHoverModel.cap.jamId,
-                    railHoverModel.cap.jamId,
-                  );
-                }}
-              >
-                <IconMoreH size={13} />
-              </button>
-            </div>
-
-            <div className="sidebar-rail-hover-status">
-              <span
-                className={`badge ${
-                  railHoverModel.hasLiveAsk
-                    ? 'danger'
-                    : railHoverModel.isAnyWorking
-                      ? 'primary'
-                      : railHoverModel.cap.paused
-                        ? 'warning'
-                        : ''
-                }`}
-              >
-                {STATUS_BUCKET_META[railHoverModel.statusBucket].badgeText}
-              </span>
-              {railHoverModel.isOwnWorking ? (
-                <LiveTimer
-                  startedAt={
-                    railHoverModel.capJam.activeRunStartedAt ||
-                    railHoverModel.capJam.updatedAt
-                  }
-                />
-              ) : (
-                <span className="sidebar-rail-hover-summary" title={railHoverModel.subText}>
-                  {railHoverModel.subText}
-                </span>
-              )}
-            </div>
-
-            <div className="sidebar-rail-hover-crew-section">
-              <div className="sidebar-rail-hover-crew-head">
-                <span>活跃船员 ({railHoverModel.crewList.length})</span>
-                <button
-                  type="button"
-                  className="capy-sidebar-icon-btn"
-                  style={{ width: 20, height: 20 }}
-                  title="派发船员"
-                  onClick={() => {
-                    setRailHover(null);
-                    onOpenDispatchCrew(railHoverModel.cap.jamId);
-                  }}
-                >
-                  <IconPlus size={11.5} />
-                </button>
-              </div>
-              {railHoverModel.crewList.length === 0 ? (
-                <div style={{ fontSize: 11, color: 'var(--fg-tertiary)', padding: '2px 2px' }}>
-                  暂无活跃船员
-                </div>
-              ) : (
-                <div className="sidebar-rail-hover-crew-list">
-                  {railHoverModel.crewList.map((crew) => {
-                    const crewWorking = crew.status === 'working';
-                    const crewAsks = liveAsksByJamId.get(crew.id) ?? 0;
-                    return (
-                      <button
-                        key={crew.id}
-                        type="button"
-                        draggable
-                        onDragStart={(e) => {
-                          const payload = JSON.stringify({
-                            captainId: railHoverModel.cap.jamId,
-                            jamId: crew.id,
-                          });
-                          e.dataTransfer.setData('application/x-agy-sidebar-crew', payload);
-                          e.dataTransfer.setData(
-                            'text/plain',
-                            `agy-crew:${railHoverModel.cap.jamId}:${crew.id}`,
-                          );
-                          e.dataTransfer.effectAllowed = 'copyMove';
-                        }}
-                        className="sidebar-rail-hover-crew-btn"
-                        onClick={() => {
-                          setRailHover(null);
-                          onSelectCrew(railHoverModel.cap.jamId, crew.id, false);
-                        }}
-                      >
-                        <span className="sidebar-rail-hover-crew-title">
-                          {crew.title || crew.code}
-                        </span>
-                        {crewWorking ? (
-                          <DotMatrix3x3 small />
-                        ) : crewAsks > 0 ? (
-                          <span className="capy-row-alert-dot" />
-                        ) : crew.unread ? (
-                          <span className="unread-blue-dot" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {renderContextMenu()}
-      </aside>
-    );
-  }
-
-  // -------------------------------------------------------------------------
-  // Render Mode: List / Icon Grid
-  // -------------------------------------------------------------------------
-
-  const isGridMode = resolvedPrefs.mode === 'grid';
-  const isCompactList = !isGridMode && resolvedPrefs.density === 'compact';
-
-  const renderCaptainSectionHeader = (sec: CaptainGroupSection) => {
-    if (!sec.title) return null;
-    if (!sec.collapsible) {
-      return (
-        <div className="sidebar-pin-divider">
-          <span>{sec.title}</span>
-          <span className="sidebar-group-count">{sec.items.length}</span>
-        </div>
-      );
-    }
-    const isCollapsed = Boolean(collapsedGroups[sec.key]);
-    return (
-      <button
-        type="button"
-        className="sidebar-group-header"
-        aria-expanded={!isCollapsed}
-        title={sec.tooltip || sec.title}
-        onClick={() =>
-          setCollapsedGroups((prev) => ({
-            ...prev,
-            [sec.key]: !prev[sec.key],
-          }))
-        }
-      >
-        <span className="sidebar-group-header-left">
-          {isCollapsed ? <IconChevRight size={10.5} /> : <IconChevDown size={10.5} />}
-          <span className="sidebar-group-title">{sec.title}</span>
-        </span>
-        <span className="sidebar-group-count">{sec.items.length}</span>
-      </button>
+      <SidebarCaptainRow
+        key={capId}
+        model={model}
+        density={resolvedPrefs.density}
+        isSelected={isSelected}
+        isEditing={editingCaptainId === capId}
+        editingTitle={editingCaptainId === capId ? editingTitle : ''}
+        isMenuOpen={menuState?.jamId === capId}
+        isCrewCollapsed={collapsedCaptainSet.has(capId)}
+        isCrewListExpanded={Boolean(expandedCrewCaps[capId])}
+        selectedCrewId={selectedCrewId}
+        splitCrewId={splitCrewIdForCap}
+        openCrewMenuId={openCrewMenuId}
+        busyCrewId={busyCrewId}
+        liveAsksByJamId={liveAsksByJamId}
+        canReorder={canReorderFull}
+        isDragging={draggingCaptainId === capId}
+        dropIndicator={dropTarget?.captainId === capId ? dropTarget.position : null}
+        onSelectCaptain={onSelectCaptain}
+        onToggleCollapseCaptain={handleToggleCollapseCaptain}
+        onToggleExpandCrewMore={handleToggleExpandCrewMore}
+        onOpenCaptainMenu={openMenu}
+        onOpenCrewMenu={openMenu}
+        onRequestArchiveCrew={onRequestArchiveCrew}
+        onStartRename={startRenameCaptain}
+        onEditingTitleChange={setEditingTitle}
+        onCommitRename={handleCommitRenameCaptain}
+        onCancelRename={cancelRenameCaptain}
+        onSelectCrew={onSelectCrew}
+        onDragStartCaptain={handleDragStartCaptain}
+        onDragOverCaptain={handleDragOverCaptain}
+        onDragLeaveCaptain={handleDragLeaveCaptain}
+        onDropCaptain={handleDropCaptain}
+        onDragEndCaptain={handleDragEndCaptain}
+        onKeyDownCaptain={handleKeyDownCaptain}
+      />
     );
   };
+
+  const localHostLabel = bridge.getState()?.remoteStatus?.hostName?.trim() || 'Local';
 
   const renderSessionsAndArchived = () => (
     <>
@@ -2854,31 +2216,55 @@ const SidebarInner: React.FC<SidebarProps> = ({
         style={{ marginTop: 12 }}
       >
         <span>会话</span>
-        <button
-          type="button"
-          className="capy-sidebar-icon-btn"
-          title={`新建独立会话 (${isMacOS() ? '⌘⇧N' : 'Ctrl+Shift+N'})`}
-          aria-label="新建独立会话"
-          onClick={onCreateSession}
-        >
-          <IconPlus size={14} />
-        </button>
+        <div className="capy-sidebar-section-actions">
+          <button
+            type="button"
+            className="capy-sidebar-icon-btn"
+            title={`新建独立会话 (${formatShortcutCombo('O', { ctrlOrMeta: true, shift: true })})`}
+            aria-label="新建独立会话"
+            onClick={onCreateSession}
+          >
+            <IconPlus size={14} />
+          </button>
+          <button
+            ref={sessionsOptionsBtnRef}
+            type="button"
+            className={`capy-sidebar-icon-btn ${optionsMenu?.anchor === 'sessions' ? 'active' : ''}`}
+            aria-haspopup="menu"
+            aria-expanded={optionsMenu?.anchor === 'sessions'}
+            title="会话选项"
+            aria-label="会话选项"
+            onClick={(e) => handleToggleOptionsMenu('sessions', e)}
+          >
+            <IconMoreH size={14} />
+          </button>
+        </div>
       </div>
 
-      {activeSessions.length === 0 ? (
-        isFiltering && hasUnfilteredSessions ? (
-          <div className="sidebar-empty-hint">无匹配会话</div>
-        ) : null
-      ) : (
+      {activeSessions.length > 0 && (
         <div className="capy-session-list">
           {activeSessions.map((session) => {
-            const sessionWorking = session.status === 'working';
             const sessionSelected =
               viewMode === 'session' &&
               (activeSessionId === session.id || activeJamId === session.id);
             const sessionAsks = liveAsksByJamId.get(session.id) ?? 0;
+            const sessionVisual = resolveThreadVisualStatus({
+              status: session.status,
+              needsYou: sessionAsks > 0 || session.finalState === 'pending_user',
+              unread: Boolean(session.unread),
+            });
             const sessionMenuOpen = menuState?.jamId === session.id;
             const isEditingSession = editingSessionId === session.id;
+            const sessionWorkspaceName = session.workspacePath?.trim()
+              ? pathBasename(session.workspacePath)
+              : '';
+            const wsDisplayName = sessionWorkspaceName || 'Home';
+            const monogram = resolveWorkspaceMonogram(wsDisplayName);
+            const isRemote = session.executionTarget === 'remote_ssh';
+            const sessionStatusNode = renderMutuallyExclusiveStatus({
+              asksCount: sessionAsks,
+              visual: sessionVisual,
+            });
 
             return (
               <div
@@ -2891,69 +2277,96 @@ const SidebarInner: React.FC<SidebarProps> = ({
                   e.dataTransfer.setData('text/plain', `agy-session:${session.id}`);
                   e.dataTransfer.effectAllowed = 'copyMove';
                 }}
-                className={`capy-session-row ${sessionSelected ? 'selected' : ''} ${sessionMenuOpen ? 'menu-open' : ''}`}
+                className={`capy-session-row has-workspace ${sessionSelected ? 'selected' : ''} ${sessionMenuOpen ? 'menu-open' : ''}`}
                 onClick={() => onSelectSession(session.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   openMenu(e, 'session', session.id);
                 }}
-                title={`${session.title || session.code || '新会话'}（可拖至顶部固定为标签）`}
+                title={`${session.title || session.code || '新会话'} · ${session.workspacePath?.trim() || 'Home'}`}
               >
-                <span className="capy-session-icon" aria-hidden="true">
-                  <IconThread size={13} />
-                </span>
+                <div className="capy-session-main-line">
+                  {isEditingSession ? (
+                    <InlineRenameInput
+                      value={editingSessionTitle}
+                      maxLength={SESSION_TITLE_MAX_LEN}
+                      onChange={setEditingSessionTitle}
+                      onCommit={() => void commitRenameSession()}
+                      onCancel={() => setEditingSessionId(null)}
+                    />
+                  ) : (
+                    <OverflowFadeText
+                      className={`capy-session-title capy-crew-title ${sessionVisual.emphasizeTitle ? 'is-unread' : ''}`}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        startRenameSession(session);
+                      }}
+                    >
+                      {session.title || session.code || '新会话'}
+                    </OverflowFadeText>
+                  )}
 
-                {isEditingSession ? (
-                  <InlineRenameInput
-                    value={editingSessionTitle}
-                    maxLength={64}
-                    onChange={setEditingSessionTitle}
-                    onCommit={() => void commitRenameSession()}
-                    onCancel={() => setEditingSessionId(null)}
-                  />
-                ) : (
-                  <span
-                    className="capy-session-title capy-crew-title mask-fade-r"
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      startRenameSession(session);
-                    }}
+                  <span className="capy-row-trailing">
+                    {sessionStatusNode}
+                    <span className="capy-row-time">{formatRelativeTime(session.updatedAt)}</span>
+                  </span>
+
+                  <div
+                    className="capy-row-hover-actions is-session mask-fade-l"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    {session.title || session.code || '新会话'}
-                  </span>
-                )}
+                    <button
+                      type="button"
+                      className="capy-row-hover-btn"
+                      title="落定"
+                      aria-label={`落定 ${session.title || session.code || '会话'}`}
+                      disabled={busyId === session.id}
+                      onClick={() => void handleArchiveSession(session, 'settle')}
+                    >
+                      <IconCheck size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="capy-row-hover-btn"
+                      title="归档会话"
+                      aria-label={`归档 ${session.title || session.code || '会话'}`}
+                      disabled={busyId === session.id}
+                      onClick={() => void handleArchiveSession(session, 'archive')}
+                    >
+                      <IconArchive size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`capy-row-hover-btn ${sessionMenuOpen ? 'open' : ''}`}
+                      title="更多操作"
+                      aria-label={`更多操作 ${session.title || session.code}`}
+                      disabled={busyId === session.id}
+                      onClick={(e) => openMenu(e, 'session', session.id)}
+                    >
+                      <IconMoreH size={14} />
+                    </button>
+                  </div>
+                </div>
 
-                {sessionWorking ? (
-                  <span className="capy-row-trailing row-time-hide">
-                    <DotMatrix3x3 small />
-                    <LiveTimer startedAt={session.activeRunStartedAt || session.updatedAt} />
+                <div className="capy-session-meta-line">
+                  <span className={`capy-session-monogram ${monogram.tone}`} aria-hidden="true">
+                    {monogram.code}
                   </span>
-                ) : (
-                  <span className="capy-row-trailing row-time-hide">
-                    {sessionAsks > 0 ? (
-                      <span
-                        className="capy-row-alert-dot is-danger"
-                        style={{ background: 'var(--danger)' }}
-                        title={`${sessionAsks} 条待审批`}
-                      />
-                    ) : session.unread ? (
-                      <span className="unread-blue-dot" />
-                    ) : null}
-                    <span className="capy-row-time">
-                      {formatRelativeTime(session.updatedAt)}
-                    </span>
+                  <OverflowFadeText className="capy-session-ws-tag">{wsDisplayName}</OverflowFadeText>
+                  <span
+                    className="capy-session-host-tag"
+                    title={isRemote ? '云端节点' : localHostLabel}
+                  >
+                    {isRemote ? (
+                      <IconCloud size={12} />
+                    ) : (
+                      <>
+                        <IconLaptop size={12} />
+                        <span>{localHostLabel}</span>
+                      </>
+                    )}
                   </span>
-                )}
-
-                <button
-                  type="button"
-                  className={`row-more-btn ${sessionMenuOpen ? 'open' : ''}`}
-                  title={`操作 ${session.title || session.code}`}
-                  disabled={busyId === session.id}
-                  onClick={(e) => openMenu(e, 'session', session.id)}
-                >
-                  <IconMoreH size={12.5} />
-                </button>
+                </div>
               </div>
             );
           })}
@@ -2964,12 +2377,15 @@ const SidebarInner: React.FC<SidebarProps> = ({
         <div className="capy-settled-section">
           <button
             type="button"
-            className="capy-settled-toggle"
+            className={`capy-settled-toggle ${resolvedPrefs.archivedOpen ? 'is-open' : ''}`}
             aria-expanded={resolvedPrefs.archivedOpen}
             onClick={() => updatePrefs({ archivedOpen: !resolvedPrefs.archivedOpen })}
           >
-            {resolvedPrefs.archivedOpen ? <IconChevDown size={11} /> : <IconChevRight size={11} />}
-            <span>已归档 {totalArchivedCount}</span>
+            <span>已落定</span>
+            <span className="capy-settled-count">{totalArchivedCount}</span>
+            <span className="capy-settled-chev" aria-hidden="true">
+              {resolvedPrefs.archivedOpen ? <IconChevDown size={11} /> : <IconChevRight size={11} />}
+            </span>
           </button>
 
           {resolvedPrefs.archivedOpen && (
@@ -2996,9 +2412,9 @@ const SidebarInner: React.FC<SidebarProps> = ({
                       name={cap.alias}
                       size={16}
                       accentColor={cap.accentColor}
+                      flat
                     />
-                    <span className="sidebar-archived-kind-pill">船长</span>
-                    <span className="capy-crew-title mask-fade-r">{cap.alias}</span>
+                    <OverflowFadeText className="capy-crew-title">{cap.alias}</OverflowFadeText>
                     {isConfirmingDel ? (
                       <div
                         style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
@@ -3025,7 +2441,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                       </div>
                     ) : (
                       <div
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}
+                        className="capy-settled-actions"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <button
@@ -3107,9 +2523,9 @@ const SidebarInner: React.FC<SidebarProps> = ({
                         <IconThread size={11.5} />
                       </span>
                     )}
-                    <span className="capy-crew-title mask-fade-r">
+                    <OverflowFadeText className="capy-crew-title">
                       {item.title || item.code}
-                    </span>
+                    </OverflowFadeText>
                     {isConfirmingDel ? (
                       <div
                         style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
@@ -3140,7 +2556,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                       </div>
                     ) : (
                       <div
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}
+                        className="capy-settled-actions"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <button
@@ -3159,7 +2575,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                               : handleUnarchiveCrew(item))
                           }
                         >
-                          <IconUndo size={11.5} />
+                          <IconUndo size={12} />
                         </button>
                         <button
                           type="button"
@@ -3173,7 +2589,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                           disabled={busyId === item.id}
                           onClick={() => setConfirmDeleteSettledId(item.id)}
                         >
-                          <IconTrash size={11.5} />
+                          <IconTrash size={12} />
                         </button>
                       </div>
                     )}
@@ -3187,551 +2603,584 @@ const SidebarInner: React.FC<SidebarProps> = ({
     </>
   );
 
+  const currentSortMeta = SORT_OPTIONS.find((o) => o.value === resolvedPrefs.sortBy) ?? SORT_OPTIONS[0];
+
   return (
     <aside
-      className={`sidebar capy-sidebar ${isCompactList ? 'is-compact' : ''} ${isGridMode ? 'is-grid' : ''} ${dragWidthPx !== null ? 'is-resizing' : ''}`}
+      className={`sidebar capy-sidebar ${isCompactList ? 'is-compact' : ''} ${dragWidthPx !== null ? 'is-resizing' : ''}`}
       style={{
         width: effectiveWidth,
         minWidth: effectiveWidth,
       }}
       aria-label="舰队导航侧栏"
     >
-      {/* Scrollable Body (List or Upper Grid) */}
-      <div className="capy-sidebar-scroll">
-        {actionFeedback && (
-          <div
-            className={actionFeedback.kind === 'error' ? 'error-banner' : 'capy-notice-banner'}
-            style={{
-              margin: '0 4px 8px',
-              padding: '6px 8px',
-              borderRadius: 8,
-              fontSize: 11.5,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 6,
-            }}
-            role={actionFeedback.kind === 'error' ? 'alert' : 'status'}
-          >
-            <span style={{ flex: 1, minWidth: 0, wordBreak: 'break-word' }}>
-              {actionFeedback.message}
-            </span>
-            <button
-              type="button"
-              className="capy-sidebar-icon-btn"
-              style={{ width: 20, height: 20, flexShrink: 0 }}
-              title="关闭提示"
-              onClick={() => setActionFeedback(null)}
-            >
-              <IconClose size={10} />
-            </button>
-          </div>
-        )}
-
-        <div className="capy-sidebar-section-head">
-          <span>船长</span>
-          <div className="capy-sidebar-section-actions">
-            <button
-              ref={displayButtonRef}
-              type="button"
-              className={`capy-sidebar-icon-btn ${hasCustomDisplay || displayMenuPos ? 'active' : ''} ${hasCustomDisplay ? 'has-active-dot' : ''}`}
-              aria-haspopup="dialog"
-              aria-expanded={Boolean(displayMenuPos)}
-              title="显示与筛选"
-              aria-label="显示与筛选"
-              onClick={handleToggleDisplayMenu}
-            >
-              <IconSliders size={13.5} />
-            </button>
-            <button
-              type="button"
-              className="capy-sidebar-icon-btn"
-              title={`新建船长 (${formatShortcut('N')})`}
-              aria-label="新建船长"
-              onClick={onNewCaptain}
-            >
-              <IconPlus size={14} />
-            </button>
-          </div>
-        </div>
-
-        {isFiltering && (
-          <div className="sidebar-active-filter-bar">
-            <span className="sidebar-active-filter-text mask-fade-r">
-              {statusFilter === 'working'
-                ? '运行中'
-                : statusFilter === 'needs_you'
-                  ? '待处理'
-                  : '筛选'}
-              {searchQuery.trim() ? ` · “${searchQuery.trim()}”` : ''}
-            </span>
-            <button
-              type="button"
-              className="sidebar-search-clear"
-              title="清除筛选"
-              aria-label="清除筛选"
-              onClick={() => {
-                setSearchQuery('');
-                setStatusFilter('all');
-              }}
-            >
-              <IconClose size={10} />
-            </button>
-          </div>
-        )}
-
-        {activeCaptains.length === 0 ? (
-          <div className="sidebar-empty-hint">点击右上角 + 创建第一位船长</div>
-        ) : filteredModels.length === 0 ? (
-          <div className="sidebar-empty-filter">
-            <span>没有匹配的船长</span>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => {
-                setSearchQuery('');
-                setStatusFilter('all');
-              }}
-            >
-              清除筛选
-            </button>
-          </div>
-        ) : isGridMode ? (
-          groupedSections.map((sec) => {
-            const isCollapsed = sec.collapsible && Boolean(collapsedGroups[sec.key]);
-            return (
-              <div key={sec.key} className="sidebar-group-block">
-                {renderCaptainSectionHeader(sec)}
-                {!isCollapsed && (
-                  <div
-                    className="sidebar-captain-grid"
-                    style={{ '--sidebar-grid-cols': String(gridCols) } as React.CSSProperties}
-                  >
-                    {sec.items.map((model) => {
-                      const capId = model.cap.jamId;
-                      return (
-                        <SidebarCaptainCard
-                          key={capId}
-                          model={model}
-                          isSelected={
-                            viewMode === 'captain' &&
-                            (activeJamId === capId || activeCaptainId === capId)
-                          }
-                          isEditing={editingCaptainId === capId}
-                          editingTitle={editingCaptainId === capId ? editingTitle : ''}
-                          isMenuOpen={menuState?.jamId === capId}
-                          isBusy={busyId === capId}
-                          canReorder={canReorderFull}
-                          isDragging={draggingCaptainId === capId}
-                          dropIndicator={
-                            dropTarget?.captainId === capId ? dropTarget.position : null
-                          }
-                          onSelectCaptain={onSelectCaptain}
-                          onOpenCaptainMenu={openMenu}
-                          onStartRename={startRenameCaptain}
-                          onEditingTitleChange={setEditingTitle}
-                          onCommitRename={handleCommitRenameCaptain}
-                          onCancelRename={cancelRenameCaptain}
-                          onDragStartCaptain={handleDragStartCaptain}
-                          onDragOverCaptain={handleDragOverCaptain}
-                          onDragLeaveCaptain={handleDragLeaveCaptain}
-                          onDropCaptain={handleDropCaptain}
-                          onDragEndCaptain={handleDragEndCaptain}
-                          onKeyDownCaptain={handleKeyDownCaptain}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        ) : (
-          groupedSections.map((sec) => {
-            const isCollapsed = sec.collapsible && Boolean(collapsedGroups[sec.key]);
-            return (
-              <div key={sec.key} className="sidebar-group-block">
-                {renderCaptainSectionHeader(sec)}
-                {!isCollapsed &&
-                  sec.items.map((model) => {
-                    const capId = model.cap.jamId;
-                    const isCaptainViewMode = viewMode === 'captain';
-                    const isSelected = isCaptainViewMode && activeJamId === capId;
-                    const isThisCaptainActive = isCaptainViewMode && activeCaptainId === capId;
-                    const selectedCrewId = isThisCaptainActive ? activeJamId : null;
-                    const splitCrewIdForCap = isThisCaptainActive ? (splitCrewJamId ?? null) : null;
-                    const openCrewMenuId =
-                      menuState?.kind === 'crew' && menuState.captainId === capId
-                        ? menuState.jamId
-                        : null;
-                    const busyCrewId =
-                      busyId && model.crewList.some((c) => c.id === busyId) ? busyId : null;
-
-                    return (
-                      <SidebarCaptainRow
-                        key={capId}
-                        model={model}
-                        density={resolvedPrefs.density}
-                        isSelected={isSelected}
-                        isEditing={editingCaptainId === capId}
-                        editingTitle={editingCaptainId === capId ? editingTitle : ''}
-                        isMenuOpen={menuState?.jamId === capId}
-                        isBusy={busyId === capId}
-                        isCrewCollapsed={normalizedQuery.length === 0 && collapsedCaptainSet.has(capId)}
-                        isCrewListExpanded={Boolean(expandedCrewCaps[capId])}
-                        selectedCrewId={selectedCrewId}
-                        splitCrewId={splitCrewIdForCap}
-                        openCrewMenuId={openCrewMenuId}
-                        busyCrewId={busyCrewId}
-                        liveAsksByJamId={liveAsksByJamId}
-                        hasTaskHandler={Boolean(onSelectTask)}
-                        canReorder={canReorderFull}
-                        isDragging={draggingCaptainId === capId}
-                        dropIndicator={
-                          dropTarget?.captainId === capId ? dropTarget.position : null
-                        }
-                        onSelectCaptain={onSelectCaptain}
-                        onToggleCollapseCaptain={handleToggleCollapseCaptain}
-                        onToggleExpandCrewMore={handleToggleExpandCrewMore}
-                        onOpenCaptainMenu={openMenu}
-                        onOpenCrewMenu={openMenu}
-                        onStartRename={startRenameCaptain}
-                        onEditingTitleChange={setEditingTitle}
-                        onCommitRename={handleCommitRenameCaptain}
-                        onCancelRename={cancelRenameCaptain}
-                        onSelectCrew={onSelectCrew}
-                        onSelectTask={onSelectTask}
-                        onDragStartCaptain={handleDragStartCaptain}
-                        onDragOverCaptain={handleDragOverCaptain}
-                        onDragLeaveCaptain={handleDragLeaveCaptain}
-                        onDropCaptain={handleDropCaptain}
-                        onDragEndCaptain={handleDragEndCaptain}
-                        onKeyDownCaptain={handleKeyDownCaptain}
-                      />
-                    );
-                  })}
-              </div>
-            );
-          })
-        )}
-
-        {renderSessionsAndArchived()}
-      </div>
-
-      {/* Grid Mode Lower Zone: Fixed Collapsible Selected Captain Crew Panel */}
-      {isGridMode && selectedGridCaptainModel && (
-        <section
-          className={`sidebar-grid-crew-panel ${gridCrewPanelOpen ? 'is-open' : ''}`}
-          aria-label="当前选中船长的船员列表"
+      {/* Scrollable Body with Capy Top Hairline + Scroll Fade Overlays */}
+      <div className="capy-sidebar-scroll-wrap">
+        <div
+          className={`capy-sidebar-scroll-divider-top ${scrollFadeState.top ? 'is-visible' : ''}`}
+          aria-hidden="true"
+        />
+        <div
+          className={`capy-sidebar-scroll-fade-top ${scrollFadeState.top ? 'is-visible' : ''}`}
+          aria-hidden="true"
+        />
+        <div
+          ref={scrollAreaRef}
+          className="capy-sidebar-scroll"
+          onScroll={updateScrollFades}
         >
-          <div className="sidebar-grid-crew-head">
-            <button
-              type="button"
-              className="sidebar-grid-crew-toggle"
-              aria-expanded={gridCrewPanelOpen}
-              onClick={() => setGridCrewPanelOpen((v) => !v)}
-            >
-              {gridCrewPanelOpen ? <IconChevDown size={11} /> : <IconChevRight size={11} />}
-              <CaptainAvatar
-                avatar={selectedGridCaptainModel.cap.avatar}
-                name={selectedGridCaptainModel.cap.alias}
-                size={16}
-                accentColor={selectedGridCaptainModel.cap.accentColor}
-              />
-              <span className="sidebar-grid-crew-cap-name">
-                {selectedGridCaptainModel.cap.alias}
-              </span>
-              <span className="sidebar-grid-crew-count">
-                ({selectedGridCaptainModel.crewList.length})
-              </span>
-            </button>
-            <button
-              type="button"
-              className="capy-sidebar-icon-btn"
-              style={{ width: 22, height: 22 }}
-              title={`为 ${selectedGridCaptainModel.cap.alias} 派发船员`}
-              aria-label="派发船员"
-              onClick={() => onOpenDispatchCrew(selectedGridCaptainModel.cap.jamId)}
-            >
-              <IconPlus size={12.5} />
-            </button>
+          <div className="capy-sidebar-section-head">
+            <span>船长</span>
+            <div className="capy-sidebar-section-actions">
+              <button
+                type="button"
+                className="capy-sidebar-icon-btn"
+                title={`新建船长 (${formatShortcutCombo('N', { ctrlOrMeta: true, alt: true })})`}
+                aria-label="新建船长"
+                onClick={onNewCaptain}
+              >
+                <IconPlus size={14} />
+              </button>
+              <button
+                ref={captainsOptionsBtnRef}
+                type="button"
+                className={`capy-sidebar-icon-btn ${optionsMenu?.anchor === 'captains' ? 'active' : ''}`}
+                aria-haspopup="menu"
+                aria-expanded={optionsMenu?.anchor === 'captains'}
+                title="船长选项"
+                aria-label="船长选项"
+                onClick={(e) => handleToggleOptionsMenu('captains', e)}
+              >
+                <IconMoreH size={14} />
+              </button>
+            </div>
           </div>
 
-          {gridCrewPanelOpen && (
-            <div className="sidebar-grid-crew-body">
-              {selectedGridCaptainModel.crewList.length === 0 ? (
-                <div className="sidebar-grid-crew-empty">
-                  <span>暂无活跃船员</span>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-                    onClick={() => onOpenDispatchCrew(selectedGridCaptainModel.cap.jamId)}
-                  >
-                    派发船员
-                  </button>
-                </div>
-              ) : (
-                selectedGridCaptainModel.crewList.map((crew) => {
-                  const isCapActive =
-                    viewMode === 'captain' &&
-                    activeCaptainId === selectedGridCaptainModel.cap.jamId;
-                  return (
-                    <SidebarCrewRow
-                      key={crew.id}
-                      crew={crew}
-                      captainId={selectedGridCaptainModel.cap.jamId}
-                      isSelected={
-                        isCapActive &&
-                        (activeJamId === crew.id || splitCrewJamId === crew.id)
-                      }
-                      isMenuOpen={menuState?.jamId === crew.id}
-                      isBusy={busyId === crew.id}
-                      asksCount={liveAsksByJamId.get(crew.id) ?? 0}
-                      hasTaskHandler={Boolean(onSelectTask)}
-                      onSelectCrew={onSelectCrew}
-                      onOpenMenu={openMenu}
-                      onSelectTask={onSelectTask}
-                    />
-                  );
-                })
-              )}
+          {creatingFolderName !== null && (
+            <div className="capy-sidebar-folder-create">
+              <IconFolder size={13} />
+              <input
+                autoFocus
+                type="text"
+                className="sidebar-rename-input"
+                value={creatingFolderName}
+                placeholder="输入文件夹名称…"
+                onChange={(e) => setCreatingFolderName(e.target.value)}
+                onBlur={handleCreateFolderCommit}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleCreateFolderCommit();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCreatingFolderName(null);
+                  }
+                }}
+              />
             </div>
           )}
-        </section>
-      )}
 
-      {/* Bottom 42px Balanced Dock */}
-      <footer className="capy-sidebar-dock" aria-label="快捷工具坞">
-        <div className="capy-dock-group">
-          <button
-            type="button"
-            className={`capy-dock-pill ${viewMode === 'settings' ? 'active' : ''}`}
-            title={`设置 (${formatShortcut(',')})`}
-            aria-label="打开设置"
-            onClick={onOpenSettings}
-          >
-            <IconSettings size={14.5} />
-            <span>设置</span>
-          </button>
+          {folderGroups.map(({ folder, items }) => (
+            <div key={folder.id} className="capy-sidebar-folder-block">
+              <div
+                className={`capy-sidebar-folder-row ${folder.collapsed ? 'is-collapsed' : ''}`}
+                onClick={() => {
+                  if (editingFolderId === folder.id) return;
+                  updateFolders((prev) =>
+                    prev.map((f) =>
+                      f.id === folder.id ? { ...f, collapsed: !f.collapsed } : f,
+                    ),
+                  );
+                }}
+              >
+                <span className="capy-sidebar-folder-chev" aria-hidden="true">
+                  {folder.collapsed ? <IconChevRight size={12} /> : <IconChevDown size={12} />}
+                </span>
+                <IconFolder size={13} />
+                {editingFolderId === folder.id ? (
+                  <InlineRenameInput
+                    value={editingFolderName}
+                    onChange={setEditingFolderName}
+                    onCommit={handleCommitRenameFolder}
+                    onCancel={() => setEditingFolderId(null)}
+                  />
+                ) : (
+                  <OverflowFadeText
+                    className="capy-sidebar-folder-name"
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setEditingFolderId(folder.id);
+                      setEditingFolderName(folder.name);
+                    }}
+                  >
+                    {folder.name}
+                  </OverflowFadeText>
+                )}
+                <span className="capy-sidebar-folder-count">{items.length}</span>
+                <button
+                  type="button"
+                  className="capy-sidebar-folder-del"
+                  title="删除文件夹"
+                  aria-label={`删除文件夹 ${folder.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateFolders((prev) => prev.filter((f) => f.id !== folder.id));
+                  }}
+                >
+                  <IconClose size={11} />
+                </button>
+              </div>
+              {!folder.collapsed && items.map(renderCaptainModelRow)}
+            </div>
+          ))}
 
-          <button
-            type="button"
-            className={`capy-dock-pill ${viewMode === 'needs_you' ? 'active' : ''}`}
-            title={liveAsks.length > 0 ? `待你审批 (${liveAsks.length})` : '待你审批'}
-            aria-label="待你审批"
-            onClick={onSelectNeedsYou}
-          >
-            <IconInbox size={14.5} />
-            <span>待审批</span>
-            {liveAsks.length > 0 && (
-              <span className="capy-dock-pill-badge">
-                {liveAsks.length > 99 ? '99+' : liveAsks.length}
-              </span>
-            )}
-          </button>
+          {activeCaptains.length === 0 ? (
+            <div
+              className="sidebar-empty-hint"
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+            >
+              <span>暂无活跃船长</span>
+              <button type="button" className="btn sm" onClick={onNewCaptain}>
+                新建船长
+              </button>
+            </div>
+          ) : (
+            ungroupedModels.map(renderCaptainModelRow)
+          )}
+
+          {renderSessionsAndArchived()}
         </div>
+        <div
+          className={`capy-sidebar-scroll-fade-bottom ${scrollFadeState.bottom ? 'is-visible' : ''}`}
+          aria-hidden="true"
+        />
+      </div>
 
-        <div className="capy-dock-actions">
+      {/* Bottom 49px Capy Sidebar Footer */}
+      <footer className="capy-sidebar-footer" aria-label="导航与账户">
+        <button
+          ref={userBtnRef}
+          type="button"
+          className={`capy-sidebar-user-btn ${userMenu ? 'active' : ''}`}
+          aria-haspopup="menu"
+          aria-expanded={Boolean(userMenu)}
+          aria-label="账户与设置菜单"
+          title="账户与设置"
+          onClick={handleToggleUserMenu}
+        >
+          <span className="capy-sidebar-user-avatar">
+            <IconBrandBadge size={18} />
+          </span>
+        </button>
+
+        <nav className="capy-sidebar-nav" aria-label="主区域">
           <button
             type="button"
-            className="capy-dock-btn"
-            title={themeTooltip(themePreference)}
-            aria-label={themeTooltip(themePreference)}
-            onClick={() => onSetTheme(nextThemePreference(themePreference))}
+            className={`capy-sidebar-nav-btn ${viewMode === 'new_session' || viewMode === 'captain' || viewMode === 'session' ? 'active' : ''}`}
+            title="会话"
+            aria-label="会话"
+            onClick={() => handleSidebarNavAction('sessions')}
           >
-            {themePreference === 'light' ? (
-              <IconSun size={14.5} />
-            ) : themePreference === 'dark' ? (
-              <IconMoon size={14.5} />
-            ) : (
-              <IconMonitor size={14.5} />
-            )}
+            <IconOverview size={14} />
           </button>
-        </div>
+          <button
+            type="button"
+            className={`capy-sidebar-nav-btn ${viewMode === 'needs_you' ? 'active' : ''}`}
+            title={liveAsks.length > 0 ? `议题 (${liveAsks.length})` : '议题'}
+            aria-label="议题"
+            onClick={() => handleSidebarNavAction('issues')}
+          >
+            <IconInbox size={14} />
+          </button>
+          <button
+            type="button"
+            className="capy-sidebar-nav-btn"
+            title="拉取请求"
+            aria-label="拉取请求"
+            onClick={() => handleSidebarNavAction('prs')}
+          >
+            <IconGitPullRequest size={14} />
+          </button>
+          <button
+            type="button"
+            className="capy-sidebar-nav-btn"
+            title="自动化"
+            aria-label="自动化"
+            onClick={() => handleSidebarNavAction('automations')}
+          >
+            <IconAutomation size={14} />
+          </button>
+          <button
+            type="button"
+            className="capy-sidebar-nav-btn"
+            title="探索"
+            aria-label="探索"
+            onClick={() => handleSidebarNavAction('explore')}
+          >
+            <IconCompass size={14} />
+          </button>
+          <button
+            type="button"
+            className="capy-sidebar-nav-btn"
+            title="云盘"
+            aria-label="云盘"
+            onClick={() => handleSidebarNavAction('drive')}
+          >
+            <IconDrive size={14} />
+          </button>
+        </nav>
       </footer>
 
-      {/* Right-Edge 4px Resize Handle */}
+      {/* Right-Edge 16px Resize Handle */}
       <div
         className="sidebar-resize-handle"
         role="separator"
         aria-orientation="vertical"
         aria-label="拖拽调整侧栏宽度（双击恢复默认宽度）"
-        title="拖拽调整宽度（双击复位 244px）"
+        title="拖拽调整宽度（双击复位 240px）"
         onMouseDown={handleResizePointerDown}
         onDoubleClick={handleResizeDoubleClick}
       />
 
-      {displayMenuPos && (
-        <div
-          ref={toolbarMenuRef}
-          className="popover-menu sidebar-display-popover"
-          role="dialog"
-          aria-label="侧栏显示与筛选"
-          style={{ top: displayMenuPos.top, left: displayMenuPos.left, right: 'auto' }}
-        >
-          <div className="sidebar-search-wrap">
-            <span className="sidebar-search-icon" aria-hidden="true">
-              <IconSearch size={12} />
-            </span>
-            <input
-              type="text"
-              className="sidebar-search-input"
-              value={searchQuery}
-              autoFocus
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  setDisplayMenuPos(null);
-                }
-              }}
-              placeholder="筛选船长、工作区或船员…"
-              aria-label="搜索船长、工作区或船员"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                className="sidebar-search-clear"
-                title="清空筛选"
-                aria-label="清空筛选"
-                onClick={() => setSearchQuery('')}
-              >
-                <IconClose size={10} />
-              </button>
+      {/* Capy 240px Section Options Menu */}
+      {optionsMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={optionsMenuRef}
+            role="menu"
+            aria-label={optionsMenu.anchor === 'sessions' ? '会话选项' : '船长选项'}
+            className="popover-menu capy-sidebar-menu-240"
+            style={{
+              position: 'fixed',
+              top: optionsMenu.top,
+              left: optionsMenu.left,
+              right: 'auto',
+              zIndex: 'var(--z-popover)',
+            }}
+          >
+            {optionsMenu.submenu === 'root' && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    setOptionsMenu(null);
+                    setCreatingFolderName('');
+                  }}
+                >
+                  <IconFolderPlus size={14} />
+                  <span>新建文件夹</span>
+                </button>
+                <div role="separator" className="popover-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setOptionsMenu((prev) => (prev ? { ...prev, submenu: 'sort' } : null))
+                  }
+                >
+                  <IconSortLines size={14} />
+                  <span style={{ flex: 1 }}>排序方式</span>
+                  <span className="capy-menu-trailing-value">{currentSortMeta.short}</span>
+                  <IconChevRight size={14} />
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setOptionsMenu((prev) => (prev ? { ...prev, submenu: 'density' } : null))
+                  }
+                >
+                  <IconEyeToggle visible={!isCompactList} size={14} />
+                  <span style={{ flex: 1 }}>密度</span>
+                  <span className="capy-menu-trailing-value">
+                    {isCompactList ? '紧凑' : '详细'}
+                  </span>
+                  <IconChevRight size={14} />
+                </button>
+              </>
             )}
-          </div>
 
-          <div className="sidebar-popover-group">
-            <span className="sidebar-popover-label">状态</span>
-            <div className="sidebar-filter-pills" role="group" aria-label="状态筛选">
-              <button
-                type="button"
-                className={`sidebar-filter-pill ${statusFilter === 'all' ? 'active' : ''}`}
-                onClick={() => setStatusFilter('all')}
-              >
-                <span>全部</span>
-                <span className="sidebar-filter-count">{statusCounts.all}</span>
-              </button>
-              <button
-                type="button"
-                className={`sidebar-filter-pill ${statusFilter === 'working' ? 'active' : ''}`}
-                onClick={() => setStatusFilter('working')}
-              >
-                <span>运行中</span>
-                {statusCounts.working > 0 && (
-                  <span className="sidebar-filter-count">{statusCounts.working}</span>
-                )}
-              </button>
-              <button
-                type="button"
-                className={`sidebar-filter-pill ${statusCounts.needsYou > 0 ? 'has-alert' : ''} ${statusFilter === 'needs_you' ? 'active' : ''}`}
-                onClick={() => setStatusFilter('needs_you')}
-              >
-                <span>待处理</span>
-                {statusCounts.needsYou > 0 && (
-                  <span className="sidebar-filter-count">{statusCounts.needsYou}</span>
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="sidebar-popover-group">
-            <span className="sidebar-popover-label">视图</span>
-            <div className="sidebar-popover-seg" role="tablist" aria-label="侧栏视图模式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={resolvedPrefs.mode === 'list'}
-                className={`sidebar-popover-seg-btn ${resolvedPrefs.mode === 'list' ? 'active' : ''}`}
-                onClick={() => updatePrefs({ mode: 'list' })}
-              >
-                <IconViewList size={12} />
-                <span>列表</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={resolvedPrefs.mode === 'grid'}
-                className={`sidebar-popover-seg-btn ${resolvedPrefs.mode === 'grid' ? 'active' : ''}`}
-                onClick={() => updatePrefs({ mode: 'grid' })}
-              >
-                <IconViewGrid size={12} />
-                <span>网格</span>
-              </button>
-            </div>
-          </div>
-
-          {!isGridMode && (
-            <div className="sidebar-popover-group">
-              <span className="sidebar-popover-label">密度</span>
-              <div className="sidebar-popover-seg" role="group" aria-label="列表密度">
+            {optionsMenu.submenu === 'sort' && (
+              <>
                 <button
                   type="button"
-                  className={`sidebar-popover-seg-btn ${!isCompactList ? 'active' : ''}`}
-                  onClick={() => updatePrefs({ density: 'comfortable' })}
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setOptionsMenu((prev) => (prev ? { ...prev, submenu: 'root' } : null))
+                  }
                 >
-                  <span>舒适</span>
+                  <IconArrowLeft size={14} />
+                  <span>排序方式</span>
+                </button>
+                <div role="separator" className="popover-divider" />
+                {SORT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="menuitem"
+                    className="popover-menu-item"
+                    onClick={() => {
+                      updatePrefs({ sortBy: opt.value });
+                      setOptionsMenu(null);
+                    }}
+                  >
+                    <span style={{ flex: 1 }}>{opt.label}</span>
+                    {resolvedPrefs.sortBy === opt.value && <IconCheck size={14} />}
+                  </button>
+                ))}
+              </>
+            )}
+
+            {optionsMenu.submenu === 'density' && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setOptionsMenu((prev) => (prev ? { ...prev, submenu: 'root' } : null))
+                  }
+                >
+                  <IconArrowLeft size={14} />
+                  <span>密度</span>
+                </button>
+                <div role="separator" className="popover-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    updatePrefs({ density: 'comfortable' });
+                    setOptionsMenu(null);
+                  }}
+                >
+                  <span style={{ flex: 1 }}>详细</span>
+                  {!isCompactList && <IconCheck size={14} />}
                 </button>
                 <button
                   type="button"
-                  className={`sidebar-popover-seg-btn ${isCompactList ? 'active' : ''}`}
-                  onClick={() => updatePrefs({ density: 'compact' })}
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    updatePrefs({ density: 'compact' });
+                    setOptionsMenu(null);
+                  }}
                 >
-                  <span>紧凑</span>
+                  <span style={{ flex: 1 }}>紧凑</span>
+                  {isCompactList && <IconCheck size={14} />}
                 </button>
-              </div>
-            </div>
-          )}
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
 
-          <div className="sidebar-popover-group">
-            <span className="sidebar-popover-label">排序</span>
-            <div className="sidebar-popover-seg" role="group" aria-label="排序方式">
-              {SORT_OPTIONS.map((opt) => (
+      {/* Capy 224px Footer User Menu */}
+      {userMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={userMenuRef}
+            role="menu"
+            aria-label="用户菜单"
+            className="popover-menu capy-user-menu"
+            style={{
+              position: 'fixed',
+              top: userMenu.top,
+              left: userMenu.left,
+              right: 'auto',
+              zIndex: 'var(--z-popover)',
+            }}
+          >
+            {userMenu.submenu === 'root' && (
+              <>
                 <button
-                  key={opt.value}
                   type="button"
-                  className={`sidebar-popover-seg-btn ${resolvedPrefs.sortBy === opt.value ? 'active' : ''}`}
-                  title={opt.label}
-                  onClick={() => updatePrefs({ sortBy: opt.value })}
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    setUserMenu(null);
+                    (onGoHome ?? onOpenSettings)();
+                  }}
                 >
-                  <span>{opt.short}</span>
+                  <span>完成设置</span>
                 </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="sidebar-popover-group">
-            <span className="sidebar-popover-label">分组</span>
-            <div className="sidebar-popover-seg" role="group" aria-label="分组方式">
-              {GROUP_OPTIONS.map((opt) => (
                 <button
-                  key={opt.value}
                   type="button"
-                  className={`sidebar-popover-seg-btn ${resolvedPrefs.groupBy === opt.value ? 'active' : ''}`}
-                  title={opt.label}
-                  onClick={() => updatePrefs({ groupBy: opt.value })}
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    setUserMenu(null);
+                    onOpenSettings();
+                  }}
                 >
-                  <span>{opt.value === 'none' ? '不分组' : opt.short}</span>
+                  <IconSettings size={14} />
+                  <span style={{ flex: 1 }}>设置</span>
+                  <span className="capy-menu-shortcut">{formatShortcutCombo(',', { ctrlOrMeta: true })}</span>
                 </button>
-              ))}
-            </div>
-          </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    setUserMenu(null);
+                    (onOpenUsage ?? onOpenSettings)();
+                  }}
+                >
+                  <span>用量</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setUserMenu((prev) => (prev ? { ...prev, submenu: 'theme' } : null))
+                  }
+                >
+                  <span style={{ flex: 1 }}>外观</span>
+                  <span className="capy-menu-trailing-value">{themeLabel(themePreference)}</span>
+                  <IconChevRight size={14} />
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setUserMenu((prev) => (prev ? { ...prev, submenu: 'support' } : null))
+                  }
+                >
+                  <span style={{ flex: 1 }}>支持</span>
+                  <IconChevRight size={14} />
+                </button>
+                <div role="separator" className="popover-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    setUserMenu(null);
+                    onOpenSettings();
+                  }}
+                >
+                  <span style={{ flex: 1 }}>切换组织</span>
+                  <IconChevRight size={14} />
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item danger"
+                  onClick={() => void handleLogoutAcp()}
+                >
+                  <span>退出登录</span>
+                </button>
+              </>
+            )}
 
-          {isFiltering && (
-            <button
-              type="button"
-              className="sidebar-popover-reset"
-              onClick={() => {
-                setSearchQuery('');
-                setStatusFilter('all');
-              }}
-            >
-              清除筛选条件
-            </button>
-          )}
-        </div>
-      )}
+            {userMenu.submenu === 'theme' && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setUserMenu((prev) => (prev ? { ...prev, submenu: 'root' } : null))
+                  }
+                >
+                  <IconArrowLeft size={14} />
+                  <span>外观</span>
+                </button>
+                <div role="separator" className="popover-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    onSetTheme('light');
+                    setUserMenu(null);
+                  }}
+                >
+                  <IconSun size={14} />
+                  <span style={{ flex: 1 }}>浅色</span>
+                  {themePreference === 'light' && <IconCheck size={14} />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    onSetTheme('dark');
+                    setUserMenu(null);
+                  }}
+                >
+                  <IconMoon size={14} />
+                  <span style={{ flex: 1 }}>深色</span>
+                  {themePreference === 'dark' && <IconCheck size={14} />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    onSetTheme('system');
+                    setUserMenu(null);
+                  }}
+                >
+                  <IconMonitor size={14} />
+                  <span style={{ flex: 1 }}>跟随系统</span>
+                  {themePreference === 'system' && <IconCheck size={14} />}
+                </button>
+              </>
+            )}
+
+            {userMenu.submenu === 'support' && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() =>
+                    setUserMenu((prev) => (prev ? { ...prev, submenu: 'root' } : null))
+                  }
+                >
+                  <IconArrowLeft size={14} />
+                  <span>支持</span>
+                </button>
+                <div role="separator" className="popover-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    setUserMenu(null);
+                    onOpenCommandPalette();
+                  }}
+                >
+                  <span style={{ flex: 1 }}>命令面板</span>
+                  <span className="capy-menu-shortcut">{formatShortcut('K')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu-item"
+                  onClick={() => {
+                    setUserMenu(null);
+                    onOpenSettings();
+                  }}
+                >
+                  <span>环境诊断与帮助</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
 
       {renderContextMenu()}
     </aside>

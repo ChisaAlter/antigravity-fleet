@@ -1,26 +1,34 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AVATAR_PRESETS,
   CAPTAIN_ALIAS_MAX_LEN,
+  type AppSettings,
   type CaptainMeta,
+  type Jam,
   type RpcParams,
   type WorkspaceOption,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
-import { AvatarStudio } from './AvatarStudio';
+import { formatShortcut } from '../platform';
+import { formatPickFolderError } from '../utils/paths';
+import { AvatarStudio, type AvatarStudioHandle } from './AvatarStudio';
+import { ModalDialog } from './ModalDialog';
+import {
+  PermissionModeRadioGroup,
+  resolveEffectiveAcpMode,
+} from './chat/PermissionModePicker';
 import {
   CaptainAvatar,
   IconCheck,
   IconClose,
   IconFolder,
-  IconPin,
-  IconTag,
 } from './Icons';
 
-export interface EditCaptainFormProps {
+interface EditCaptainFormProps {
   captain: CaptainMeta;
+  captainJam?: Jam | null;
+  settings?: AppSettings | null;
   recentWorkspaces?: WorkspaceOption[];
-  existingGroupTags?: string[];
   onBusyChange?: (busy: boolean) => void;
   onClose: () => void;
   onUpdated?: (captain: CaptainMeta) => void;
@@ -29,6 +37,10 @@ export interface EditCaptainFormProps {
 export interface EditCaptainModalProps {
   /** Captain record to edit. When null/undefined or `open === false`, renders nothing. */
   captain: CaptainMeta | null | undefined;
+  /** Captain primary Jam record (for permission mode display/update). */
+  captainJam?: Jam | null;
+  /** Current global settings (fallback for permission mode). */
+  settings?: AppSettings | null;
   /** Controls visibility when mounted persistently (defaults to `true`). */
   open?: boolean;
   /** Optional recent workspace options for one-click switching. */
@@ -41,48 +53,292 @@ export interface EditCaptainModalProps {
   onUpdated?: (captain: CaptainMeta) => void;
 }
 
-function formatPickFolderError(err: unknown): string {
-  const rec = err as { code?: string; message?: string } | null;
-  const msg = err instanceof Error ? err.message : rec?.message || String(err);
-  if (rec?.code === 'FORBIDDEN') {
-    return `所选目录无权访问（FORBIDDEN）：${msg}`;
-  }
-  return msg || '选择目录失败';
+export interface CaptainIdentityFieldsProps {
+  alias: string;
+  onAliasChange: (next: string) => void;
+  aliasPlaceholder: string;
+  showAliasCounter?: boolean;
+  cleanAliasLength?: number;
+  avatar: string;
+  onAvatarChange: (next: string) => void;
+  accentColor: string;
+  onAccentColorChange: (next: string) => void;
+  avatarLabel: string;
+  avatarMode: 'compact' | 'full';
+  avatarCaptainName: string;
+  captainId?: string;
+  avatarStudioRef: React.RefObject<AvatarStudioHandle | null>;
+  onAvatarUploadingChange: (uploading: boolean) => void;
+  description: string;
+  onDescriptionChange: (next: string) => void;
+  descriptionLabel: string;
+  descriptionPlaceholder: string;
+  descriptionDisabled?: boolean;
+  busy: boolean;
 }
 
-export const EditCaptainForm: React.FC<EditCaptainFormProps> = ({
+export const CaptainIdentityFields: React.FC<CaptainIdentityFieldsProps> = ({
+  alias,
+  onAliasChange,
+  aliasPlaceholder,
+  showAliasCounter = false,
+  cleanAliasLength = 0,
+  avatar,
+  onAvatarChange,
+  accentColor,
+  onAccentColorChange,
+  avatarLabel,
+  avatarMode,
+  avatarCaptainName,
+  captainId,
+  avatarStudioRef,
+  onAvatarUploadingChange,
+  description,
+  onDescriptionChange,
+  descriptionLabel,
+  descriptionPlaceholder,
+  descriptionDisabled = false,
+  busy,
+}) => (
+  <>
+    <label className="form-label">
+      {showAliasCounter ? (
+        <span className="edit-captain-label-row">
+          <span>船长名称</span>
+          <span
+            className={`edit-captain-char-count ${
+              cleanAliasLength > CAPTAIN_ALIAS_MAX_LEN ? 'is-over' : ''
+            }`}
+          >
+            {cleanAliasLength} / {CAPTAIN_ALIAS_MAX_LEN}
+          </span>
+        </span>
+      ) : (
+        <span>船长名称</span>
+      )}
+      <input
+        className="field-input"
+        autoFocus
+        maxLength={CAPTAIN_ALIAS_MAX_LEN}
+        value={alias}
+        disabled={busy}
+        onChange={(e) => onAliasChange(e.target.value)}
+        placeholder={aliasPlaceholder}
+      />
+    </label>
+
+    <div className="form-label">
+      <span>{avatarLabel}</span>
+      <AvatarStudio
+        ref={avatarStudioRef}
+        avatar={avatar}
+        accentColor={accentColor}
+        captainName={avatarCaptainName}
+        captainId={captainId}
+        mode={avatarMode}
+        disabled={busy}
+        onAvatarChange={onAvatarChange}
+        onAccentColorChange={onAccentColorChange}
+        onUploadingChange={onAvatarUploadingChange}
+      />
+    </div>
+
+    <label className="form-label">
+      <span>{descriptionLabel}</span>
+      <textarea
+        className="field-textarea"
+        rows={2}
+        value={description}
+        disabled={descriptionDisabled}
+        onChange={(e) => onDescriptionChange(e.target.value)}
+        placeholder={descriptionPlaceholder}
+      />
+    </label>
+  </>
+);
+
+export interface CaptainWorkspaceFieldProps {
+  label: string;
+  placeholder: string;
+  workspacePath: string;
+  onWorkspacePathChange: (next: string) => void;
+  onSelectRecentWorkspace?: (ws: WorkspaceOption, active: boolean) => void;
+  recentWorkspaces: WorkspaceOption[];
+  recentChipsClassName?: string;
+  recentChipTitleMode?: 'path' | 'toggle';
+  allowClear?: boolean;
+  hintText?: string | null;
+  inputDisabled?: boolean;
+  disabled: boolean;
+  pickingFolder: boolean;
+  onPickFolder: () => void;
+}
+
+export const CaptainWorkspaceField: React.FC<CaptainWorkspaceFieldProps> = ({
+  label,
+  placeholder,
+  workspacePath,
+  onWorkspacePathChange,
+  onSelectRecentWorkspace,
+  recentWorkspaces,
+  recentChipsClassName,
+  recentChipTitleMode = 'path',
+  allowClear = false,
+  hintText = null,
+  inputDisabled = false,
+  disabled,
+  pickingFolder,
+  onPickFolder,
+}) => (
+  <div className="form-label">
+    <span>{label}</span>
+    <div className="input-with-picker">
+      <input
+        className="field-input"
+        value={workspacePath}
+        disabled={inputDisabled}
+        onChange={(e) => onWorkspacePathChange(e.target.value)}
+        placeholder={placeholder}
+      />
+      {allowClear && workspacePath.trim() && (
+        <button
+          type="button"
+          className="icon-btn sm"
+          title="解绑工作目录"
+          aria-label="解绑工作目录"
+          disabled={disabled}
+          onClick={() => onWorkspacePathChange('')}
+        >
+          <IconClose size={12} />
+        </button>
+      )}
+      <button
+        type="button"
+        className="btn-pick-folder"
+        disabled={disabled || pickingFolder}
+        onClick={onPickFolder}
+      >
+        <IconFolder size={13} />
+        <span>{pickingFolder ? '选择中…' : '选择目录…'}</span>
+      </button>
+    </div>
+    {hintText && <div className="edit-captain-ws-hint">{hintText}</div>}
+    {recentWorkspaces.length > 0 && (
+      <div
+        className={recentChipsClassName}
+        style={
+          recentChipsClassName
+            ? undefined
+            : { display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 4 }
+        }
+      >
+        {recentWorkspaces.slice(0, 5).map((ws) => {
+          const active = workspacePath.trim().toLowerCase() === ws.path.toLowerCase();
+          return (
+            <button
+              key={ws.path}
+              type="button"
+              disabled={inputDisabled}
+              className={`btn sm ${active ? 'primary' : ''}`}
+              style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+              title={
+                recentChipTitleMode === 'toggle' && active
+                  ? '点击取消选中此目录'
+                  : ws.path
+              }
+              onClick={() => {
+                if (onSelectRecentWorkspace) {
+                  onSelectRecentWorkspace(ws, active);
+                } else {
+                  onWorkspacePathChange(active ? '' : ws.path);
+                }
+              }}
+            >
+              <IconFolder size={11} />
+              <span>{ws.name}</span>
+            </button>
+          );
+        })}
+      </div>
+    )}
+  </div>
+);
+
+const EditCaptainForm: React.FC<EditCaptainFormProps> = ({
   captain,
+  captainJam,
+  settings,
   recentWorkspaces = [],
-  existingGroupTags = [],
   onBusyChange,
   onClose,
   onUpdated,
 }) => {
   const initialWs = (captain.defaultWorkspacePath ?? '').trim();
+  const initialMode = resolveEffectiveAcpMode(captainJam, settings);
 
   const [alias, setAlias] = useState(() => captain.alias ?? '');
   const [avatar, setAvatar] = useState(() => captain.avatar || AVATAR_PRESETS[0].id);
   const [accentColor, setAccentColor] = useState(() => (captain.accentColor ?? '').trim());
   const [description, setDescription] = useState(() => captain.description ?? '');
   const [workspacePath, setWorkspacePath] = useState(() => captain.defaultWorkspacePath ?? '');
-  const [pinned, setPinned] = useState(() => Boolean(captain.pinned));
-  const [groupTag, setGroupTag] = useState(() => (captain.groupTag ?? '').trim());
+  const [acpMode, setAcpMode] = useState(() => initialMode);
 
   const [pickingFolder, setPickingFolder] = useState(false);
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const avatarStudioRef = useRef<AvatarStudioHandle | null>(null);
+
+  const syncedSnapshotRef = useRef({
+    jamId: captain.jamId,
+    alias: captain.alias ?? '',
+    avatar: captain.avatar || AVATAR_PRESETS[0].id,
+    accentColor: (captain.accentColor ?? '').trim(),
+    description: captain.description ?? '',
+    workspacePath: captain.defaultWorkspacePath ?? '',
+    acpMode: resolveEffectiveAcpMode(captainJam, settings),
+  });
 
   useEffect(() => {
-    setAlias(captain.alias ?? '');
-    setAvatar(captain.avatar || AVATAR_PRESETS[0].id);
-    setAccentColor((captain.accentColor ?? '').trim());
-    setDescription(captain.description ?? '');
-    setWorkspacePath(captain.defaultWorkspacePath ?? '');
-    setPinned(Boolean(captain.pinned));
-    setGroupTag((captain.groupTag ?? '').trim());
-    setError(null);
-  }, [captain.jamId]);
+    const nextSnapshot = {
+      jamId: captain.jamId,
+      alias: captain.alias ?? '',
+      avatar: captain.avatar || AVATAR_PRESETS[0].id,
+      accentColor: (captain.accentColor ?? '').trim(),
+      description: captain.description ?? '',
+      workspacePath: captain.defaultWorkspacePath ?? '',
+      acpMode: resolveEffectiveAcpMode(captainJam, settings),
+    };
+    const prevSync = syncedSnapshotRef.current;
+    const isCaptainSwitch = prevSync.jamId !== nextSnapshot.jamId;
+    const isDirty =
+      alias !== prevSync.alias ||
+      avatar !== prevSync.avatar ||
+      accentColor !== prevSync.accentColor ||
+      description !== prevSync.description ||
+      workspacePath !== prevSync.workspacePath ||
+      acpMode !== prevSync.acpMode;
+
+    if (isCaptainSwitch || !isDirty) {
+      setAlias(nextSnapshot.alias);
+      setAvatar(nextSnapshot.avatar);
+      setAccentColor(nextSnapshot.accentColor);
+      setDescription(nextSnapshot.description);
+      setWorkspacePath(nextSnapshot.workspacePath);
+      setAcpMode(nextSnapshot.acpMode);
+      if (isCaptainSwitch) setError(null);
+      syncedSnapshotRef.current = nextSnapshot;
+    }
+  }, [
+    captain.jamId,
+    captain.alias,
+    captain.avatar,
+    captain.accentColor,
+    captain.description,
+    captain.defaultWorkspacePath,
+    captainJam,
+    settings,
+  ]);
 
   const anyBusy = busy || avatarUploading;
   useEffect(() => {
@@ -92,15 +348,6 @@ export const EditCaptainForm: React.FC<EditCaptainFormProps> = ({
   const aliasChars = useMemo(() => Array.from(alias.trim()), [alias]);
   const cleanAliasLength = aliasChars.length;
   const wsChanged = workspacePath.trim() !== initialWs;
-
-  const uniqueGroupTags = useMemo(() => {
-    const set = new Set<string>();
-    for (const tag of existingGroupTags) {
-      const clean = tag.trim();
-      if (clean) set.add(clean);
-    }
-    return Array.from(set).slice(0, 8);
-  }, [existingGroupTags]);
 
   const handlePickFolder = async () => {
     if (pickingFolder || anyBusy) return;
@@ -135,27 +382,31 @@ export const EditCaptainForm: React.FC<EditCaptainFormProps> = ({
     }
 
     const trimmedWs = workspacePath.trim();
-    if (wsChanged && !trimmedWs) {
-      setError('默认工作目录不能为空（可选择其他有效本地目录）');
-      return;
-    }
 
     setBusy(true);
     setError(null);
     try {
+      const resolvedAvatar = avatarStudioRef.current
+        ? await avatarStudioRef.current.commitPendingAvatar()
+        : avatar;
       const payload: RpcParams<'captain.update'> = {
         captainId: captain.jamId,
         alias: trimmedAlias,
-        avatar,
+        avatar: resolvedAvatar,
         accentColor: accentColor.trim(),
         description: description.trim(),
-        pinned,
-        groupTag: groupTag.trim(),
       };
-      if (wsChanged && trimmedWs) {
-        payload.defaultWorkspacePath = trimmedWs;
+      if (wsChanged) {
+        if (trimmedWs) {
+          payload.defaultWorkspacePath = trimmedWs;
+        } else {
+          payload.clearWorkspace = true;
+        }
       }
       const res = await bridge.updateCaptain(payload);
+      if (acpMode.trim() && acpMode.trim() !== initialMode) {
+        await bridge.setChatConfig(captain.jamId, 'mode', acpMode.trim());
+      }
       onUpdated?.(res.captain);
       onClose();
     } catch (err) {
@@ -186,6 +437,7 @@ export const EditCaptainForm: React.FC<EditCaptainFormProps> = ({
             name={alias.trim() || captain.alias}
             accentColor={accentColor}
             size={22}
+            flat
           />
           <span>编辑船长资料</span>
         </span>
@@ -200,181 +452,77 @@ export const EditCaptainForm: React.FC<EditCaptainFormProps> = ({
         </button>
       </div>
 
-      {/* 船长别名 */}
-      <label className="form-label">
-        <span className="edit-captain-label-row">
-          <span>船长名称</span>
-          <span
-            className={`edit-captain-char-count ${
-              cleanAliasLength > CAPTAIN_ALIAS_MAX_LEN ? 'is-over' : ''
-            }`}
-          >
-            {cleanAliasLength} / {CAPTAIN_ALIAS_MAX_LEN}
-          </span>
-        </span>
-        <input
-          className="field-input"
-          autoFocus
-          maxLength={CAPTAIN_ALIAS_MAX_LEN}
-          value={alias}
-          disabled={busy}
-          onChange={(e) => setAlias(e.target.value)}
-          placeholder="例如：架构总管 / 前端船长"
-        />
-      </label>
-
-      {/* 头像与主题色工坊 */}
-      <div className="form-label">
-        <span>头像与主题色</span>
-        <AvatarStudio
-          avatar={avatar}
-          accentColor={accentColor}
-          captainName={alias || captain.alias}
-          captainId={captain.jamId}
-          mode="full"
-          disabled={busy}
-          onAvatarChange={setAvatar}
-          onAccentColorChange={setAccentColor}
-          onUploadingChange={setAvatarUploading}
-        />
-      </div>
-
-      {/* 职责定位 */}
-      <label className="form-label">
-        <span>职责定位（可选，写入船长介绍与 AGENTS 上下文）</span>
-        <textarea
-          className="field-textarea"
-          rows={2}
-          value={description}
-          disabled={busy}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder="例如：负责架构拆单、代码审查与并行调度…"
-        />
-      </label>
+      <CaptainIdentityFields
+        alias={alias}
+        onAliasChange={setAlias}
+        aliasPlaceholder="例如：架构总管 / 前端船长"
+        showAliasCounter
+        cleanAliasLength={cleanAliasLength}
+        avatar={avatar}
+        onAvatarChange={setAvatar}
+        accentColor={accentColor}
+        onAccentColorChange={setAccentColor}
+        avatarLabel="头像与主题色"
+        avatarMode="full"
+        avatarCaptainName={alias || captain.alias}
+        captainId={captain.jamId}
+        avatarStudioRef={avatarStudioRef}
+        onAvatarUploadingChange={setAvatarUploading}
+        description={description}
+        onDescriptionChange={setDescription}
+        descriptionLabel="职责定位（可选，写入船长介绍与 AGENTS 上下文）"
+        descriptionPlaceholder="例如：负责架构拆单、代码审查与并行调度…"
+        descriptionDisabled={busy}
+        busy={busy}
+      />
 
       {/* 默认工作区目录 */}
+      <CaptainWorkspaceField
+        label="默认项目目录（选填，留空则全局统筹）"
+        placeholder="输入或选择本地项目目录…"
+        workspacePath={workspacePath}
+        onWorkspacePathChange={setWorkspacePath}
+        recentWorkspaces={recentWorkspaces}
+        recentChipsClassName="edit-captain-chip-row"
+        recentChipTitleMode="toggle"
+        allowClear
+        hintText={
+          wsChanged
+            ? workspacePath.trim()
+              ? '变更默认工作目录将重建船长会话上下文以使新路径生效'
+              : '清空默认工作目录后，将退回仅使用船长专属 Drive 目录'
+            : null
+        }
+        inputDisabled={busy}
+        disabled={anyBusy}
+        pickingFolder={pickingFolder}
+        onPickFolder={() => void handlePickFolder()}
+      />
+
+      {/* 默认权限模式 */}
       <div className="form-label">
-        <span>默认工作目录</span>
-        <div className="input-with-picker">
-          <input
-            className="field-input"
-            value={workspacePath}
-            disabled={busy}
-            onChange={(e) => setWorkspacePath(e.target.value)}
-            placeholder="输入或选择本地项目目录…"
-          />
-          <button
-            type="button"
-            className="btn-pick-folder"
-            disabled={anyBusy || pickingFolder}
-            onClick={() => void handlePickFolder()}
-          >
-            <IconFolder size={13} />
-            <span>{pickingFolder ? '选择中…' : '选择目录…'}</span>
-          </button>
-        </div>
-        {wsChanged && (
-          <div className="edit-captain-ws-hint">
-            变更默认工作目录将重建船长会话上下文以使新路径生效
-          </div>
-        )}
-        {recentWorkspaces.length > 0 && (
-          <div className="edit-captain-chip-row">
-            {recentWorkspaces.slice(0, 5).map((ws) => {
-              const active = workspacePath.trim().toLowerCase() === ws.path.toLowerCase();
-              return (
-                <button
-                  key={ws.path}
-                  type="button"
-                  disabled={busy}
-                  className={`btn sm ${active ? 'primary' : ''}`}
-                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                  title={ws.path}
-                  onClick={() => setWorkspacePath(ws.path)}
-                >
-                  <IconFolder size={11} />
-                  <span>{ws.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* 置顶与分组标签 */}
-      <div className="edit-captain-meta-grid">
-        <div className="capy-modal-switch-row edit-captain-pin-card">
-          <div className="edit-captain-pin-text">
-            <span className="edit-captain-pin-title">
-              <IconPin size={13} />
-              <span>置顶船长</span>
-            </span>
-            <span className="edit-captain-pin-sub">固定在舰队列表顶部优先展示</span>
-          </div>
-          <input
-            type="checkbox"
-            className="toggle-switch"
-            checked={pinned}
-            disabled={busy}
-            aria-label="置顶船长"
-            onChange={(e) => setPinned(e.target.checked)}
-          />
-        </div>
-
-        <div className="form-label">
-          <span className="edit-captain-tag-label">
-            <IconTag size={12} />
-            <span>分组标签（可选，留空即清除）</span>
-          </span>
-          <div className="edit-captain-tag-input-wrap">
-            <input
-              className="field-input"
-              maxLength={32}
-              value={groupTag}
-              disabled={busy}
-              onChange={(e) => setGroupTag(e.target.value)}
-              placeholder="例如：核心引擎 / 前端 / 实验"
-            />
-            {groupTag && (
-              <button
-                type="button"
-                className="icon-btn sm edit-captain-tag-clear"
-                title="清除分组标签"
-                aria-label="清除分组标签"
-                disabled={busy}
-                onClick={() => setGroupTag('')}
-              >
-                <IconClose size={11} />
-              </button>
-            )}
-          </div>
-          {uniqueGroupTags.length > 0 && (
-            <div className="edit-captain-chip-row">
-              {uniqueGroupTags.map((tag) => {
-                const active = groupTag.trim() === tag;
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    disabled={busy}
-                    className={`avatar-quick-text-chip ${active ? 'active' : ''}`}
-                    onClick={() => setGroupTag(active ? '' : tag)}
-                  >
-                    {tag}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <span>执行权限模式</span>
+        <PermissionModeRadioGroup
+          value={acpMode}
+          disabled={busy}
+          ariaLabel="执行权限模式"
+          onChange={(nextMode) => setAcpMode(nextMode)}
+        />
       </div>
 
       {error && <div className="error-banner">{error}</div>}
 
       <div className="modal-footer">
-        <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · Ctrl+Enter 保存
-        </span>
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">{formatShortcut('Enter')}</kbd>
+            <span>保存</span>
+          </span>
+        </div>
         <button type="button" className="btn ghost" disabled={anyBusy} onClick={onClose}>
           取消
         </button>
@@ -393,9 +541,10 @@ export const EditCaptainForm: React.FC<EditCaptainFormProps> = ({
 
 export const EditCaptainModal: React.FC<EditCaptainModalProps> = ({
   captain,
+  captainJam,
+  settings,
   open = true,
   recentWorkspaces = [],
-  existingGroupTags = [],
   onClose,
   onUpdated,
 }) => {
@@ -406,48 +555,25 @@ export const EditCaptainModal: React.FC<EditCaptainModalProps> = ({
     if (!visible) setSubmitting(false);
   }, [visible]);
 
-  // Capture-phase Escape handler matching Modals.tsx so closing never leaks to ChatPane
-  useEffect(() => {
-    if (!visible) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        if (!submitting) {
-          onClose();
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [visible, onClose, submitting]);
-
   if (!visible || !captain) return null;
 
   return (
-    <div
-      className="modal-backdrop"
-      onClick={() => {
-        if (!submitting) onClose();
-      }}
+    <ModalDialog
+      open={visible}
+      busy={submitting}
+      onClose={onClose}
+      cardClassName="edit-captain-modal-card"
+      ariaLabel={`编辑船长 ${captain.alias}`}
     >
-      <div
-        className="modal-card edit-captain-modal-card"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`编辑船长 ${captain.alias}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <EditCaptainForm
-          captain={captain}
-          recentWorkspaces={recentWorkspaces}
-          existingGroupTags={existingGroupTags}
-          onBusyChange={setSubmitting}
-          onClose={onClose}
-          onUpdated={onUpdated}
-        />
-      </div>
-    </div>
+      <EditCaptainForm
+        captain={captain}
+        captainJam={captainJam}
+        settings={settings}
+        recentWorkspaces={recentWorkspaces}
+        onBusyChange={setSubmitting}
+        onClose={onClose}
+        onUpdated={onUpdated}
+      />
+    </ModalDialog>
   );
 };

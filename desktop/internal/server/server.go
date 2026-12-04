@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -17,6 +19,7 @@ import (
 	"net/http"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,8 +36,9 @@ const (
 	maxWSMessageBytes    = 16 * 1024 * 1024
 	wsAuthCloseCode      = websocket.StatusCode(4001)
 	wsOutboundQueueCap   = 512
-	wsResyncThreshold    = 400
-	startupAuthTimeout   = 12 * time.Second
+	wsResyncThreshold      = 400
+	startupAuthTimeout     = 12 * time.Second
+	startupProbeYieldDelay = 1500 * time.Millisecond
 )
 
 // PickFileFunc opens a native single-file picker dialog filtered by extensions.
@@ -94,6 +98,7 @@ type Server struct {
 	onActiveWorkChanged func(active bool)
 	serverVersion       string
 	authTimeout         time.Duration
+	startupYieldDelay   time.Duration
 	hasCustomFactory    bool
 	dshHost             DSHHostBridge
 
@@ -114,6 +119,11 @@ type Server struct {
 	jamCaptainCache map[string]string
 	gitCache        *gitProbeCache
 	skillsCache     *skillsCache
+	staticCache     *staticAssetCache
+
+	onAfterSubscribeSnapshot      func(watermarkSeq int64)
+	onBeforeCompleteWorktreeSave  func(op string, wtID string) error
+	onAfterMergeCommitBeforeClean func(wt store.WorktreeRecord) error
 }
 
 // New creates a new local desktop Server.
@@ -158,12 +168,14 @@ func New(opts Options) (*Server, error) {
 		onActiveWorkChanged: opts.OnActiveWorkChanged,
 		serverVersion:       version,
 		authTimeout:         authTimeout,
+		startupYieldDelay:   startupProbeYieldDelay,
 		hasCustomFactory:    opts.ClientFactory != nil,
 		dshHost:             opts.DSHHost,
 		clients:             make(map[*wsClient]struct{}),
 		jamCaptainCache:     make(map[string]string),
 		gitCache:            newGitProbeCache(),
 		skillsCache:         newSkillsCache(),
+		staticCache:         newStaticAssetCache(),
 	}
 
 	remoteStore, err := remote.LoadOrInit(opts.Store.DataDir())
@@ -225,30 +237,97 @@ func (s *Server) Start() error {
 	httpSrv := s.httpSrv
 	s.mu.Unlock()
 
-	// Lightweight local CLI binary check (no subprocess prompt/session spawn blocking Start).
-	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	initStatus, _ := s.acpMgr.ProbeRuntime(probeCtx, false)
-	cancel()
-
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			// Server loop terminated unexpectedly; clients will reconnect or process will exit.
 		}
 	}()
 
-	// Non-blocking background auth/readiness probe for real Antigravity CLI so unauthenticated
-	// startups surface authRequired on the main workspace and 0-captain screen within 2-3s.
-	if !s.hasCustomFactory && initStatus.AcpReady {
-		s.startBackgroundAuthProbe()
-	}
-	if !s.hasCustomFactory {
-		s.acpMgr.WarmPiHostIfNeeded()
+	if s.hasCustomFactory {
+		_ = s.acpMgr.RefreshCapabilitiesStatus()
+	} else {
+		s.scheduleDeferredStartupProbes()
 	}
 	if s.remoteMgr != nil {
 		s.remoteMgr.Start()
 	}
+	s.acpMgr.RecoverPendingQueues()
 
 	return nil
+}
+
+func (s *Server) scheduleDeferredStartupProbes() {
+	yieldDelay := s.startupYieldDelay
+	if yieldDelay <= 0 {
+		yieldDelay = startupProbeYieldDelay
+	}
+	yieldCtx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		cancel()
+		return
+	}
+	if s.bgProbeCancel != nil {
+		s.bgProbeCancel()
+	}
+	s.bgProbeCancel = cancel
+	s.mu.Unlock()
+
+	go func() {
+		defer cancel()
+		timer := time.NewTimer(yieldDelay)
+		defer timer.Stop()
+		select {
+		case <-yieldCtx.Done():
+			return
+		case <-timer.C:
+		}
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		if closed || yieldCtx.Err() != nil {
+			return
+		}
+		s.acpMgr.WarmPiHostIfNeeded()
+		s.startBackgroundStartupProbe()
+	}()
+}
+
+func (s *Server) startBackgroundStartupProbe() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		cancel()
+		return
+	}
+	if s.bgProbeCancel != nil {
+		s.bgProbeCancel()
+	}
+	s.bgProbeCancel = cancel
+	s.mu.Unlock()
+
+	go func() {
+		defer cancel()
+		prevStatus := s.store.GetRuntimeStatus()
+		initStatus, _ := s.acpMgr.ProbeRuntime(ctx, false)
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		if closed || ctx.Err() != nil {
+			return
+		}
+		if initStatus != prevStatus {
+			s.BroadcastStatePatch(store.StatePatch{
+				RuntimeStatus: &initStatus,
+				Models:        s.store.Models(),
+			})
+		}
+		if initStatus.AcpReady {
+			s.startBackgroundAuthProbe()
+		}
+	}()
 }
 
 func (s *Server) startBackgroundAuthProbe() {
@@ -343,6 +422,10 @@ func (s *Server) broadcastDriveChanged(captainID, relPath string) {
 			UpdatedAt: nowISO(),
 		},
 	})
+}
+
+func (s *Server) listSkillsCached(captainID string) ([]store.SkillCatalogItem, store.PstackStatus, error) {
+	return s.skillsCache.list(strings.TrimSpace(captainID), s.store.ScanAllSkillsCatalog)
 }
 
 // SyncTaskbar computes current running / attention state across all Jams and Asks
@@ -451,6 +534,12 @@ func (s *Server) Shutdown() error {
 		} else if ln != nil {
 			_ = ln.Close()
 		}
+
+		if s.store != nil {
+			if err := s.store.Close(); err != nil && retErr == nil {
+				retErr = err
+			}
+		}
 	})
 	return retErr
 }
@@ -543,6 +632,170 @@ func (s *Server) handleHealthz(w http.ResponseWriter) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+const staticGzipMinBytes = 1024
+
+type cachedStaticAsset struct {
+	raw          []byte
+	gz           []byte
+	etag         string
+	contentType  string
+	cacheControl string
+}
+
+type staticAssetFlight struct {
+	done  chan struct{}
+	asset *cachedStaticAsset
+	err   error
+}
+
+type staticAssetCache struct {
+	mu      sync.RWMutex
+	entries map[string]*cachedStaticAsset
+	flights map[string]*staticAssetFlight
+}
+
+func newStaticAssetCache() *staticAssetCache {
+	return &staticAssetCache{
+		entries: make(map[string]*cachedStaticAsset),
+		flights: make(map[string]*staticAssetFlight),
+	}
+}
+
+func (c *staticAssetCache) get(target string) (*cachedStaticAsset, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
+	entry, ok := c.entries[target]
+	c.mu.RUnlock()
+	return entry, ok
+}
+
+func (c *staticAssetCache) load(uiFS fs.FS, target string) (*cachedStaticAsset, error) {
+	if c == nil {
+		return buildStaticAssetEntry(uiFS, target)
+	}
+	c.mu.RLock()
+	if entry, ok := c.entries[target]; ok {
+		c.mu.RUnlock()
+		return entry, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	if entry, ok := c.entries[target]; ok {
+		c.mu.Unlock()
+		return entry, nil
+	}
+	if flight, ok := c.flights[target]; ok {
+		c.mu.Unlock()
+		<-flight.done
+		return flight.asset, flight.err
+	}
+	flight := &staticAssetFlight{done: make(chan struct{})}
+	c.flights[target] = flight
+	c.mu.Unlock()
+
+	entry, err := buildStaticAssetEntry(uiFS, target)
+
+	c.mu.Lock()
+	delete(c.flights, target)
+	if err == nil && entry != nil {
+		c.entries[target] = entry
+	}
+	flight.asset = entry
+	flight.err = err
+	close(flight.done)
+	c.mu.Unlock()
+	return entry, err
+}
+
+func buildStaticAssetEntry(uiFS fs.FS, target string) (*cachedStaticAsset, error) {
+	raw, err := fs.ReadFile(uiFS, target)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(raw)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+
+	var cacheControl string
+	if target == "index.html" {
+		cacheControl = "no-store"
+	} else if strings.HasPrefix(target, "assets/") {
+		cacheControl = "public, max-age=31536000, immutable"
+	}
+
+	var gz []byte
+	if isCompressibleStaticAsset(target) && len(raw) >= staticGzipMinBytes {
+		var buf bytes.Buffer
+		if zw, zwErr := gzip.NewWriterLevel(&buf, gzip.BestSpeed); zwErr == nil {
+			if _, wErr := zw.Write(raw); wErr == nil {
+				if cErr := zw.Close(); cErr == nil && buf.Len() < len(raw) {
+					gz = buf.Bytes()
+				}
+			}
+		}
+	}
+
+	return &cachedStaticAsset{
+		raw:          raw,
+		gz:           gz,
+		etag:         etag,
+		contentType:  staticUIMimeType(target, raw),
+		cacheControl: cacheControl,
+	}, nil
+}
+
+func isCompressibleStaticAsset(target string) bool {
+	switch strings.ToLower(path.Ext(target)) {
+	case ".js", ".mjs", ".css", ".html", ".svg", ".json":
+		return true
+	default:
+		return false
+	}
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, hdr := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(hdr, ",") {
+			enc, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+			if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+				continue
+			}
+			rejected := false
+			for _, param := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					switch strings.TrimSpace(v) {
+					case "0", "0.0", "0.00", "0.000":
+						rejected = true
+					}
+				}
+			}
+			if !rejected {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchesIfNoneMatch(headerVal, etag string) bool {
+	if strings.TrimSpace(headerVal) == "" || etag == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		tag := strings.TrimSpace(part)
+		if tag == "*" || tag == etag {
+			return true
+		}
+		if strings.HasPrefix(tag, "W/") && strings.TrimSpace(tag[2:]) == etag {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleStaticUI(w http.ResponseWriter, r *http.Request) {
 	if s.uiFS == nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -557,37 +810,53 @@ func (s *Server) handleStaticUI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	target := cleaned
-	info, err := fs.Stat(s.uiFS, target)
-	if (err != nil || info.IsDir()) && cleaned == "favicon.ico" {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if err != nil || info.IsDir() {
-		if path.Ext(cleaned) == "" {
-			target = "index.html"
-			info, err = fs.Stat(s.uiFS, target)
+	asset, ok := s.staticCache.get(target)
+	if !ok {
+		info, err := fs.Stat(s.uiFS, target)
+		if (err != nil || info.IsDir()) && cleaned == "favicon.ico" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if err != nil || info.IsDir() {
+			if path.Ext(cleaned) == "" {
+				target = "index.html"
+				info, err = fs.Stat(s.uiFS, target)
+			}
+		}
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		var loadErr error
+		asset, loadErr = s.staticCache.load(s.uiFS, target)
+		if loadErr != nil {
+			http.Error(w, "Failed to read UI asset", http.StatusInternalServerError)
+			return
 		}
 	}
-	if err != nil || info.IsDir() {
-		http.NotFound(w, r)
+
+	if asset.cacheControl != "" {
+		w.Header().Set("Cache-Control", asset.cacheControl)
+	}
+	w.Header().Set("ETag", asset.etag)
+	if len(asset.gz) > 0 {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), asset.etag) {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
-	data, err := fs.ReadFile(s.uiFS, target)
-	if err != nil {
-		http.Error(w, "Failed to read UI asset", http.StatusInternalServerError)
-		return
+	w.Header().Set("Content-Type", asset.contentType)
+	body := asset.raw
+	if len(asset.gz) > 0 && acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		body = asset.gz
 	}
-
-	w.Header().Set("Content-Type", staticUIMimeType(target, data))
-	if target == "index.html" {
-		w.Header().Set("Cache-Control", "no-store")
-	} else if strings.HasPrefix(target, "assets/") {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
+		_, _ = w.Write(body)
 	}
 }
 

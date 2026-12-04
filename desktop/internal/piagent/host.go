@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"agy-captain-desktop/internal/acp"
 )
 
 const (
@@ -257,6 +259,12 @@ func (h *Host) EnsureRunning(ctx context.Context) error {
 
 // SendCommand sends an NDJSON command to the Host and waits for its matching response.
 func (h *Host) SendCommand(ctx context.Context, cmd map[string]any) (piRPCResponse, error) {
+	return h.SendCommandWithDispatchHook(ctx, cmd, nil)
+}
+
+// SendCommandWithDispatchHook sends an NDJSON command and invokes onDispatched right after
+// writing the command to Host stdin (outside writeMu) before awaiting the response.
+func (h *Host) SendCommandWithDispatchHook(ctx context.Context, cmd map[string]any, onDispatched func()) (piRPCResponse, error) {
 	if h == nil {
 		return piRPCResponse{}, errors.New("pi host is nil")
 	}
@@ -271,11 +279,14 @@ func (h *Host) SendCommand(ctx context.Context, cmd map[string]any) (piRPCRespon
 	h.pending[reqID] = respCh
 	h.pendingMu.Unlock()
 
-	if err := h.WriteRaw(cmd); err != nil {
+	if err := h.WriteRawContext(ctx, cmd); err != nil {
 		h.pendingMu.Lock()
 		delete(h.pending, reqID)
 		h.pendingMu.Unlock()
 		return piRPCResponse{}, err
+	}
+	if onDispatched != nil {
+		onDispatched()
 	}
 
 	select {
@@ -301,6 +312,12 @@ func (h *Host) SendCommand(ctx context.Context, cmd map[string]any) (piRPCRespon
 
 // WriteRaw marshals v as a single NDJSON line and writes it thread-safely to the Host stdin.
 func (h *Host) WriteRaw(v any) error {
+	return h.WriteRawContext(nil, v)
+}
+
+// WriteRawContext writes v as an NDJSON line under writeMu, failing with acp.ErrPromptNotDispatched
+// if ctx is cancelled before any bytes are written to stdin.
+func (h *Host) WriteRawContext(ctx context.Context, v any) error {
 	if h == nil {
 		return errors.New("pi host is nil")
 	}
@@ -312,6 +329,12 @@ func (h *Host) WriteRaw(v any) error {
 
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %w", acp.ErrPromptNotDispatched, err)
+		}
+	}
 
 	h.mu.Lock()
 	stdin := h.stdin

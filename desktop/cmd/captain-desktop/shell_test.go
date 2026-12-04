@@ -142,6 +142,12 @@ func TestNativeHooksPureConfig(t *testing.T) {
 	t.Setenv("CAPTAIN_DEVTOOLS", "")
 	shell := NewNativeShell(false)
 	opts := shell.BuildMainWindowOptions("http://127.0.0.1:4321", "http://127.0.0.1:4321/?port=4321&token=abc")
+	if opts.Title != "Whitehole" {
+		t.Fatalf("expected Title \"Whitehole\", got %q", opts.Title)
+	}
+	if opts.Width != 1240 || opts.Height != 780 {
+		t.Fatalf("expected 1240x780 default size, got %dx%d", opts.Width, opts.Height)
+	}
 	if !opts.Hidden {
 		t.Fatal("expected Hidden: true for anti-white-flash startup")
 	}

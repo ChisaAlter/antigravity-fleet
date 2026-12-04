@@ -18,7 +18,8 @@ dist/
 .DS_Store
 Thumbs.db
 desktop/third_party/mygo/.git/
-desktop/cmd/captain-desktop/ui_embed/assets/
+desktop/cmd/captain-desktop/ui_embed/*
+!desktop/cmd/captain-desktop/ui_embed/.gitkeep
 
 # Local developer overlays (copy from *.example.yml)
 plugins/dsh-captain/overlay/magpie.patch.yml

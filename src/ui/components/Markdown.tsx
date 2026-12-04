@@ -1,23 +1,17 @@
 import React, { Suspense, createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { bridge } from '../bridge';
+import { copyTextSafe } from '../utils/dom';
 import {
-  AgentEmbedWidget,
-  GenerativeHtmlWidget,
-  GenerativeUiBlock,
   getGenUiCachedState,
   resolvePathAgainstBase,
   setGenUiCachedState,
   type GenUiHostAction,
-} from './GenerativeUI';
+} from './chat/genUiHelpers';
 import type { OpenUiHostAction } from './OpenUiAdapter';
 import {
   DotMatrix3x3,
   IconAlertTriangle,
   IconCheck,
-  IconChevDown,
-  IconChevRight,
-  IconClose,
   IconCopy,
   IconInfo,
   IconRefresh,
@@ -27,9 +21,18 @@ import {
 const LazyOpenUiBlock = React.lazy(() =>
   import('./OpenUiAdapter').then((m) => ({ default: m.OpenUiBlock })),
 );
+const LazyGenerativeUiBlock = React.lazy(() =>
+  import('./GenerativeUI').then((m) => ({ default: m.GenerativeUiBlock })),
+);
+const LazyGenerativeHtmlWidget = React.lazy(() =>
+  import('./GenerativeUI').then((m) => ({ default: m.GenerativeHtmlWidget })),
+);
+const LazyAgentEmbedWidget = React.lazy(() =>
+  import('./GenerativeUI').then((m) => ({ default: m.AgentEmbedWidget })),
+);
 const LazyMermaidBlock = React.lazy(() => import('./markdown/MermaidBlock'));
 const LazyMathBlock = React.lazy(() => import('./markdown/MathBlock'));
-const LazyCodeHighlightBlock = React.lazy(() => import('./markdown/CodeHighlightBlock'));
+import CodeHighlightBlock from './markdown/CodeHighlightBlock';
 
 export interface MarkdownProps {
   text: string;
@@ -51,6 +54,21 @@ interface MarkdownContextValue {
 }
 
 const MarkdownRenderContext = createContext<MarkdownContextValue>({});
+
+const GenUiSkeletonFallback: React.FC<{ label: string }> = ({ label }) => (
+  <div className="genui-root">
+    <div className="genui-card genui-skeleton">
+      <div className="genui-skeleton-head">
+        <DotMatrix3x3 small />
+        <span>{label}</span>
+      </div>
+      <div className="genui-skeleton-bars">
+        <span className="genui-skeleton-bar" style={{ width: '74%' }} />
+        <span className="genui-skeleton-bar" style={{ width: '52%' }} />
+      </div>
+    </div>
+  </div>
+);
 
 const OpenUiLazyRenderer: React.FC<{
   response: string;
@@ -111,18 +129,9 @@ const OpenUiLazyRenderer: React.FC<{
   return (
     <Suspense
       fallback={
-        <div className="genui-root">
-          <div className="genui-card genui-skeleton">
-            <div className="genui-skeleton-head">
-              <DotMatrix3x3 small />
-              <span>{isStreaming ? '正在生成 OpenUI 交互视图…' : '正在加载 OpenUI 视图引擎…'}</span>
-            </div>
-            <div className="genui-skeleton-bars">
-              <span className="genui-skeleton-bar" style={{ width: '74%' }} />
-              <span className="genui-skeleton-bar" style={{ width: '52%' }} />
-            </div>
-          </div>
-        </div>
+        <GenUiSkeletonFallback
+          label={isStreaming ? '正在生成 OpenUI 交互视图…' : '正在加载 OpenUI 视图引擎…'}
+        />
       }
     >
       <LazyOpenUiBlock
@@ -236,7 +245,6 @@ const MarkdownImage: React.FC<{ src: string; alt: string; title?: string }> = ({
     return IMAGE_PREVIEW_CACHE.get(cacheKey) ?? null;
   });
   const [errorMsg, setErrorMsg] = useState<string | null>(unsafe ? '不支持的图片链接协议' : null);
-  const [lightboxOpen, setLightboxOpen] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
 
   useEffect(() => {
@@ -269,26 +277,9 @@ const MarkdownImage: React.FC<{ src: string; alt: string; title?: string }> = ({
     };
   }, [src, direct, unsafe, ctx.workspacePath, ctx.driveDir, retrySeq]);
 
-  useEffect(() => {
-    if (!lightboxOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setLightboxOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [lightboxOpen]);
-
   const handleOpenPreview = () => {
-    if (!resolvedSrc) return;
-    if (ctx.onPreviewImage) {
-      ctx.onPreviewImage(resolvedSrc, alt);
-    } else {
-      setLightboxOpen(true);
-    }
+    if (!resolvedSrc || !ctx.onPreviewImage) return;
+    ctx.onPreviewImage(resolvedSrc, alt);
   };
 
   if (errorMsg) {
@@ -319,50 +310,19 @@ const MarkdownImage: React.FC<{ src: string; alt: string; title?: string }> = ({
   }
 
   return (
-    <>
-      <span className="md-image-wrap">
-        <img
-          src={resolvedSrc}
-          alt={alt}
-          title={title || alt || src}
-          className="md-image"
-          loading="lazy"
-          onClick={handleOpenPreview}
-          onError={() => setErrorMsg('图片解码失败')}
-        />
-        {alt && <span className="md-image-caption">{alt}</span>}
-      </span>
-
-      {lightboxOpen &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="capy-genui-modal-overlay"
-            role="dialog"
-            aria-modal="true"
-            aria-label={alt || '图片预览'}
-            onClick={() => setLightboxOpen(false)}
-          >
-            <div className="capy-image-lightbox" onClick={(e) => e.stopPropagation()}>
-              <div className="capy-genui-modal-head">
-                <span className="genui-card-title">{alt || '图片预览'}</span>
-                <button
-                  type="button"
-                  className="genui-action-btn"
-                  onClick={() => setLightboxOpen(false)}
-                >
-                  <IconClose size={13} />
-                  <span>关闭</span>
-                </button>
-              </div>
-              <div className="capy-image-lightbox-body">
-                <img src={resolvedSrc} alt={alt} className="capy-image-lightbox-img" />
-              </div>
-            </div>
-          </div>,
-          document.body,
-        )}
-    </>
+    <span className="md-image-wrap">
+      <img
+        src={resolvedSrc}
+        alt={alt}
+        title={title || alt || src}
+        className="md-image"
+        style={ctx.onPreviewImage ? undefined : { cursor: 'default' }}
+        loading="lazy"
+        onClick={handleOpenPreview}
+        onError={() => setErrorMsg('图片解码失败')}
+      />
+      {alt && <span className="md-image-caption">{alt}</span>}
+    </span>
   );
 };
 
@@ -437,8 +397,8 @@ const FileLinkPill: React.FC<{ uri: string; label: string; fullPath: string }> =
       onClick={handleClick}
     >
       <span className="md-file-link-name">{label}</span>
-      {feedback === 'copied' && <span className="md-file-link-copied">✓ 已复制</span>}
-      {feedback === 'failed' && <span className="md-file-link-copied">复制失败</span>}
+      {feedback === 'copied' && <span className="md-file-link-copied">{' '}✓ 已复制</span>}
+      {feedback === 'failed' && <span className="md-file-link-copied">{' '}复制失败</span>}
     </a>
   );
 };
@@ -579,7 +539,7 @@ function renderLinkNode(
   return (
     <a
       key={`${keyPrefix}-a-${idx}`}
-      className="md-link"
+      className="md-link focus-gutter"
       href={url}
       onClick={(e) => {
         e.preventDefault();
@@ -761,11 +721,18 @@ function findClosingDelimiter(
   return -1;
 }
 
+const INLINE_TOKEN_RE = /[\\`$!\[*_~]|https?:\/\//g;
+
 function renderInline(line: string, keyPrefix: string, depth = 0): React.ReactNode[] {
   if (!line) return [];
+  INLINE_TOKEN_RE.lastIndex = 0;
+  const firstMatch = INLINE_TOKEN_RE.exec(line);
+  if (!firstMatch) return [line];
+
   const tokens: React.ReactNode[] = [];
   let plainStart = 0;
-  let pos = 0;
+  let pos = firstMatch.index;
+  let skipFirstExec = true;
   let idx = 0;
 
   const flushPlain = (end: number) => {
@@ -775,6 +742,13 @@ function renderInline(line: string, keyPrefix: string, depth = 0): React.ReactNo
   };
 
   while (pos < line.length) {
+    if (!skipFirstExec) {
+      INLINE_TOKEN_RE.lastIndex = pos;
+      const match = INLINE_TOKEN_RE.exec(line);
+      if (!match) break;
+      pos = match.index;
+    }
+    skipFirstExec = false;
     const ch = line[pos];
 
     // 0. Backslash escapes for Markdown punctuation
@@ -947,6 +921,7 @@ function renderInline(line: string, keyPrefix: string, depth = 0): React.ReactNo
 interface ParsedListItem {
   indent: number;
   ordered: boolean;
+  start?: number;
   text: string;
   checked?: boolean;
 }
@@ -954,6 +929,7 @@ interface ParsedListItem {
 interface ListFrame {
   indent: number;
   ordered: boolean;
+  start?: number;
   items: Array<{ key: string; text: string; checked?: boolean; subLists: React.ReactNode[] }>;
 }
 
@@ -965,41 +941,52 @@ function renderListItems(items: ParsedListItem[], keyPrefix: string): React.Reac
   let frameSeq = 0;
 
   const finalizeFrame = (frame: ListFrame): React.ReactNode => {
-    const Tag = frame.ordered ? 'ol' : 'ul';
     const hasTaskItems = !frame.ordered && frame.items.some((entry) => entry.checked !== undefined);
-    return (
-      <Tag key={`${keyPrefix}-${frameSeq++}`} className={hasTaskItems ? 'md-task-list' : undefined}>
-        {frame.items.map((entry) =>
-          entry.checked !== undefined ? (
-            <li key={entry.key} className={`md-task-item ${entry.checked ? 'checked' : ''}`}>
-              <span
-                className={`md-task-checkbox ${entry.checked ? 'checked' : ''}`}
-                role="checkbox"
-                aria-checked={entry.checked}
-                aria-label={entry.checked ? '已完成' : '未完成'}
-              >
-                {entry.checked ? <IconCheck size={10} /> : null}
-              </span>
-              <span className="md-task-content">
-                <span className={`md-task-text ${entry.checked ? 'checked' : ''}`}>
-                  {renderInline(entry.text, entry.key)}
-                </span>
-                {entry.subLists}
-              </span>
-            </li>
-          ) : (
-            <li key={entry.key}>
+    const listChildren = frame.items.map((entry) =>
+      entry.checked !== undefined ? (
+        <li key={entry.key} className={`md-task-item ${entry.checked ? 'checked' : ''}`}>
+          <span
+            className={`md-task-checkbox ${entry.checked ? 'checked' : ''}`}
+            role="checkbox"
+            aria-checked={entry.checked}
+            aria-label={entry.checked ? '已完成' : '未完成'}
+          >
+            {entry.checked ? <IconCheck size={10} /> : null}
+          </span>
+          <span className="md-task-content">
+            <span className={`md-task-text ${entry.checked ? 'checked' : ''}`}>
               {renderInline(entry.text, entry.key)}
-              {entry.subLists}
-            </li>
-          ),
-        )}
-      </Tag>
+            </span>
+            {entry.subLists}
+          </span>
+        </li>
+      ) : (
+        <li key={entry.key}>
+          {renderInline(entry.text, entry.key)}
+          {entry.subLists}
+        </li>
+      ),
+    );
+    const key = `${keyPrefix}-${frameSeq++}`;
+    if (frame.ordered) {
+      return (
+        <ol
+          key={key}
+          start={frame.start !== undefined && frame.start !== 1 ? frame.start : undefined}
+        >
+          {listChildren}
+        </ol>
+      );
+    }
+    return (
+      <ul key={key} className={hasTaskItems ? 'md-task-list' : undefined}>
+        {listChildren}
+      </ul>
     );
   };
 
   const stack: ListFrame[] = [
-    { indent: items[0].indent, ordered: items[0].ordered, items: [] },
+    { indent: items[0].indent, ordered: items[0].ordered, start: items[0].start, items: [] },
   ];
 
   for (let i = 0; i < items.length; i++) {
@@ -1027,6 +1014,7 @@ function renderListItems(items: ParsedListItem[], keyPrefix: string): React.Reac
       const childFrame: ListFrame = {
         indent: item.indent,
         ordered: item.ordered,
+        start: item.start,
         items: [{ key: itemKey, text: item.text, checked: item.checked, subLists: [] }],
       };
       stack.push(childFrame);
@@ -1049,6 +1037,7 @@ function renderListItems(items: ParsedListItem[], keyPrefix: string): React.Reac
       top = {
         indent: item.indent,
         ordered: item.ordered,
+        start: item.start,
         items: [{ key: itemKey, text: item.text, checked: item.checked, subLists: [] }],
       };
       stack.push(top);
@@ -1079,32 +1068,12 @@ function renderListItems(items: ParsedListItem[], keyPrefix: string): React.Reac
 // Lightweight Plain Code Fallback (for unclosed streaming & Suspense fallback)
 // ============================================================================
 
-const LONG_CODE_LINE_THRESHOLD = 24;
-const COLLAPSED_PREVIEW_LINES = 12;
-
-function fallbackCopyText(text: string): boolean {
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 const PlainCodeBlock: React.FC<{ lang: string; code: string; streaming?: boolean }> = ({
   lang,
   code,
   streaming = false,
 }) => {
   const [copied, setCopied] = useState(false);
-  const [expanded, setExpanded] = useState(false);
   const [wrapLines, setWrapLines] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -1114,13 +1083,6 @@ const PlainCodeBlock: React.FC<{ lang: string; code: string; streaming?: boolean
     };
   }, []);
 
-  const codeLines = code.split('\n');
-  const lineCount = codeLines.length;
-  const isCollapsible = lineCount > LONG_CODE_LINE_THRESHOLD;
-  const displayCode =
-    isCollapsible && !expanded
-      ? codeLines.slice(0, COLLAPSED_PREVIEW_LINES).join('\n')
-      : code;
   const normalizedLang = (lang || 'text').trim().split(/\s+/)[0]?.toLowerCase() || 'text';
 
   const markCopied = () => {
@@ -1133,42 +1095,21 @@ const PlainCodeBlock: React.FC<{ lang: string; code: string; streaming?: boolean
   };
 
   const copy = () => {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard
-        .writeText(code)
-        .then(markCopied)
-        .catch(() => {
-          fallbackCopyText(code) && markCopied();
-        });
-    } else {
-      fallbackCopyText(code) && markCopied();
-    }
+    void copyTextSafe(code).then((ok) => {
+      if (ok) markCopied();
+    });
   };
 
   return (
     <div
-      className={`md-code-block capy-code-card ${wrapLines ? 'capy-code-wrap-active' : ''} ${
-        isCollapsible ? `md-code-collapsible ${expanded ? 'expanded' : 'collapsed'}` : ''
-      }`}
+      className={`md-code-block capy-code-card ${wrapLines ? 'capy-code-wrap-active' : ''}`}
     >
       <div className="md-code-head capy-code-header">
         <span className="md-code-lang">
           {normalizedLang}
-          {isCollapsible ? ` · ${lineCount} 行` : ''}
           {streaming ? ' · 生成中…' : ''}
         </span>
         <div className="md-code-actions">
-          {isCollapsible && (
-            <button
-              type="button"
-              className="md-code-toggle-btn"
-              onClick={() => setExpanded((v) => !v)}
-              title={expanded ? '收起代码' : `展开全部 ${lineCount} 行`}
-            >
-              {expanded ? <IconChevDown size={12} /> : <IconChevRight size={12} />}
-              <span>{expanded ? '收起' : `展开 (${lineCount} 行)`}</span>
-            </button>
-          )}
           <button
             type="button"
             className={`md-code-toggle-btn capy-code-wrap-btn ${
@@ -1185,7 +1126,7 @@ const PlainCodeBlock: React.FC<{ lang: string; code: string; streaming?: boolean
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              strokeWidth="1.9"
+              strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
               aria-hidden="true"
@@ -1215,17 +1156,8 @@ const PlainCodeBlock: React.FC<{ lang: string; code: string; streaming?: boolean
             : undefined
         }
       >
-        <code>{displayCode}</code>
+        <code>{code}</code>
       </pre>
-      {isCollapsible && !expanded && (
-        <button
-          type="button"
-          className="md-code-expand-bar"
-          onClick={() => setExpanded(true)}
-        >
-          <span>还有 {lineCount - COLLAPSED_PREVIEW_LINES} 行代码 · 点击展开</span>
-        </button>
-      )}
     </div>
   );
 };
@@ -1336,12 +1268,13 @@ function isBlockStarter(lines: string[], idx: number): boolean {
   );
 }
 
-export function splitStableMarkdownBlocks(rawText: string): string[] {
-  const normalized = rawText.indexOf('\r') >= 0 ? rawText.replace(/\r\n?/g, '\n') : rawText;
+function splitMarkdownBlocksWithStarts(normalized: string): { blocks: string[]; starts: number[] } {
   const blocks: string[] = [];
+  const starts: number[] = [];
   let blockStart = -1;
   let fence: FenceOpen | null = null;
   let inMathBlock = false;
+  let lastNonEmptyLine = '';
   let pos = 0;
   const len = normalized.length;
 
@@ -1355,18 +1288,34 @@ export function splitStableMarkdownBlocks(rawText: string): string[] {
         fence = null;
       }
       if (blockStart < 0) blockStart = pos;
+      lastNonEmptyLine = line;
     } else if (inMathBlock) {
       if (BLOCK_MATH_OPEN_RE.test(line)) {
         inMathBlock = false;
       }
       if (blockStart < 0) blockStart = pos;
+      lastNonEmptyLine = line;
     } else if (line.trim() === '') {
       if (blockStart >= 0) {
-        blocks.push(normalized.slice(blockStart, pos));
-        blockStart = -1;
+        const inListBlock = LIST_LINE_RE.test(lastNonEmptyLine) || /^\s{2,}\S/.test(lastNonEmptyLine);
+        let keepLooseList = false;
+        if (inListBlock && nl >= 0 && nl + 1 <= len) {
+          const nextNl = normalized.indexOf('\n', nl + 1);
+          const nextLine = normalized.slice(nl + 1, nextNl >= 0 ? nextNl : len);
+          if (LIST_LINE_RE.test(nextLine) || /^\s{2,}\S/.test(nextLine)) {
+            keepLooseList = true;
+          }
+        }
+        if (!keepLooseList) {
+          blocks.push(normalized.slice(blockStart, pos));
+          starts.push(blockStart);
+          blockStart = -1;
+          lastNonEmptyLine = '';
+        }
       }
     } else {
       if (blockStart < 0) blockStart = pos;
+      lastNonEmptyLine = line;
       const open = matchFenceOpen(line);
       if (open) {
         fence = open;
@@ -1381,8 +1330,9 @@ export function splitStableMarkdownBlocks(rawText: string): string[] {
 
   if (blockStart >= 0 && blockStart < len) {
     blocks.push(normalized.slice(blockStart));
+    starts.push(blockStart);
   }
-  return blocks;
+  return { blocks, starts };
 }
 
 // ============================================================================
@@ -1420,7 +1370,8 @@ function extractGenUiCardLabel(langLower: string, body: string): string {
 
 export function extractMarkdownAnchors(rawText: string, idPrefix: string): MarkdownAnchorEntry[] {
   if (!rawText || !idPrefix) return [];
-  const blocks = splitStableMarkdownBlocks(rawText);
+  const normalized = rawText.indexOf('\r') >= 0 ? rawText.replace(/\r\n?/g, '\n') : rawText;
+  const blocks = splitMarkdownBlocksWithStarts(normalized).blocks;
   const anchors: MarkdownAnchorEntry[] = [];
 
   blocks.forEach((block, blockIdx) => {
@@ -1507,10 +1458,11 @@ interface RenderNodesOptions {
   blockIndex: number;
   idPrefix?: string;
   quoteDepth?: number;
+  streaming?: boolean;
 }
 
 function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.ReactNode[] {
-  const { ctx, blockIndex, idPrefix, quoteDepth = 0 } = opts;
+  const { ctx, blockIndex, idPrefix, quoteDepth = 0, streaming = false } = opts;
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const nodes: React.ReactNode[] = [];
   let i = 0;
@@ -1561,14 +1513,16 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
             : undefined;
         nodes.push(
           <div key={`blk-${blockKey++}`} id={anchorId}>
-            <GenerativeUiBlock
-              raw={rawBody}
-              isClosed={isClosed}
-              lang={langLower}
-              renderMarkdown={renderNestedMarkdown}
-              onAction={ctx.onGenUiAction}
-              stateScopeKey={cardScopeKey}
-            />
+            <Suspense fallback={<GenUiSkeletonFallback label="正在构建交互式可视化视图…" />}>
+              <LazyGenerativeUiBlock
+                raw={rawBody}
+                isClosed={isClosed}
+                lang={langLower}
+                renderMarkdown={renderNestedMarkdown}
+                onAction={ctx.onGenUiAction}
+                stateScopeKey={cardScopeKey}
+              />
+            </Suspense>
           </div>,
         );
       } else if (
@@ -1582,13 +1536,15 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
             : undefined;
         nodes.push(
           <div key={`blk-${blockKey++}`} id={anchorId}>
-            <GenerativeHtmlWidget
-              html={rawBody}
-              isClosed={isClosed}
-              lang={langLower}
-              onAction={ctx.onGenUiAction}
-              stateScopeKey={cardScopeKey}
-            />
+            <Suspense fallback={<GenUiSkeletonFallback label="正在生成交互式 HTML 组件…" />}>
+              <LazyGenerativeHtmlWidget
+                html={rawBody}
+                isClosed={isClosed}
+                lang={langLower}
+                onAction={ctx.onGenUiAction}
+                stateScopeKey={cardScopeKey}
+              />
+            </Suspense>
           </div>,
         );
       } else if (langLower === 'mermaid') {
@@ -1604,6 +1560,7 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
           </div>,
         );
       } else if (
+        streaming ||
         !isClosed ||
         (!rawBody.includes('\n') &&
           rawBody.length <= 100 &&
@@ -1619,12 +1576,11 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
         );
       } else {
         nodes.push(
-          <Suspense
+          <CodeHighlightBlock
             key={`blk-${blockKey++}`}
-            fallback={<PlainCodeBlock lang={fenceOpen.lang} code={rawBody} />}
-          >
-            <LazyCodeHighlightBlock lang={fenceOpen.lang} code={rawBody} />
-          </Suspense>,
+            lang={fenceOpen.lang}
+            code={rawBody}
+          />,
         );
       }
       continue;
@@ -1695,13 +1651,15 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
           : undefined;
       nodes.push(
         <div key={`blk-${blockKey++}`} id={anchorId}>
-          <AgentEmbedWidget
-            src={embedSrc}
-            workspacePath={ctx.workspacePath}
-            driveDir={ctx.driveDir}
-            onAction={ctx.onGenUiAction}
-            stateScopeKey={cardScopeKey}
-          />
+          <Suspense fallback={<GenUiSkeletonFallback label="正在加载内嵌交互产物…" />}>
+            <LazyAgentEmbedWidget
+              src={embedSrc}
+              workspacePath={ctx.workspacePath}
+              driveDir={ctx.driveDir}
+              onAction={ctx.onGenUiAction}
+              stateScopeKey={cardScopeKey}
+            />
+          </Suspense>
         </div>,
       );
       i++;
@@ -1774,6 +1732,7 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
                 ctx,
                 blockIndex,
                 quoteDepth: quoteDepth + 1,
+                streaming,
               })
             : null;
         nodes.push(
@@ -1794,6 +1753,7 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
                 ctx,
                 blockIndex,
                 quoteDepth: quoteDepth + 1,
+                streaming,
               })
             : quoteLines.map((ql, qi) => (
                 <p key={qi}>{renderInline(ql, `q-${curKey}-${qi}`)}</p>
@@ -1807,9 +1767,17 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
     if (LIST_LINE_RE.test(line)) {
       const items: ParsedListItem[] = [];
       while (i < lines.length) {
+        if (lines[i].trim() === '') {
+          if (i + 1 < lines.length && LIST_LINE_RE.test(lines[i + 1])) {
+            i++;
+            continue;
+          }
+          break;
+        }
         const m = LIST_LINE_RE.exec(lines[i]);
         if (!m) break;
         const ordered = /^\d+\.$/.test(m[2]);
+        const start = ordered ? Number.parseInt(m[2], 10) : undefined;
         let itemText = m[3];
         let checked: boolean | undefined;
         if (!ordered) {
@@ -1822,6 +1790,7 @@ function renderMarkdownNodes(text: string, opts: RenderNodesOptions): React.Reac
         items.push({
           indent: m[1].replace(/\t/g, '  ').length,
           ordered,
+          ...(start !== undefined && Number.isFinite(start) ? { start } : {}),
           text: itemText,
           ...(checked !== undefined ? { checked } : {}),
         });
@@ -1900,9 +1869,19 @@ const MarkdownBlock = React.memo<{
   text: string;
   blockIndex: number;
   headingIdPrefix?: string;
-}>(({ text, blockIndex, headingIdPrefix }) => {
+  streaming?: boolean;
+}>(({ text, blockIndex, headingIdPrefix, streaming = false }) => {
   const ctx = useContext(MarkdownRenderContext);
-  return <>{renderMarkdownNodes(text, { ctx, blockIndex, idPrefix: headingIdPrefix })}</>;
+  return (
+    <>
+      {renderMarkdownNodes(text, {
+        ctx,
+        blockIndex,
+        idPrefix: headingIdPrefix,
+        streaming,
+      })}
+    </>
+  );
 });
 
 const MarkdownInner: React.FC<MarkdownProps> = ({
@@ -1942,25 +1921,105 @@ const MarkdownInner: React.FC<MarkdownProps> = ({
     ],
   );
 
-  const blocks = useMemo(() => (text ? splitStableMarkdownBlocks(text) : []), [text]);
+  const streamCacheRef = useRef<{
+    lastNormalized: string;
+    lastBlocks: string[];
+    stablePrefixLen: number;
+    stablePrefixText: string;
+    stableBlocks: string[];
+  } | null>(null);
+
+  const blocks = useMemo(() => {
+    if (!text) {
+      streamCacheRef.current = null;
+      return [];
+    }
+    const normalized = text.indexOf('\r') >= 0 ? text.replace(/\r\n?/g, '\n') : text;
+    const cache = streamCacheRef.current;
+    if (cache && normalized === cache.lastNormalized) {
+      return cache.lastBlocks;
+    }
+
+    let nextBlocks: string[];
+    let nextStarts: number[];
+
+    if (
+      streaming &&
+      cache &&
+      cache.stablePrefixLen > 0 &&
+      normalized.length >= cache.stablePrefixLen &&
+      normalized.startsWith(cache.stablePrefixText)
+    ) {
+      const tail = splitMarkdownBlocksWithStarts(normalized.slice(cache.stablePrefixLen));
+      nextBlocks = cache.stableBlocks.concat(tail.blocks);
+      nextStarts = new Array<number>(nextBlocks.length);
+      for (let i = 0; i < tail.starts.length; i++) {
+        nextStarts[cache.stableBlocks.length + i] = cache.stablePrefixLen + tail.starts[i];
+      }
+    } else {
+      const full = splitMarkdownBlocksWithStarts(normalized);
+      nextBlocks = full.blocks;
+      nextStarts = full.starts;
+    }
+
+    if (streaming && nextBlocks.length >= 2) {
+      const lastIdx = nextBlocks.length - 1;
+      const stableCount = nextBlocks[lastIdx].includes('\n')
+        ? lastIdx
+        : nextBlocks.length >= 3
+          ? lastIdx - 1
+          : 0;
+      const stablePrefixLen =
+        stableCount > 0 && nextStarts[stableCount] !== undefined
+          ? nextStarts[stableCount]
+          : cache && stableCount === cache.stableBlocks.length
+            ? cache.stablePrefixLen
+            : 0;
+      const stablePrefixText =
+        cache && stablePrefixLen === cache.stablePrefixLen && stablePrefixLen > 0
+          ? cache.stablePrefixText
+          : stablePrefixLen > 0
+            ? normalized.slice(0, stablePrefixLen)
+            : '';
+      streamCacheRef.current = {
+        lastNormalized: normalized,
+        lastBlocks: nextBlocks,
+        stablePrefixLen,
+        stablePrefixText,
+        stableBlocks: stablePrefixLen > 0 ? nextBlocks.slice(0, stableCount) : [],
+      };
+    } else {
+      streamCacheRef.current = {
+        lastNormalized: normalized,
+        lastBlocks: nextBlocks,
+        stablePrefixLen: 0,
+        stablePrefixText: '',
+        stableBlocks: [],
+      };
+    }
+
+    return nextBlocks;
+  }, [text, streaming]);
 
   if (!text || blocks.length === 0) return null;
 
   const content = (
     <div className="md-body">
-      {blocks.map((block, idx) => (
-        <MarkdownBlock
-          key={idx}
-          text={block}
-          blockIndex={idx}
-          headingIdPrefix={headingIdPrefix}
-        />
-      ))}
+      {blocks.map((block, idx) => {
+        const deferCodeHighlight =
+          streaming && (block.indexOf('```') >= 0 || block.indexOf('~~~') >= 0);
+        return (
+          <MarkdownBlock
+            key={idx}
+            text={block}
+            blockIndex={idx}
+            headingIdPrefix={headingIdPrefix}
+            streaming={deferCodeHighlight}
+          />
+        );
+      })}
     </div>
   );
-
-  // Keep streaming prop accepted for caller contract compatibility
-  void streaming;
 
   if (hasExplicitOverrides) {
     return (

@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ANTIGRAVITY_MODELS,
   AVATAR_PRESETS,
@@ -6,10 +7,10 @@ import {
   CREW_TIER_META,
   DEFAULT_COMPLEX_CREW_MODEL,
   DEFAULT_CREW_MODEL,
+  DEFAULT_MODE,
   DEFAULT_MODEL,
   DEFAULT_THOUGHT_LEVEL,
   EFFORT_LABELS,
-  MODEL_GROUP_ORDER,
   getSupportedEfforts,
   isCustomModelId,
   resolveModelFamilies,
@@ -38,12 +39,34 @@ import {
   type WorktreeReviewKind,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
+import { groupModelFamilies } from '../modelGrouping';
 import { formatShortcut } from '../platform';
 import { getShortcutHelpSections } from '../shortcuts';
-import { AvatarStudio } from './AvatarStudio';
+import {
+  formatPickFolderError,
+  pathBasename,
+  toAcpThoughtLevel,
+  toEffortTier,
+} from '../utils/paths';
+import { type AvatarStudioHandle } from './AvatarStudio';
+import { registerEscapeHandler } from './chrome/overlayEscapeStack';
+import { OverflowFadeText } from './chrome/AnchoredPortalMenu';
+import {
+  CaptainIdentityFields,
+  CaptainWorkspaceField,
+} from './EditCaptainModal';
+import { ModalDialog } from './ModalDialog';
+import {
+  deriveModelSelectionMeta,
+  ModelEffortPopover,
+} from './chat/ModelEffortPopover';
+import { PermissionModeRadioGroup } from './chat/PermissionModePicker';
+import { WorkspacePickerPopover } from './chat/WorkspacePickerPopover';
 import {
   CaptainAvatar,
   IconAlertTriangle,
+  IconArrowUp,
+  IconBrandBadge,
   IconBranch,
   IconCheck,
   IconChevDown,
@@ -52,13 +75,18 @@ import {
   IconCloud,
   IconExternalLink,
   IconFolder,
+  IconLaptop,
+  IconPlus,
+  IconProviderLogo,
   IconRefresh,
   IconShield,
+  IconSliders,
   IconSparkles,
 } from './Icons';
 
 export type ModalState =
   | null
+  | { type: 'new_session'; initialWorkspacePath?: string; initialPrompt?: string }
   | { type: 'new_captain'; initialWorkspacePath?: string }
   | { type: 'promote_session'; sessionJam: Jam }
   | { type: 'dispatch_crew'; captainId: CaptainId; defaultTaskId?: TaskId }
@@ -81,20 +109,12 @@ export interface ModalsProps {
   recentWorkspaces: WorkspaceOption[];
   onClose: () => void;
   onCreatedCaptain: (captainId: CaptainId) => void;
+  onCreatedSession?: (sessionJamId: JamId) => void;
   onCreatedCrew?: (captainId: CaptainId, crewJamId: JamId) => void;
   onSelectCrew: (captainId: CaptainId, crewJamId: JamId) => void;
   onOpenNeedsYou: () => void;
-  onMerged?: (msg: string) => void;
+  onMerged?: (msg: string, archivedCrewJamId?: JamId) => void;
   onArchived?: (crewJamId: JamId) => void;
-}
-
-function formatPickFolderError(err: unknown): string {
-  const rec = err as { code?: string; message?: string } | null;
-  const msg = err instanceof Error ? err.message : rec?.message || String(err);
-  if (rec?.code === 'FORBIDDEN') {
-    return `所选目录无权访问（FORBIDDEN）：${msg}`;
-  }
-  return msg || '选择目录失败';
 }
 
 function extractConflictFiles(raw: unknown): string[] {
@@ -102,14 +122,7 @@ function extractConflictFiles(raw: unknown): string[] {
   return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
 }
 
-function thoughtLevelToEffort(raw?: string | null): EffortTier | null {
-  const clean = (raw ?? '').trim().toLowerCase();
-  if (clean === 'low' || clean === 'medium' || clean === 'high') return clean;
-  if (clean === 'xhigh' || clean === 'max') return 'max';
-  return null;
-}
-
-export const ModelFamilyEffortSelect: React.FC<{
+const ModelFamilyEffortSelect: React.FC<{
   label: string;
   value: string;
   thoughtLevel?: AcpThoughtLevel | string;
@@ -122,13 +135,13 @@ export const ModelFamilyEffortSelect: React.FC<{
   const supportedEfforts = getSupportedEfforts(family);
   const effort: EffortTier =
     isCustom && family.supportsThinking
-      ? (thoughtLevelToEffort(thoughtLevel) ?? splitEffort)
+      ? (toEffortTier(thoughtLevel) ?? splitEffort)
       : splitEffort;
   const groupedFamilies = useMemo(() => {
-    return MODEL_GROUP_ORDER.map((group) => ({
+    return groupModelFamilies(families).map(({ group, families: items }) => ({
       group,
-      items: families.filter((f) => f.group === group),
-    })).filter((g) => g.items.length > 0);
+      items,
+    }));
   }, [families]);
 
   return (
@@ -203,6 +216,7 @@ export const Modals: React.FC<ModalsProps> = ({
   recentWorkspaces,
   onClose,
   onCreatedCaptain,
+  onCreatedSession,
   onCreatedCrew,
   onSelectCrew,
   onOpenNeedsYou,
@@ -215,39 +229,35 @@ export const Modals: React.FC<ModalsProps> = ({
     setSubmitting(false);
   }, [modal]);
 
-  // Capture-phase Escape handler with stopPropagation + stopImmediatePropagation
-  // so closing any modal NEVER leaks through to ChatPane to deny a pending approval!
-  useEffect(() => {
-    if (!modal) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        if (!submitting) {
-          onClose();
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [modal, onClose, submitting]);
-
   if (!modal) return null;
 
+  const isNewSession = modal.type === 'new_session';
+
   return (
-    <div
-      className="modal-backdrop"
-      onClick={() => {
-        if (!submitting) onClose();
-      }}
+    <ModalDialog
+      open={Boolean(modal)}
+      busy={submitting}
+      onClose={onClose}
+      backdropClassName={isNewSession ? 'capy-newthread-backdrop' : undefined}
+      cardClassName={isNewSession ? 'capy-newthread-modal' : undefined}
+      ariaLabel={isNewSession ? '新会话' : undefined}
     >
-      <div
-        className="modal-card"
-        role="dialog"
-        aria-modal="true"
-        onClick={(e) => e.stopPropagation()}
-      >
+        {modal.type === 'new_session' && (
+          <NewSessionModal
+            initialWorkspacePath={modal.initialWorkspacePath}
+            initialPrompt={modal.initialPrompt}
+            settings={settings}
+            models={models}
+            recentWorkspaces={recentWorkspaces}
+            onBusyChange={setSubmitting}
+            onClose={onClose}
+            onCreated={(sessionJamId) => {
+              onClose();
+              onCreatedSession?.(sessionJamId);
+            }}
+          />
+        )}
+
         {modal.type === 'new_captain' && (
           <NewCaptainModal
             initialWorkspacePath={modal.initialWorkspacePath}
@@ -313,9 +323,9 @@ export const Modals: React.FC<ModalsProps> = ({
             settings={settings}
             onBusyChange={setSubmitting}
             onClose={onClose}
-            onMerged={(msg) => {
+            onMerged={(msg, archivedCrewJamId) => {
               onClose();
-              onMerged?.(msg);
+              onMerged?.(msg, archivedCrewJamId);
             }}
             onRebased={(captainId, crewJamId, msg) => {
               onClose();
@@ -349,8 +359,492 @@ export const Modals: React.FC<ModalsProps> = ({
         )}
 
         {modal.type === 'shortcuts_help' && <ShortcutsHelpModal onClose={onClose} />}
+    </ModalDialog>
+  );
+};
+
+/* ==========================================================================
+   0. 新建会话弹窗（Capy 720px Home > 新会话快捷弹窗）
+   ========================================================================== */
+
+function computeFloatingPopoverPos(
+  anchor: HTMLElement,
+  menu: HTMLElement,
+  preferAbove: boolean,
+): { left: number; top: number } {
+  const rect = anchor.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const pad = 8;
+
+  let left = rect.left;
+  if (left + menuRect.width > vw - pad) {
+    left = vw - menuRect.width - pad;
+  }
+  if (left < pad) left = pad;
+
+  let top = preferAbove ? rect.top - menuRect.height - 8 : rect.bottom + 6;
+  if (preferAbove && top < pad) {
+    top = rect.bottom + 6;
+  } else if (!preferAbove && top + menuRect.height > vh - pad) {
+    const above = rect.top - menuRect.height - 8;
+    if (above >= pad) top = above;
+  }
+  if (top + menuRect.height > vh - pad) {
+    top = Math.max(pad, vh - menuRect.height - pad);
+  }
+  if (top < pad) top = pad;
+  return { left, top };
+}
+
+const NewSessionModal: React.FC<{
+  initialWorkspacePath?: string;
+  initialPrompt?: string;
+  settings: AppSettings | null;
+  models: AntigravityModelInfo[];
+  recentWorkspaces: WorkspaceOption[];
+  onBusyChange: (busy: boolean) => void;
+  onClose: () => void;
+  onCreated: (sessionJamId: JamId) => void;
+}> = ({
+  initialWorkspacePath,
+  initialPrompt,
+  settings,
+  models,
+  recentWorkspaces,
+  onBusyChange,
+  onClose: _onClose,
+  onCreated,
+}) => {
+  const families = useMemo(
+    () =>
+      resolveModelFamilies(undefined, models.length > 0 ? models : ANTIGRAVITY_MODELS).families,
+    [models],
+  );
+  const [title, setTitle] = useState('');
+  const [prompt, setPrompt] = useState(initialPrompt ?? '');
+  const [workspacePath, setWorkspacePath] = useState(initialWorkspacePath?.trim() ?? '');
+  const [model, setModel] = useState(settings?.defaultModel || DEFAULT_MODEL);
+  const [thoughtLevel, setThoughtLevel] = useState<string>(
+    settings?.defaultThoughtLevel || DEFAULT_THOUGHT_LEVEL,
+  );
+  const [acpMode, setAcpMode] = useState<AcpMode>(
+    (settings?.defaultMode as AcpMode | undefined) || DEFAULT_MODE,
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [workspacePopoverTarget, setWorkspacePopoverTarget] = useState<'header' | 'toolbar' | null>(null);
+  const [slidersOpen, setSlidersOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState('');
+  const [slidersPos, setSlidersPos] = useState<{ left: number; top: number; ready: boolean }>({
+    left: 0,
+    top: 0,
+    ready: false,
+  });
+  const [modelPos, setModelPos] = useState<{ left: number; top: number; ready: boolean }>({
+    left: 0,
+    top: 0,
+    ready: false,
+  });
+
+  const projectBtnRef = useRef<HTMLButtonElement | null>(null);
+  const toolbarWsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const slidersBtnRef = useRef<HTMLButtonElement | null>(null);
+  const slidersPopoverRef = useRef<HTMLDivElement | null>(null);
+  const modelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onBusyChange(busy);
+  }, [busy, onBusyChange]);
+
+  const modelMeta = useMemo(
+    () =>
+      deriveModelSelectionMeta({
+        effectiveModelId: model,
+        families,
+        thoughtOverride: thoughtLevel,
+        fallbackThought: settings?.defaultThoughtLevel,
+      }),
+    [model, families, thoughtLevel, settings?.defaultThoughtLevel],
+  );
+
+  const matchedWorkspace = useMemo(() => {
+    const clean = workspacePath.trim();
+    if (!clean) return null;
+    return recentWorkspaces.find((ws) => ws.path === clean) ?? null;
+  }, [recentWorkspaces, workspacePath]);
+
+  const projectLabel = workspacePath.trim() ? pathBasename(workspacePath.trim()) || 'Home' : 'Home';
+  const toolbarWsLabel = workspacePath.trim() ? pathBasename(workspacePath.trim()) || 'Local' : 'Local';
+  const effortShort = EFFORT_LABELS[modelMeta.activeEffortTier]?.short ?? modelMeta.activeEffortTier;
+
+  useLayoutEffect(() => {
+    if (!slidersOpen) {
+      setSlidersPos((p) => (p.ready ? { ...p, ready: false } : p));
+      return;
+    }
+    const update = () => {
+      if (!slidersBtnRef.current || !slidersPopoverRef.current) return;
+      const next = computeFloatingPopoverPos(slidersBtnRef.current, slidersPopoverRef.current, true);
+      setSlidersPos({ ...next, ready: true });
+    };
+    const raf = window.requestAnimationFrame(update);
+    window.addEventListener('resize', update);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', update);
+    };
+  }, [slidersOpen]);
+
+  useLayoutEffect(() => {
+    if (!modelMenuOpen) {
+      setModelPos((p) => (p.ready ? { ...p, ready: false } : p));
+      return;
+    }
+    const update = () => {
+      if (!modelBtnRef.current || !modelPopoverRef.current) return;
+      const next = computeFloatingPopoverPos(modelBtnRef.current, modelPopoverRef.current, true);
+      setModelPos({ ...next, ready: true });
+    };
+    const raf = window.requestAnimationFrame(update);
+    window.addEventListener('resize', update);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', update);
+    };
+  }, [modelMenuOpen, modelQuery, model]);
+
+  useEffect(() => {
+    if (!slidersOpen && !modelMenuOpen) return;
+    const unregisterEsc = registerEscapeHandler(() => {
+      setSlidersOpen(false);
+      setModelMenuOpen(false);
+    });
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        slidersOpen &&
+        !slidersBtnRef.current?.contains(target) &&
+        !slidersPopoverRef.current?.contains(target)
+      ) {
+        setSlidersOpen(false);
+      }
+      if (
+        modelMenuOpen &&
+        !modelBtnRef.current?.contains(target) &&
+        !modelPopoverRef.current?.contains(target)
+      ) {
+        setModelMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => {
+      unregisterEsc();
+      document.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [slidersOpen, modelMenuOpen]);
+
+  const handlePickNativeFolder = async () => {
+    if (busy) return;
+    setError(null);
+    try {
+      const picked = await bridge.pickFolder(workspacePath.trim() || undefined, '选择会话项目目录');
+      if (picked) {
+        setWorkspacePath(picked);
+      }
+    } catch (err) {
+      setError(formatPickFolderError(err));
+    }
+  };
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const effectiveModelId = resolveModelId(
+        modelMeta.activeFamily.id,
+        modelMeta.activeEffortTier,
+        families,
+      );
+      const resolvedThought =
+        modelMeta.isActiveCustomModel && !modelMeta.customSupportsThinking
+          ? undefined
+          : toAcpThoughtLevel(modelMeta.currentThoughtValue) ?? 'high';
+      const res = await bridge.createSession({
+        title: title.trim() || undefined,
+        workspacePath: workspacePath.trim() || undefined,
+        model: effectiveModelId,
+        acpThoughtLevel: resolvedThought,
+        acpMode,
+      });
+      const cleanPrompt = prompt.trim();
+      if (cleanPrompt) {
+        await bridge.sendMessage({
+          jamId: res.jam.id,
+          text: cleanPrompt,
+          delivery: 'queue',
+          model: effectiveModelId,
+          acpThoughtLevel: resolvedThought,
+          acpMode,
+        });
+      }
+      onCreated(res.jam.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      className="capy-newthread-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          void submit();
+        }
+      }}
+    >
+      <div className="capy-newthread-header">
+        <button
+          ref={projectBtnRef}
+          type="button"
+          className="capy-newthread-project-btn"
+          disabled={busy}
+          title={workspacePath.trim() || '选择项目工作目录'}
+          aria-expanded={workspacePopoverTarget === 'header'}
+          onClick={() => {
+            setSlidersOpen(false);
+            setModelMenuOpen(false);
+            setWorkspacePopoverTarget((t) => (t === 'header' ? null : 'header'));
+          }}
+        >
+          {matchedWorkspace?.branch ? <IconBranch size={14} /> : <IconFolder size={14} />}
+          <OverflowFadeText className="capy-newthread-project-label">{projectLabel}</OverflowFadeText>
+        </button>
+        <IconChevRight size={14} className="capy-newthread-chev" />
+        <input
+          type="text"
+          className="capy-newthread-title-input"
+          value={title}
+          disabled={busy}
+          placeholder="新会话"
+          aria-label="会话标题"
+          onChange={(e) => setTitle(e.target.value)}
+        />
       </div>
-    </div>
+
+      <div className="capy-newthread-divider" />
+
+      <div className="capy-newthread-body">
+        <textarea
+          autoFocus
+          className="capy-newthread-textarea"
+          rows={5}
+          value={prompt}
+          disabled={busy}
+          placeholder="问点什么，输入 / 使用命令，@ 引用上下文"
+          onChange={(e) => setPrompt(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !e.altKey) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
+        />
+
+        {error && <div className="error-banner">{error}</div>}
+
+        <div className="capy-newthread-toolbar">
+          <div className="capy-newthread-toolbar-left">
+            <button
+              type="button"
+              className="capy-newthread-tool-btn"
+              disabled={busy}
+              title="选择本地项目文件夹"
+              aria-label="选择本地项目文件夹"
+              onClick={() => void handlePickNativeFolder()}
+            >
+              <IconPlus size={14} />
+            </button>
+            <button
+              ref={slidersBtnRef}
+              type="button"
+              className={`capy-newthread-tool-btn ${slidersOpen ? 'is-active' : ''}`}
+              disabled={busy}
+              title={`权限模式：${acpMode}`}
+              aria-label="权限模式"
+              aria-expanded={slidersOpen}
+              onClick={() => {
+                setWorkspacePopoverTarget(null);
+                setModelMenuOpen(false);
+                setSlidersOpen((v) => !v);
+              }}
+            >
+              <IconSliders size={14} />
+            </button>
+            <button
+              ref={toolbarWsBtnRef}
+              type="button"
+              className={`capy-newthread-ws-btn ${workspacePopoverTarget === 'toolbar' ? 'is-active' : ''}`}
+              disabled={busy}
+              title={workspacePath.trim() || '绑定本地工作目录'}
+              aria-expanded={workspacePopoverTarget === 'toolbar'}
+              onClick={() => {
+                setSlidersOpen(false);
+                setModelMenuOpen(false);
+                setWorkspacePopoverTarget((t) => (t === 'toolbar' ? null : 'toolbar'));
+              }}
+            >
+              <IconLaptop size={14} />
+              <OverflowFadeText className="capy-newthread-ws-label">{toolbarWsLabel}</OverflowFadeText>
+              <span className="capy-home-env-dot" aria-hidden="true" />
+              <IconChevDown size={14} />
+            </button>
+          </div>
+
+          <div className="capy-newthread-toolbar-right">
+            <button
+              ref={modelBtnRef}
+              type="button"
+              className={`capy-newthread-model-btn ${modelMenuOpen ? 'is-active' : ''}`}
+              disabled={busy}
+              aria-expanded={modelMenuOpen}
+              onClick={() => {
+                setWorkspacePopoverTarget(null);
+                setSlidersOpen(false);
+                setModelMenuOpen((v) => !v);
+              }}
+            >
+              <IconProviderLogo provider={modelMeta.activeFamily.group} size={14} />
+              <span className="capy-newthread-model-name">{modelMeta.activeFamily.displayName}</span>
+              {modelMeta.canAdjustEffort && (
+                <span className="capy-newthread-effort">{effortShort}</span>
+              )}
+              <IconChevDown size={14} />
+            </button>
+            <button
+              type="submit"
+              className="capy-newthread-send-btn"
+              disabled={busy}
+              aria-label="开始会话"
+              title="开始会话"
+            >
+              <IconArrowUp size={14} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="capy-newthread-footer">
+        <span className="capy-newthread-brand" aria-hidden="true">
+          <IconBrandBadge size={16} />
+        </span>
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">↵</kbd>
+            <span>开始</span>
+          </span>
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+        </div>
+      </div>
+
+      <WorkspacePickerPopover
+        open={workspacePopoverTarget !== null}
+        anchorRef={workspacePopoverTarget === 'header' ? projectBtnRef : toolbarWsBtnRef}
+        workspacePath={workspacePath}
+        recentWorkspaces={recentWorkspaces}
+        busy={busy}
+        title={workspacePopoverTarget === 'header' ? '选择项目目录' : '绑定工作区目录'}
+        onClose={() => setWorkspacePopoverTarget(null)}
+        onBindPath={(nextPath) => setWorkspacePath(nextPath)}
+        onPickNativeFolder={handlePickNativeFolder}
+        onClearWorkspace={() => setWorkspacePath('')}
+      />
+
+      {modelMenuOpen && (
+        <ModelEffortPopover
+          popoverRef={modelPopoverRef}
+          portal
+          style={{
+            position: 'fixed',
+            left: modelPos.left,
+            top: modelPos.top,
+            right: 'auto',
+            bottom: 'auto',
+            opacity: modelPos.ready ? 1 : 0,
+            zIndex: 'var(--z-popover)' as unknown as number,
+          }}
+          families={families}
+          activeFamily={modelMeta.activeFamily}
+          isActiveCustomModel={modelMeta.isActiveCustomModel}
+          customSupportsThinking={modelMeta.customSupportsThinking}
+          supportedEfforts={modelMeta.supportedEfforts}
+          hasDynamicThoughtOptions={modelMeta.hasDynamicThoughtOptions}
+          canAdjustEffort={modelMeta.canAdjustEffort}
+          currentThoughtValue={modelMeta.currentThoughtValue}
+          activeEffortTier={modelMeta.activeEffortTier}
+          orchestratorConfig={settings?.orchestratorConfig}
+          modelQuery={modelQuery}
+          onModelQueryChange={setModelQuery}
+          onSelectModelFamily={(fam) => {
+            const nextId = resolveModelId(fam.id, modelMeta.activeEffortTier, families);
+            setModel(nextId);
+            if (!fam.isCustom || fam.supportsThinking) {
+              const tier = splitModelId(nextId, families).effort;
+              setThoughtLevel(toAcpThoughtLevel(tier) ?? 'high');
+            }
+          }}
+          onSelectThoughtLevel={(acpVal, tier) => {
+            setThoughtLevel(toAcpThoughtLevel(acpVal) ?? 'high');
+            setModel(resolveModelId(modelMeta.activeFamily.id, tier, families));
+          }}
+        />
+      )}
+
+      {slidersOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={slidersPopoverRef}
+            className="popover-menu capy-newthread-sliders-popover"
+            role="dialog"
+            aria-label="新会话权限模式"
+            style={{
+              position: 'fixed',
+              left: slidersPos.left,
+              top: slidersPos.top,
+              opacity: slidersPos.ready ? 1 : 0,
+              zIndex: 'var(--z-popover)' as unknown as number,
+            }}
+          >
+            <div className="popover-section-label">执行权限模式</div>
+            <PermissionModeRadioGroup
+              value={acpMode}
+              ariaLabel="新会话权限模式"
+              onChange={(nextMode) => {
+                setAcpMode(nextMode);
+                setSlidersOpen(false);
+              }}
+            />
+          </div>,
+          document.body,
+        )}
+    </form>
   );
 };
 
@@ -382,7 +876,7 @@ const NewCaptainModal: React.FC<{
   );
 
   const initialName = initialWorkspacePath
-    ? initialWorkspacePath.split(/[\\/]/).filter(Boolean).pop()?.slice(0, CAPTAIN_ALIAS_MAX_LEN) || ''
+    ? pathBasename(initialWorkspacePath).slice(0, CAPTAIN_ALIAS_MAX_LEN) || ''
     : '';
 
   const [avatar, setAvatar] = useState<string>(AVATAR_PRESETS[0].id);
@@ -391,6 +885,8 @@ const NewCaptainModal: React.FC<{
   const [aliasTouched, setAliasTouched] = useState(Boolean(initialName));
   const [description, setDescription] = useState('');
   const [workspacePath, setWorkspacePath] = useState(initialWorkspacePath ?? '');
+  const [workspaceSectionOpen, setWorkspaceSectionOpen] = useState(Boolean(initialWorkspacePath));
+  const [acpMode, setAcpMode] = useState<string>(() => settings?.defaultMode || DEFAULT_MODE);
   const [model, setModel] = useState(settings?.defaultModel || DEFAULT_MODEL);
   const [thoughtLevel, setThoughtLevel] = useState(() => {
     const raw = settings?.defaultThoughtLevel || 'high';
@@ -400,6 +896,7 @@ const NewCaptainModal: React.FC<{
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const avatarStudioRef = useRef<AvatarStudioHandle | null>(null);
 
   const anyBusy = busy || avatarUploading;
 
@@ -419,7 +916,7 @@ const NewCaptainModal: React.FC<{
       if (picked) {
         setWorkspacePath(picked);
         if (!aliasTouched) {
-          const folderName = picked.split(/[\\/]/).filter(Boolean).pop();
+          const folderName = pathBasename(picked);
           if (folderName) setAlias(Array.from(folderName).slice(0, CAPTAIN_ALIAS_MAX_LEN).join(''));
         }
       }
@@ -440,15 +937,19 @@ const NewCaptainModal: React.FC<{
     setBusy(true);
     setError(null);
     try {
+      const resolvedAvatar = avatarStudioRef.current
+        ? await avatarStudioRef.current.commitPendingAvatar()
+        : avatar;
       const cleanAccent = accentColor.trim();
       const res = await bridge.createCaptain({
         alias: cleanAlias,
-        avatar,
+        avatar: resolvedAvatar,
         ...(cleanAccent ? { accentColor: cleanAccent } : {}),
         description: description.trim() || undefined,
         defaultWorkspacePath: workspacePath.trim() || undefined,
         model,
         acpThoughtLevel: thoughtLevel === 'max' ? 'xhigh' : thoughtLevel,
+        acpMode: acpMode || undefined,
       });
       onCreated(res.captain.jamId);
     } catch (err) {
@@ -479,97 +980,62 @@ const NewCaptainModal: React.FC<{
         </button>
       </div>
 
-      {/* 名称 */}
-      <label className="form-label">
-        <span>船长名称</span>
-        <input
-          className="field-input"
-          autoFocus
-          maxLength={CAPTAIN_ALIAS_MAX_LEN}
-          value={alias}
-          disabled={busy}
-          onChange={(e) => {
-            setAliasTouched(true);
-            setAlias(e.target.value);
+      <CaptainIdentityFields
+        alias={alias}
+        onAliasChange={(next) => {
+          setAliasTouched(true);
+          setAlias(next);
+        }}
+        aliasPlaceholder="例如：架构总管 / 前端船长 / agy-captain"
+        avatar={avatar}
+        onAvatarChange={setAvatar}
+        accentColor={accentColor}
+        onAccentColorChange={setAccentColor}
+        avatarLabel="船长头像与主题色"
+        avatarMode="compact"
+        avatarCaptainName={alias}
+        avatarStudioRef={avatarStudioRef}
+        onAvatarUploadingChange={setAvatarUploading}
+        description={description}
+        onDescriptionChange={setDescription}
+        descriptionLabel="职责定位（可选，自动写入船长 AGENTS.md）"
+        descriptionPlaceholder="例如：负责 Go 桌面壳层与 React 工作台架构拆单，验收前必须跑完单测与类型检查"
+        busy={busy}
+      />
+
+      {/* 默认工作目录（默认收纳为可选项，船长可全局统筹无需强制绑定） */}
+      {workspaceSectionOpen || workspacePath.trim() ? (
+        <CaptainWorkspaceField
+          label="默认项目目录（选填，留空则全局 Drive 统筹）"
+          placeholder="留空则跨项目自由统筹与持久化到船长专属 Drive…"
+          workspacePath={workspacePath}
+          onWorkspacePathChange={setWorkspacePath}
+          recentWorkspaces={recentWorkspaces}
+          allowClear
+          onSelectRecentWorkspace={(ws, active) => {
+            const next = active ? '' : ws.path;
+            setWorkspacePath(next);
+            if (!aliasTouched && next) {
+              setAlias(Array.from(ws.name).slice(0, CAPTAIN_ALIAS_MAX_LEN).join(''));
+            }
           }}
-          placeholder="例如：架构总管 / 前端船长 / agy-captain"
+          disabled={anyBusy}
+          pickingFolder={pickingFolder}
+          onPickFolder={() => void handlePickFolder()}
         />
-      </label>
-
-      {/* 头像工坊（图标 / Emoji / 文字 / 自定义图片 + 主题色） */}
-      <div className="form-label">
-        <span>船长头像与主题色</span>
-        <AvatarStudio
-          avatar={avatar}
-          accentColor={accentColor}
-          captainName={alias}
-          mode="compact"
-          disabled={busy}
-          onAvatarChange={setAvatar}
-          onAccentColorChange={setAccentColor}
-          onUploadingChange={setAvatarUploading}
-        />
-      </div>
-
-      {/* 职责定位（可选，写入 AGENTS.md） */}
-      <label className="form-label">
-        <span>职责定位（可选，自动写入船长 AGENTS.md）</span>
-        <textarea
-          className="field-textarea"
-          rows={2}
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder="例如：负责 Go 桌面壳层与 React 工作台架构拆单，验收前必须跑完单测与类型检查"
-        />
-      </label>
-
-      {/* 默认工作目录 */}
-      <div className="form-label">
-        <span>默认工作目录（选填）</span>
-        <div className="input-with-picker">
-          <input
-            className="field-input"
-            value={workspacePath}
-            onChange={(e) => setWorkspacePath(e.target.value)}
-            placeholder="留空则安全落到船长专属 Drive 目录…"
-          />
-          <button
-            type="button"
-            className="btn-pick-folder"
-            disabled={anyBusy || pickingFolder}
-            onClick={() => void handlePickFolder()}
-          >
-            <IconFolder size={13} />
-            <span>{pickingFolder ? '选择中…' : '选择目录…'}</span>
-          </button>
-        </div>
-        {recentWorkspaces.length > 0 && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 4 }}>
-            {recentWorkspaces.slice(0, 5).map((ws) => {
-              const active = workspacePath.trim().toLowerCase() === ws.path.toLowerCase();
-              return (
-                <button
-                  key={ws.path}
-                  type="button"
-                  className={`btn sm ${active ? 'primary' : ''}`}
-                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                  title={ws.path}
-                  onClick={() => {
-                    const next = active ? '' : ws.path;
-                    setWorkspacePath(next);
-                    if (!aliasTouched && next) {
-                      setAlias(Array.from(ws.name).slice(0, CAPTAIN_ALIAS_MAX_LEN).join(''));
-                    }
-                  }}
-                >
-                  <IconFolder size={11} />
-                  <span>{ws.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      ) : (
+        <button
+          type="button"
+          className="capy-modal-toggle-row"
+          onClick={() => setWorkspaceSectionOpen(true)}
+        >
+          <IconFolder size={13} />
+          <span>可选：绑定默认项目目录（默认全局 Drive 统筹）</span>
+          <span style={{ marginLeft: 'auto', display: 'inline-flex' }}>
+            <IconChevRight size={11.5} />
+          </span>
+        </button>
+      )}
 
       {/* 默认模型 */}
       <ModelFamilyEffortSelect
@@ -583,12 +1049,30 @@ const NewCaptainModal: React.FC<{
         }}
       />
 
+      {/* 默认权限模式 */}
+      <div className="form-label">
+        <span>默认执行权限模式</span>
+        <PermissionModeRadioGroup
+          value={acpMode}
+          disabled={busy}
+          ariaLabel="默认执行权限模式"
+          onChange={(nextMode) => setAcpMode(nextMode)}
+        />
+      </div>
+
       {error && <div className="error-banner">{error}</div>}
 
       <div className="modal-footer">
-        <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · {formatShortcut('Enter')} 创建
-        </span>
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">{formatShortcut('Enter')}</kbd>
+            <span>创建</span>
+          </span>
+        </div>
         <button type="button" className="btn ghost" disabled={anyBusy} onClick={onClose}>
           取消
         </button>
@@ -620,6 +1104,7 @@ const PromoteSessionModal: React.FC<{
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const avatarStudioRef = useRef<AvatarStudioHandle | null>(null);
 
   const anyBusy = busy || avatarUploading;
 
@@ -637,11 +1122,14 @@ const PromoteSessionModal: React.FC<{
     setBusy(true);
     setError(null);
     try {
+      const resolvedAvatar = avatarStudioRef.current
+        ? await avatarStudioRef.current.commitPendingAvatar()
+        : avatar;
       const res = await bridge.promoteSessionToCaptain({
         sessionId: sessionJam.id,
         alias: cleanAlias,
         description: description.trim() || undefined,
-        avatar,
+        avatar: resolvedAvatar,
       });
       const cleanAccent = accentColor.trim();
       if (cleanAccent) {
@@ -692,53 +1180,39 @@ const PromoteSessionModal: React.FC<{
         </div>
       </div>
 
-      {/* 船长名称 */}
-      <label className="form-label">
-        <span>船长名称</span>
-        <input
-          className="field-input"
-          autoFocus
-          maxLength={CAPTAIN_ALIAS_MAX_LEN}
-          value={alias}
-          disabled={busy}
-          onChange={(e) => setAlias(e.target.value)}
-          placeholder="例如：架构总管 / 前端船长"
-        />
-      </label>
-
-      {/* 头像工坊（图标 / Emoji / 文字 / 自定义图片 + 主题色） */}
-      <div className="form-label">
-        <span>船长头像与主题色</span>
-        <AvatarStudio
-          avatar={avatar}
-          accentColor={accentColor}
-          captainName={alias}
-          mode="compact"
-          disabled={busy}
-          onAvatarChange={setAvatar}
-          onAccentColorChange={setAccentColor}
-          onUploadingChange={setAvatarUploading}
-        />
-      </div>
-
-      {/* 职责定位（写入 AGENTS.md） */}
-      <label className="form-label">
-        <span>职责定位（可选，自动写入船长 AGENTS.md）</span>
-        <textarea
-          className="field-textarea"
-          rows={2}
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder="例如：负责该项目的需求拆解与并行船员调度，交付前必须运行类型检查与单测"
-        />
-      </label>
+      <CaptainIdentityFields
+        alias={alias}
+        onAliasChange={setAlias}
+        aliasPlaceholder="例如：架构总管 / 前端船长"
+        avatar={avatar}
+        onAvatarChange={setAvatar}
+        accentColor={accentColor}
+        onAccentColorChange={setAccentColor}
+        avatarLabel="船长头像与主题色"
+        avatarMode="compact"
+        avatarCaptainName={alias}
+        avatarStudioRef={avatarStudioRef}
+        onAvatarUploadingChange={setAvatarUploading}
+        description={description}
+        onDescriptionChange={setDescription}
+        descriptionLabel="职责定位（可选，自动写入船长 AGENTS.md）"
+        descriptionPlaceholder="例如：负责该项目的需求拆解与并行船员调度，交付前必须运行类型检查与单测"
+        busy={busy}
+      />
 
       {error && <div className="error-banner">{error}</div>}
 
       <div className="modal-footer">
-        <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · {formatShortcut('Enter')} 升级
-        </span>
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">{formatShortcut('Enter')}</kbd>
+            <span>升级</span>
+          </span>
+        </div>
         <button type="button" className="btn ghost" disabled={anyBusy} onClick={onClose}>
           取消
         </button>
@@ -777,19 +1251,11 @@ const QUICK_SKILL_CHIPS: Array<{ name: string; label: string; hint: string; isNa
   { name: 'deslop', label: '/deslop', hint: '清理冗余代码与废话注释' },
 ];
 
-function normalizeThoughtForDispatch(raw?: string | null): AcpThoughtLevel {
-  const clean = (raw ?? '').trim().toLowerCase();
-  if (clean === 'low' || clean === 'medium' || clean === 'high' || clean === 'xhigh') {
-    return clean;
-  }
-  if (clean === 'max') return 'xhigh';
-  return 'high';
-}
-
 function resolveCrewProfileForRole(
   role: CrewRole,
   settings: AppSettings | null,
   captain: CaptainMeta | null,
+  captainJam?: Jam | null,
 ): {
   model: string;
   thoughtLevel: AcpThoughtLevel;
@@ -809,20 +1275,26 @@ function resolveCrewProfileForRole(
     settings?.defaultModel ||
     DEFAULT_CREW_MODEL;
 
-  const thoughtLevel = normalizeThoughtForDispatch(
-    capRole?.thoughtLevel ||
-      capDef?.thoughtLevel ||
-      globalRole?.thoughtLevel ||
-      globalDef?.thoughtLevel ||
-      settings?.defaultThoughtLevel,
-  );
+  const thoughtLevel =
+    toAcpThoughtLevel(
+      capRole?.thoughtLevel ||
+        capDef?.thoughtLevel ||
+        globalRole?.thoughtLevel ||
+        globalDef?.thoughtLevel ||
+        settings?.defaultThoughtLevel,
+    ) ?? 'high';
+
+  const fallbackDefaultMode = settings?.defaultMode?.trim() || DEFAULT_MODE;
+  const rawCapMode = captainJam?.acpMode?.trim() || '';
+  const captainExplicitMode =
+    rawCapMode && rawCapMode !== fallbackDefaultMode ? rawCapMode : '';
 
   const mode = (capRole?.mode ||
     capDef?.mode ||
     globalRole?.mode ||
+    captainExplicitMode ||
     globalDef?.mode ||
-    settings?.defaultMode ||
-    'auto') as AcpMode;
+    fallbackDefaultMode) as AcpMode;
 
   const rawTarget = (capRole?.executionTarget ||
     capDef?.executionTarget ||
@@ -883,18 +1355,18 @@ function resolveTierPreviewProfile(
       capDef?.model?.trim() ||
       globalDef?.model?.trim() ||
       DEFAULT_CREW_MODEL;
-    const thoughtLevel = normalizeThoughtForDispatch(
-      routing.standard?.thoughtLevel ||
-        capDef?.thoughtLevel ||
-        globalDef?.thoughtLevel ||
-        DEFAULT_THOUGHT_LEVEL,
-    );
+    const thoughtLevel =
+      toAcpThoughtLevel(
+        routing.standard?.thoughtLevel ||
+          capDef?.thoughtLevel ||
+          globalDef?.thoughtLevel ||
+          DEFAULT_THOUGHT_LEVEL,
+      ) ?? 'high';
     return { model, thoughtLevel };
   }
   const model = routing.complex?.model?.trim() || DEFAULT_COMPLEX_CREW_MODEL;
-  const thoughtLevel = normalizeThoughtForDispatch(
-    routing.complex?.thoughtLevel || DEFAULT_THOUGHT_LEVEL,
-  );
+  const thoughtLevel =
+    toAcpThoughtLevel(routing.complex?.thoughtLevel || DEFAULT_THOUGHT_LEVEL) ?? 'high';
   return { model, thoughtLevel };
 }
 
@@ -930,12 +1402,13 @@ const DispatchCrewModal: React.FC<{
   );
 
   const initialTask = defaultTaskId ? tasks.find((t) => t.id === defaultTaskId) : undefined;
+  const captainJam = captain ? jams.find((j) => j.id === captain.jamId) ?? null : null;
   const initialWorkspace =
     captain?.defaultWorkspacePath ||
     recentWorkspaces.find((w) => w.isGit)?.path ||
     recentWorkspaces[0]?.path ||
     '';
-  const initialProfile = resolveCrewProfileForRole('coder', settings, captain);
+  const initialProfile = resolveCrewProfileForRole('coder', settings, captain, captainJam);
   const difficultyRouting = resolveEffectiveDifficultyRouting(settings, captain);
   const remoteSshEnabled = Boolean(settings?.remoteSsh?.enabled && settings?.remoteSsh?.host?.trim());
 
@@ -978,7 +1451,7 @@ const DispatchCrewModal: React.FC<{
   const handleSelectRole = (nextRole: CrewRole) => {
     setRole(nextRole);
     const preset = CREW_ROLE_PRESETS.find((p) => p.role === nextRole);
-    const prof = resolveCrewProfileForRole(nextRole, settings, captain);
+    const prof = resolveCrewProfileForRole(nextRole, settings, captain, captainJam);
     const nextLocked = Boolean(getLockedRoleModel(nextRole, settings, captain));
     const effectiveTier = nextLocked ? undefined : selectedTier;
     if (nextLocked && selectedTier !== undefined) {
@@ -1241,17 +1714,17 @@ const DispatchCrewModal: React.FC<{
         />
       </label>
 
-      {/* 附加指令 / Poteto 技能快捷多选胶囊 */}
+      {/* 附加指令 / Poteto 技能快捷多选 */}
       <div className="form-label">
         <span>附加指令 / Poteto 技能（可多选）</span>
-        <div className="capy-skill-chips">
+        <div className="capy-modal-skill-grid">
           {QUICK_SKILL_CHIPS.map((chip) => {
             const active = selectedSkills.includes(chip.name);
             return (
               <button
                 key={chip.name}
                 type="button"
-                className={`capy-skill-chip ${active ? 'active' : ''}`}
+                className={`capy-modal-skill-btn ${active ? 'active' : ''}`}
                 title={chip.hint}
                 onClick={() => toggleSkill(chip.name)}
               >
@@ -1386,7 +1859,7 @@ const DispatchCrewModal: React.FC<{
 
       {/* 隔离 Worktree 开关 */}
       <label
-        className="capy-modal-switch-row"
+        className="capy-modal-option-row"
         style={{
           cursor: executionTarget === 'remote_ssh' ? 'not-allowed' : 'pointer',
           opacity: executionTarget === 'remote_ssh' ? 0.6 : 1,
@@ -1447,19 +1920,14 @@ const DispatchCrewModal: React.FC<{
                     setThoughtLevel(effort === 'max' ? 'xhigh' : effort);
                   }}
                 />
-                <label className="form-label">
+                <div className="form-label">
                   <span>ACP 权限模式</span>
-                  <select
-                    className="field-select"
+                  <PermissionModeRadioGroup
                     value={mode}
-                    onChange={(e) => setMode(e.target.value as AcpMode)}
-                  >
-                    <option value="auto">全自动 (auto · 推荐)</option>
-                    <option value="accept-edits">自动编辑 (accept-edits)</option>
-                    <option value="default">默认询问 (default)</option>
-                    <option value="plan">规划只读 (plan)</option>
-                  </select>
-                </label>
+                    ariaLabel="ACP 权限模式"
+                    onChange={(nextMode) => setMode(nextMode)}
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -1475,9 +1943,16 @@ const DispatchCrewModal: React.FC<{
       {error && <div className="error-banner">{error}</div>}
 
       <div className="modal-footer">
-        <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · {formatShortcut('Enter')} 派发
-        </span>
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">{formatShortcut('Enter')}</kbd>
+            <span>派发</span>
+          </span>
+        </div>
         <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
           取消
         </button>
@@ -1504,7 +1979,7 @@ const MergeWorktreeModal: React.FC<{
   settings: AppSettings | null;
   onBusyChange: (busy: boolean) => void;
   onClose: () => void;
-  onMerged: (msg: string) => void;
+  onMerged: (msg: string, archivedCrewJamId?: JamId) => void;
   onRebased: (captainId: CaptainId, crewJamId: JamId, msg: string) => void;
   onOpenReviewCrew: (captainId: CaptainId, crewJamId: JamId, msg?: string) => void;
 }> = ({
@@ -1525,8 +2000,10 @@ const MergeWorktreeModal: React.FC<{
   const [archiveCrew, setArchiveCrew] = useState(true);
   const [busy, setBusy] = useState(false);
   const [rebasing, setRebasing] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   const [dispatchingReview, setDispatchingReview] = useState<WorktreeReviewKind | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [nothingToMerge, setNothingToMerge] = useState(false);
   const [conflicted, setConflicted] = useState(false);
   const [conflictFiles, setConflictFiles] = useState<string[]>([]);
   const [reviewBlocked, setReviewBlocked] = useState(false);
@@ -1538,8 +2015,8 @@ const MergeWorktreeModal: React.FC<{
   const capId = crewJam.captainId || worktree.captainId || '';
 
   useEffect(() => {
-    onBusyChange(busy || rebasing || dispatchingReview !== null);
-  }, [busy, rebasing, dispatchingReview, onBusyChange]);
+    onBusyChange(busy || rebasing || discarding || dispatchingReview !== null);
+  }, [busy, rebasing, discarding, dispatchingReview, onBusyChange]);
 
   const handleDispatchReview = async (kind: WorktreeReviewKind) => {
     if (busy || rebasing || dispatchingReview) return;
@@ -1564,9 +2041,10 @@ const MergeWorktreeModal: React.FC<{
   };
 
   const executeMerge = async () => {
-    if (busy || rebasing || dispatchingReview) return;
+    if (busy || rebasing || discarding || dispatchingReview) return;
     setBusy(true);
     setError(null);
+    setNothingToMerge(false);
     setConflicted(false);
     setConflictFiles([]);
     try {
@@ -1605,6 +2083,7 @@ const MergeWorktreeModal: React.FC<{
       const taskNote = res.completedTask ? `，并已自动完结任务 ${res.completedTask.code}` : '';
       onMerged(
         `已通过 ${strategy === 'squash' ? 'Squash' : 'Merge --no-ff'} 合并 (${sha})${taskNote}`,
+        archiveCrew ? crewJam.id : undefined,
       );
     } catch (err) {
       const errRec = err as {
@@ -1612,6 +2091,15 @@ const MergeWorktreeModal: React.FC<{
         message?: string;
         data?: { conflictFiles?: unknown; detail?: string };
       } | null;
+      if (errRec?.code === 'NOTHING_TO_MERGE') {
+        setNothingToMerge(true);
+        setError(
+          errRec?.message ||
+            (err instanceof Error ? err.message : '') ||
+            '当前隔离分支相比主分支没有新增代码变更，无需合并，可直接放弃并回收工作树。',
+        );
+        return;
+      }
       const errFiles = extractConflictFiles(errRec?.data?.conflictFiles);
       if (errFiles.length > 0 || errRec?.code === 'CONFLICT') {
         setConflicted(true);
@@ -1650,7 +2138,25 @@ const MergeWorktreeModal: React.FC<{
     }
   };
 
-  const anyBusy = busy || rebasing || dispatchingReview !== null;
+  const handleDiscardWorktree = async () => {
+    if (busy || rebasing || discarding || dispatchingReview) return;
+    setDiscarding(true);
+    setError(null);
+    try {
+      await bridge.discardWorktree(worktree.id, true, true);
+      onMerged('已放弃无变更工作树并完成回收');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('新增改动') || msg.includes('未合并提交') || msg.includes('WORKTREE_DIRTY')) {
+        setNothingToMerge(false);
+      }
+      setError(msg);
+    } finally {
+      setDiscarding(false);
+    }
+  };
+
+  const anyBusy = busy || rebasing || discarding || dispatchingReview !== null;
 
   return (
     <form
@@ -1873,12 +2379,41 @@ const MergeWorktreeModal: React.FC<{
         </div>
       )}
 
-      {error && <div className="error-banner">{error}</div>}
+      {nothingToMerge ? (
+        <div
+          className="capy-review-gate-card is-none"
+          role="status"
+          style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+        >
+          <div style={{ fontSize: 12.5, color: 'var(--fg-secondary)' }}>
+            {error || '当前隔离分支相比主分支没有新增代码变更，无需执行合并。'}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn sm danger"
+              disabled={anyBusy}
+              onClick={() => void handleDiscardWorktree()}
+            >
+              <span>{discarding ? '回收中…' : '直接放弃并回收工作树'}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        error && <div className="error-banner">{error}</div>
+      )}
 
       <div className="modal-footer">
-        <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', marginRight: 'auto' }}>
-          Esc 关闭 · {formatShortcut('Enter')} 合并
-        </span>
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">{formatShortcut('Enter')}</kbd>
+            <span>合并</span>
+          </span>
+        </div>
         <button type="button" className="btn ghost" disabled={anyBusy} onClick={onClose}>
           取消
         </button>
@@ -1934,7 +2469,15 @@ const ConfirmDirtyArchiveModal: React.FC<{
       <div className="modal-header">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, color: 'var(--warning)' }}>
           <IconAlertTriangle size={15} />
-          <span>检测到未提交代码变更</span>
+          <span>
+            {dirty.total > 0 && (dirty.unmergedCommits ?? 0) > 0
+              ? '检测到未提交改动与未合入提交'
+              : (dirty.unmergedCommits ?? 0) > 0 && dirty.total === 0
+                ? '检测到未合并到主干的分支提交'
+                : dirty.unmergedCommitsUnknown
+                  ? '未能确认该分支是否存在未合入提交'
+                  : '检测到未提交代码变更'}
+          </span>
         </span>
         <button type="button" className="icon-btn sm" disabled={busy} onClick={onClose}>
           <IconClose size={13} />
@@ -1943,9 +2486,30 @@ const ConfirmDirtyArchiveModal: React.FC<{
 
       <div style={{ fontSize: 13, color: 'var(--fg-secondary)', lineHeight: 1.55 }}>
         船员 <strong>{crewJam.code}</strong>
-        {worktree ? `（分支 ${worktree.branch}）` : ''} 仍有{' '}
-        <strong>{dirty.total}</strong> 处未提交改动（已修改 {dirty.modified} · 未跟踪{' '}
-        {dirty.untracked}）。建议先审查 Diff 并合并，或确认强制归档。
+        {worktree ? `（分支 ${worktree.branch}）` : ''}
+        {dirty.total > 0 || (dirty.unmergedCommits ?? 0) > 0 ? ' 仍有' : ''}
+        {dirty.total > 0 ? (
+          <>
+            {' '}
+            <strong>{dirty.total}</strong> 处未提交改动（已修改 {dirty.modified} · 未跟踪{' '}
+            {dirty.untracked}）
+          </>
+        ) : null}
+        {dirty.total > 0 && (dirty.unmergedCommits ?? 0) > 0 ? '，以及' : ''}
+        {(dirty.unmergedCommits ?? 0) > 0 ? (
+          <>
+            {' '}
+            <strong>{dirty.unmergedCommits}</strong> 个尚未合并到主干的分支提交
+          </>
+        ) : null}
+        {dirty.unmergedCommitsUnknown ? (
+          <>
+            {' '}
+            未能确认未合入提交数（建议先核对分支与 Git 状态
+            {dirty.unmergedCommitsError ? `：${dirty.unmergedCommitsError}` : ''}）
+          </>
+        ) : null}
+        。建议先审查 Diff 并合并，或确认强制归档（将丢弃该隔离分支及更改）。
       </div>
 
       {dirty.files.length > 0 && (
@@ -1970,6 +2534,12 @@ const ConfirmDirtyArchiveModal: React.FC<{
       {error && <div className="error-banner">{error}</div>}
 
       <div className="modal-footer">
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+        </div>
         <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
           返回检查
         </button>
@@ -2046,6 +2616,12 @@ const ShortcutsHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         ))}
       </div>
       <div className="modal-footer">
+        <div className="capy-modal-kbd-hints">
+          <span className="capy-modal-kbd-hint">
+            <kbd className="capy-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
+        </div>
         <button type="button" className="btn primary" onClick={onClose}>
           知道了
         </button>

@@ -26,6 +26,9 @@ const (
 	defaultCancelSettleTimeout  = 2500 * time.Millisecond
 )
 
+// ErrPromptNotDispatched indicates PromptBlocks failed before writing session/prompt onto the wire.
+var ErrPromptNotDispatched = errors.New("prompt not dispatched before cancellation")
+
 // ClientOptions configures an ACP stdio client.
 type ClientOptions struct {
 	BinPath string
@@ -534,6 +537,10 @@ func (c *Client) failAllPending(err error) {
 }
 
 func (c *Client) writeMessage(msg RPCMessage) error {
+	return c.writeMessageContext(nil, msg)
+}
+
+func (c *Client) writeMessageContext(ctx context.Context, msg RPCMessage) error {
 	if msg.JSONRPC == "" {
 		msg.JSONRPC = "2.0"
 	}
@@ -545,6 +552,12 @@ func (c *Client) writeMessage(msg RPCMessage) error {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %w", ErrPromptNotDispatched, err)
+		}
+	}
 
 	c.mu.Lock()
 	stdin := c.stdin
@@ -574,6 +587,10 @@ func (c *Client) writeErrorResponse(rawID json.RawMessage, code int, message str
 }
 
 func (c *Client) sendRequest(method string, params any) (string, chan RPCMessage, error) {
+	return c.sendRequestContext(nil, method, params)
+}
+
+func (c *Client) sendRequestContext(ctx context.Context, method string, params any) (string, chan RPCMessage, error) {
 	id := c.nextID.Add(1)
 	rawID := json.RawMessage(strconv.FormatInt(id, 10))
 	idKey := string(rawID)
@@ -594,7 +611,7 @@ func (c *Client) sendRequest(method string, params any) (string, chan RPCMessage
 	c.pending[idKey] = respCh
 	c.pendingMu.Unlock()
 
-	if err := c.writeMessage(RPCMessage{
+	if err := c.writeMessageContext(ctx, RPCMessage{
 		JSONRPC: "2.0",
 		ID:      rawID,
 		Method:  method,
@@ -662,7 +679,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 		ClientCapabilities: map[string]any{},
 		ClientInfo: ClientInfo{
 			Name:    "whitehole-desktop",
-			Version: "0.1.0",
+			Version: "0.2.0",
 		},
 	}
 	var res InitializeResult
@@ -952,11 +969,20 @@ func (c *Client) settleCancelledPrompt(idKey string, respCh <-chan RPCMessage, t
 // and flushes all trailing updates before returning ctx.Err() so stale chunks cannot bleed into
 // the next turn.
 func (c *Client) PromptBlocks(ctx context.Context, sessionID string, blocks []ContentBlock) (*PromptResult, error) {
+	return c.PromptBlocksWithDispatchHook(ctx, sessionID, blocks, nil)
+}
+
+// PromptBlocksWithDispatchHook sends session/prompt and invokes onDispatched right after
+// the JSON-RPC frame has been written onto stdin (after releasing writeMu).
+func (c *Client) PromptBlocksWithDispatchHook(ctx context.Context, sessionID string, blocks []ContentBlock, onDispatched func()) (*PromptResult, error) {
 	if len(blocks) == 0 {
 		return nil, errors.New("prompt blocks must not be empty")
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPromptNotDispatched, err)
 	}
 	params := struct {
 		SessionID string         `json:"sessionId"`
@@ -969,9 +995,12 @@ func (c *Client) PromptBlocks(ctx context.Context, sessionID string, blocks []Co
 	settled := c.registerActivePrompt(sessionID)
 	defer c.finishActivePrompt(sessionID, settled)
 
-	idKey, respCh, err := c.sendRequest("session/prompt", params)
+	idKey, respCh, err := c.sendRequestContext(ctx, "session/prompt", params)
 	if err != nil {
 		return nil, err
+	}
+	if onDispatched != nil {
+		onDispatched()
 	}
 
 	select {

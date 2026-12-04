@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_CREW,
   DEFAULT_MODE,
   DEFAULT_MODEL,
+  DEFAULT_ORCHESTRATOR_CONFIG,
   DEFAULT_THEME,
   DEFAULT_THOUGHT_LEVEL,
   MODEL_GROUP_ORDER,
@@ -21,6 +22,7 @@ import {
   type CustomModelConfig,
   type CustomModelTestResult,
   type DispatchMode,
+  type OrchestratorConfig,
   type RemoteSSHNodeConfig,
   type RemoteSSHTestResult,
   type RemoteStatus,
@@ -30,32 +32,21 @@ import {
   type WorkspaceOption,
 } from '../../shared/protocol';
 import { bridge } from '../bridge';
-import {
-  IconCheck,
-  IconClose,
-  IconCloud,
-  IconModel,
-  IconRadar,
-  IconSearch,
-  IconSettings,
-  IconSparkles,
-  IconUndo,
-  IconUsers,
-} from './Icons';
+import { IconSearch } from './Icons';
 import { useToast } from './Toast';
 import { FleetSection } from './settings/FleetSection';
 import { GeneralSection } from './settings/GeneralSection';
 import { ModelsSection } from './settings/ModelsSection';
 import { RemoteSection } from './settings/RemoteSection';
 import { RuntimeSection } from './settings/RuntimeSection';
+import { SETTINGS_SECTION_ICONS } from './settings/SettingsSidebar';
 import { WorkflowSection } from './settings/WorkflowSection';
+import { formatPickFolderError, pathBasename } from '../utils/paths';
 import {
   CREW_ROLE_ROWS,
   SETTINGS_SECTIONS,
   clampMaxCrew,
   createEmptyCustomModelForm,
-  folderBaseName,
-  formatPickError,
   generateCustomModelId,
   matchesSettingsSection,
   normalizeCrewDefaults,
@@ -65,8 +56,6 @@ import {
   normalizeThoughtLevel,
   normalizeWorkflowPolicy,
   resolveTierProfilePatch,
-  serializeCustomModels,
-  serializeRemoteSsh,
   validateAutoCompactInput,
   validateCustomContextWindowInput,
   validateMaxCrewInput,
@@ -75,24 +64,43 @@ import {
   type SettingsSectionId,
 } from './settings/settingsHelpers';
 
+const CLEAN_SECTION_DIRTY: Record<SettingsSectionId, boolean> = {
+  general: false,
+  fleet: false,
+  models: false,
+  workflow: false,
+  runtime: false,
+  remote: false,
+};
+
+function sanitizeRemoteSshForSave(cfg: RemoteSSHNodeConfig, port: number): RemoteSSHNodeConfig {
+  return {
+    enabled: Boolean(cfg.enabled),
+    label: (cfg.label ?? '').trim() || undefined,
+    host: (cfg.host ?? '').trim(),
+    port,
+    identityFile: (cfg.identityFile ?? '').trim() || undefined,
+    remoteBin: (cfg.remoteBin ?? '').trim() || 'antigravity',
+    remoteWorkspace: (cfg.remoteWorkspace ?? '').trim() || undefined,
+  };
+}
+
 export interface SettingsViewProps {
   settings: AppSettings | null;
   runtimeStatus: RuntimeEnvironmentStatus | null;
   remoteStatus?: RemoteStatus | null;
   models: AntigravityModelInfo[];
   recentWorkspaces: WorkspaceOption[];
+  initialSection?: SettingsSectionId;
+  sectionRequestNonce?: number;
+  activeSection?: SettingsSectionId;
+  searchQuery?: string;
+  onSelectSection?: (section: SettingsSectionId) => void;
+  onSearchQueryChange?: (query: string) => void;
+  onSectionDirtyChange?: (dirtyMap: Record<SettingsSectionId, boolean>) => void;
   onSetTheme: (theme: ThemePreference) => void;
   onDirtyChange?: (dirty: boolean) => void;
 }
-
-const SECTION_ICONS: Record<SettingsSectionId, React.ReactNode> = {
-  general: <IconSettings size={14} />,
-  fleet: <IconUsers size={14} />,
-  models: <IconModel size={14} />,
-  workflow: <IconSparkles size={14} />,
-  runtime: <IconCloud size={14} />,
-  remote: <IconRadar size={14} />,
-};
 
 export const SettingsView: React.FC<SettingsViewProps> = React.memo(
   ({
@@ -101,14 +109,39 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
     remoteStatus,
     models,
     recentWorkspaces,
+    initialSection,
+    sectionRequestNonce,
+    activeSection: controlledActiveSection,
+    searchQuery: controlledSearchQuery,
+    onSelectSection: _onSelectSection,
+    onSearchQueryChange,
+    onSectionDirtyChange,
     onSetTheme,
     onDirtyChange,
   }) => {
     const toast = useToast();
-    const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
-    const [searchQuery, setSearchQuery] = useState('');
+    const [localActiveSection, setLocalActiveSection] = useState<SettingsSectionId>(
+      initialSection ?? 'general',
+    );
+    const [localSearchQuery, setLocalSearchQuery] = useState('');
+    const activeSection = controlledActiveSection ?? localActiveSection;
+    const searchQuery = controlledSearchQuery ?? localSearchQuery;
+    const setSearchQuery = useCallback(
+      (next: string) => {
+        if (onSearchQueryChange) onSearchQueryChange(next);
+        else setLocalSearchQuery(next);
+      },
+      [onSearchQueryChange],
+    );
     const [envStatus, setEnvStatus] = useState<RuntimeEnvironmentStatus | null>(runtimeStatus);
     const pstackDetected = Boolean(envStatus?.pstackDetected);
+
+    useEffect(() => {
+      if (controlledActiveSection === undefined && initialSection) {
+        setLocalActiveSection(initialSection);
+        setLocalSearchQuery('');
+      }
+    }, [controlledActiveSection, initialSection, sectionRequestNonce]);
 
     const [draft, setDraft] = useState<AppSettings>(() => ({
       themePreference: settings?.themePreference ?? DEFAULT_THEME,
@@ -119,6 +152,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       autoWakeCaptain: settings?.autoWakeCaptain ?? true,
       maxConcurrentCrew: clampMaxCrew(settings?.maxConcurrentCrew ?? DEFAULT_MAX_CREW),
       autoCompactAt: settings?.autoCompactAt ?? DEFAULT_COMPACT_AT,
+      worktreeBaseDir: settings?.worktreeBaseDir ?? '',
       knownProjects: settings?.knownProjects ?? [],
       antigravityBinPath: settings?.antigravityBinPath ?? '',
       acpSandbox: Boolean(settings?.acpSandbox),
@@ -130,6 +164,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         Boolean(runtimeStatus?.pstackDetected),
       ),
       customModels: normalizeCustomModels(settings?.customModels),
+      orchestratorConfig: settings?.orchestratorConfig ?? { ...DEFAULT_ORCHESTRATOR_CONFIG },
     }));
 
     const [maxCrewInput, setMaxCrewInput] = useState(
@@ -160,8 +195,9 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
     const [sshTestResult, setSshTestResult] = useState<RemoteSSHTestResult | null>(null);
     const [newProjectPath, setNewProjectPath] = useState('');
     const [pickingFolder, setPickingFolder] = useState(false);
-    const [saving, setSaving] = useState(false);
+    const [pickingWorktreeBaseDir, setPickingWorktreeBaseDir] = useState(false);
     const [savingModels, setSavingModels] = useState(false);
+    const [savingOrchestratorConfig, setSavingOrchestratorConfig] = useState(false);
     const [confirmResetDefaults, setConfirmResetDefaults] = useState(false);
     const [resettingDefaults, setResettingDefaults] = useState(false);
     const [applyingBinPath, setApplyingBinPath] = useState(false);
@@ -185,12 +221,154 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       text: string;
     } | null>(null);
 
-    const dirtyRef = useRef<Set<keyof AppSettings>>(new Set());
+    const pendingKeysRef = useRef<Set<keyof AppSettings>>(new Set());
+    const pendingTimersRef = useRef<Partial<Record<keyof AppSettings, number>>>({});
+    const pendingPayloadsRef = useRef<Partial<AppSettings>>({});
+    const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+    const mountedRef = useRef(true);
 
-    const updateField = useCallback(<K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-      dirtyRef.current.add(key);
-      setDraft((prev) => ({ ...prev, [key]: value }));
-      setStatusFeedback(null);
+    const clearPendingTimers = useCallback(() => {
+      for (const timer of Object.values(pendingTimersRef.current)) {
+        if (typeof timer === 'number') window.clearTimeout(timer);
+      }
+      pendingTimersRef.current = {};
+      pendingPayloadsRef.current = {};
+      pendingKeysRef.current.clear();
+    }, []);
+
+    const persistSettingsPatch = useCallback(
+      (patch: Partial<AppSettings>, opts?: { showSavedStatus?: boolean }) => {
+        const keys = Object.keys(patch) as Array<keyof AppSettings>;
+        for (const k of keys) {
+          pendingKeysRef.current.add(k);
+        }
+        const task = saveQueueRef.current
+          .catch(() => undefined)
+          .then(async () => {
+            try {
+              const updated = await bridge.updateSettings(patch);
+              for (const k of keys) {
+                if (!(k in pendingTimersRef.current)) {
+                  pendingKeysRef.current.delete(k);
+                }
+              }
+              if (!mountedRef.current) return;
+              setDraft((prev) => ({
+                ...prev,
+                defaultModel: pendingKeysRef.current.has('defaultModel')
+                  ? prev.defaultModel
+                  : updated.defaultModel,
+                defaultThoughtLevel: pendingKeysRef.current.has('defaultThoughtLevel')
+                  ? prev.defaultThoughtLevel
+                  : normalizeThoughtLevel(updated.defaultThoughtLevel),
+                defaultMode: pendingKeysRef.current.has('defaultMode')
+                  ? prev.defaultMode
+                  : (updated.defaultMode as AcpMode) || DEFAULT_MODE,
+                dispatchMode: pendingKeysRef.current.has('dispatchMode')
+                  ? prev.dispatchMode
+                  : updated.dispatchMode,
+                autoWakeCaptain: pendingKeysRef.current.has('autoWakeCaptain')
+                  ? prev.autoWakeCaptain
+                  : updated.autoWakeCaptain,
+                maxConcurrentCrew: pendingKeysRef.current.has('maxConcurrentCrew')
+                  ? prev.maxConcurrentCrew
+                  : clampMaxCrew(updated.maxConcurrentCrew ?? DEFAULT_MAX_CREW),
+                autoCompactAt: pendingKeysRef.current.has('autoCompactAt')
+                  ? prev.autoCompactAt
+                  : (updated.autoCompactAt ?? DEFAULT_COMPACT_AT),
+                worktreeBaseDir: pendingKeysRef.current.has('worktreeBaseDir')
+                  ? prev.worktreeBaseDir
+                  : (updated.worktreeBaseDir ?? ''),
+                antigravityBinPath: pendingKeysRef.current.has('antigravityBinPath')
+                  ? prev.antigravityBinPath
+                  : (updated.antigravityBinPath ?? ''),
+                acpSandbox: pendingKeysRef.current.has('acpSandbox')
+                  ? prev.acpSandbox
+                  : Boolean(updated.acpSandbox),
+                acpDisableTelemetry: pendingKeysRef.current.has('acpDisableTelemetry')
+                  ? prev.acpDisableTelemetry
+                  : Boolean(updated.acpDisableTelemetry),
+                crewDefaults: pendingKeysRef.current.has('crewDefaults')
+                  ? prev.crewDefaults
+                  : normalizeCrewDefaults(updated.crewDefaults),
+                remoteSsh: pendingKeysRef.current.has('remoteSsh')
+                  ? prev.remoteSsh
+                  : normalizeRemoteSsh(updated.remoteSsh),
+                workflowPolicy: pendingKeysRef.current.has('workflowPolicy')
+                  ? prev.workflowPolicy
+                  : normalizeWorkflowPolicy(updated.workflowPolicy, pstackDetected),
+              }));
+              if (opts?.showSavedStatus !== false) {
+                setStatusFeedback({ tone: 'ok', text: '已自动保存' });
+              }
+            } catch (err) {
+              for (const k of keys) {
+                if (!(k in pendingTimersRef.current)) {
+                  pendingKeysRef.current.delete(k);
+                }
+              }
+              const errMsg = err instanceof Error ? err.message : String(err);
+              if (mountedRef.current) {
+                setStatusFeedback({ tone: 'error', text: errMsg });
+              }
+              toast.error(`自动保存设置失败：${errMsg}`);
+            }
+          });
+        saveQueueRef.current = task;
+        return task;
+      },
+      [pstackDetected, toast],
+    );
+
+    const flushDebouncedKey = useCallback(
+      (key: keyof AppSettings) => {
+        const timer = pendingTimersRef.current[key];
+        if (typeof timer === 'number') {
+          window.clearTimeout(timer);
+        }
+        delete pendingTimersRef.current[key];
+        if (key in pendingPayloadsRef.current) {
+          const val = pendingPayloadsRef.current[key];
+          delete pendingPayloadsRef.current[key];
+          void persistSettingsPatch({ [key]: val } as Partial<AppSettings>);
+        }
+      },
+      [persistSettingsPatch],
+    );
+
+    const scheduleDebouncedSave = useCallback(
+      <K extends keyof AppSettings>(key: K, value: AppSettings[K], delayMs = 450) => {
+        const prevTimer = pendingTimersRef.current[key];
+        if (typeof prevTimer === 'number') {
+          window.clearTimeout(prevTimer);
+        }
+        pendingKeysRef.current.add(key);
+        pendingPayloadsRef.current[key] = value;
+        pendingTimersRef.current[key] = window.setTimeout(() => {
+          flushDebouncedKey(key);
+        }, delayMs);
+      },
+      [flushDebouncedKey],
+    );
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        const flushedPatch: Partial<AppSettings> = {};
+        for (const [key, timer] of Object.entries(pendingTimersRef.current)) {
+          if (typeof timer === 'number') window.clearTimeout(timer);
+          const typedKey = key as keyof AppSettings;
+          if (typedKey in pendingPayloadsRef.current) {
+            (flushedPatch as Record<string, unknown>)[key] = pendingPayloadsRef.current[typedKey];
+          }
+        }
+        pendingTimersRef.current = {};
+        pendingPayloadsRef.current = {};
+        if (Object.keys(flushedPatch).length > 0) {
+          void bridge.updateSettings(flushedPatch).catch(() => undefined);
+        }
+      };
     }, []);
 
     useEffect(() => {
@@ -199,54 +377,59 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
 
     useEffect(() => {
       if (!settings) return;
-      const dirty = dirtyRef.current;
+      const pending = pendingKeysRef.current;
       setDraft((prev) => ({
         themePreference: settings.themePreference ?? DEFAULT_THEME,
-        defaultModel: dirty.has('defaultModel') ? prev.defaultModel : settings.defaultModel,
-        defaultThoughtLevel: dirty.has('defaultThoughtLevel')
+        defaultModel: pending.has('defaultModel') ? prev.defaultModel : settings.defaultModel,
+        defaultThoughtLevel: pending.has('defaultThoughtLevel')
           ? prev.defaultThoughtLevel
           : normalizeThoughtLevel(settings.defaultThoughtLevel),
-        defaultMode: dirty.has('defaultMode')
+        defaultMode: pending.has('defaultMode')
           ? prev.defaultMode
           : (settings.defaultMode as AcpMode) || DEFAULT_MODE,
-        dispatchMode: dirty.has('dispatchMode') ? prev.dispatchMode : settings.dispatchMode,
-        autoWakeCaptain: dirty.has('autoWakeCaptain')
+        dispatchMode: pending.has('dispatchMode') ? prev.dispatchMode : settings.dispatchMode,
+        autoWakeCaptain: pending.has('autoWakeCaptain')
           ? prev.autoWakeCaptain
           : settings.autoWakeCaptain,
-        maxConcurrentCrew: dirty.has('maxConcurrentCrew')
+        maxConcurrentCrew: pending.has('maxConcurrentCrew')
           ? prev.maxConcurrentCrew
           : clampMaxCrew(settings.maxConcurrentCrew),
-        autoCompactAt: dirty.has('autoCompactAt') ? prev.autoCompactAt : settings.autoCompactAt,
+        autoCompactAt: pending.has('autoCompactAt') ? prev.autoCompactAt : settings.autoCompactAt,
+        worktreeBaseDir: pending.has('worktreeBaseDir')
+          ? prev.worktreeBaseDir
+          : settings.worktreeBaseDir ?? '',
         knownProjects: settings.knownProjects ?? [],
-        antigravityBinPath: dirty.has('antigravityBinPath')
+        antigravityBinPath: pending.has('antigravityBinPath')
           ? prev.antigravityBinPath
           : settings.antigravityBinPath ?? '',
-        acpSandbox: dirty.has('acpSandbox') ? prev.acpSandbox : Boolean(settings.acpSandbox),
-        acpDisableTelemetry: dirty.has('acpDisableTelemetry')
+        acpSandbox: pending.has('acpSandbox') ? prev.acpSandbox : Boolean(settings.acpSandbox),
+        acpDisableTelemetry: pending.has('acpDisableTelemetry')
           ? prev.acpDisableTelemetry
           : Boolean(settings.acpDisableTelemetry),
-        crewDefaults: dirty.has('crewDefaults')
+        crewDefaults: pending.has('crewDefaults')
           ? prev.crewDefaults
           : normalizeCrewDefaults(settings.crewDefaults),
-        remoteSsh: dirty.has('remoteSsh')
+        remoteSsh: pending.has('remoteSsh')
           ? prev.remoteSsh
           : normalizeRemoteSsh(settings.remoteSsh),
-        workflowPolicy: dirty.has('workflowPolicy')
+        workflowPolicy: pending.has('workflowPolicy')
           ? prev.workflowPolicy
           : normalizeWorkflowPolicy(settings.workflowPolicy, pstackDetected),
-        customModels: dirty.has('customModels')
+        customModels: pending.has('customModels')
           ? prev.customModels
           : normalizeCustomModels(settings.customModels),
+        orchestratorConfig:
+          settings.orchestratorConfig ?? prev.orchestratorConfig ?? { ...DEFAULT_ORCHESTRATOR_CONFIG },
       }));
-      if (!dirty.has('maxConcurrentCrew')) {
+      if (!pending.has('maxConcurrentCrew')) {
         setMaxCrewInput(String(clampMaxCrew(settings.maxConcurrentCrew ?? DEFAULT_MAX_CREW)));
         setMaxCrewError(null);
       }
-      if (!dirty.has('autoCompactAt')) {
+      if (!pending.has('autoCompactAt')) {
         setAutoCompactInput(String(settings.autoCompactAt ?? DEFAULT_COMPACT_AT));
         setAutoCompactError(null);
       }
-      if (!dirty.has('remoteSsh')) {
+      if (!pending.has('remoteSsh')) {
         setSshPortInput(String(settings.remoteSsh?.port || 22));
         setSshPortError(null);
       }
@@ -289,251 +472,22 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       }).length;
     }, [crewDefaults.roleProfiles]);
 
-    const sectionDirty = useMemo<Record<SettingsSectionId, boolean>>(() => {
-      if (!settings) {
-        return {
-          general: false,
-          fleet: false,
-          models: false,
-          workflow: false,
-          runtime: false,
-          remote: false,
-        };
-      }
-      const maxCrewCheck = validateMaxCrewInput(maxCrewInput);
-      const compactCheck = validateAutoCompactInput(autoCompactInput);
-      const portCheck = validateSshPortInput(sshPortInput);
-
-      const savedThought = normalizeThoughtLevel(settings.defaultThoughtLevel);
-      const draftThought = normalizeThoughtLevel(draft.defaultThoughtLevel);
-      const savedCrew = JSON.stringify(normalizeCrewDefaults(settings.crewDefaults));
-      const draftCrew = JSON.stringify(crewDefaults);
-
-      const fleetDirty =
-        draft.defaultModel !== settings.defaultModel ||
-        draftThought !== savedThought ||
-        draft.defaultMode !== (settings.defaultMode || DEFAULT_MODE) ||
-        draft.dispatchMode !== settings.dispatchMode ||
-        draft.autoWakeCaptain !== settings.autoWakeCaptain ||
-        !maxCrewCheck.ok ||
-        maxCrewCheck.value !== clampMaxCrew(settings.maxConcurrentCrew) ||
-        !compactCheck.ok ||
-        compactCheck.value !== (settings.autoCompactAt ?? DEFAULT_COMPACT_AT) ||
-        draftCrew !== savedCrew;
-
-      const modelsDirty =
-        serializeCustomModels(draft.customModels) !== serializeCustomModels(settings.customModels);
-
-      const workflowDirty =
-        JSON.stringify(workflowPolicy) !==
-        JSON.stringify(normalizeWorkflowPolicy(settings.workflowPolicy, pstackDetected));
-
-      const savedSsh = serializeRemoteSsh(normalizeRemoteSsh(settings.remoteSsh));
-      const draftSsh = serializeRemoteSsh({
-        ...remoteSsh,
-        port: portCheck.ok ? portCheck.value : remoteSsh.port,
-      });
-      const binPathDirtyNow =
-        (draft.antigravityBinPath ?? '').trim() !== (settings.antigravityBinPath ?? '').trim();
-      const complianceDirty =
-        Boolean(draft.acpSandbox) !== Boolean(settings.acpSandbox) ||
-        Boolean(draft.acpDisableTelemetry) !== Boolean(settings.acpDisableTelemetry);
-      const runtimeDirty = !portCheck.ok || draftSsh !== savedSsh || binPathDirtyNow || complianceDirty;
-
-      return {
-        general: false,
-        fleet: fleetDirty,
-        models: modelsDirty,
-        workflow: workflowDirty,
-        runtime: runtimeDirty,
-        remote: false,
-      };
-    }, [
-      settings,
-      draft,
-      crewDefaults,
-      workflowPolicy,
-      remoteSsh,
-      maxCrewInput,
-      autoCompactInput,
-      sshPortInput,
-      pstackDetected,
-    ]);
-
     const binPathDirty = useMemo(() => {
       if (!settings) return false;
       return (draft.antigravityBinPath ?? '').trim() !== (settings.antigravityBinPath ?? '').trim();
     }, [settings, draft.antigravityBinPath]);
 
-    const hasAnyUnsaved = useMemo(
-      () =>
-        sectionDirty.fleet ||
-        sectionDirty.models ||
-        sectionDirty.workflow ||
-        sectionDirty.runtime,
-      [sectionDirty],
-    );
-
-    const hasPersistableChanges = useMemo(() => {
-      if (!settings) return false;
-      const committedModelsDirty =
-        serializeCustomModels(draft.customModels) !== serializeCustomModels(settings.customModels);
-      return (
-        sectionDirty.fleet ||
-        committedModelsDirty ||
-        sectionDirty.workflow ||
-        sectionDirty.runtime
-      );
-    }, [settings, draft.customModels, sectionDirty]);
+    useEffect(() => {
+      onDirtyChange?.(false);
+    }, [onDirtyChange]);
 
     useEffect(() => {
-      onDirtyChange?.(hasAnyUnsaved);
-    }, [hasAnyUnsaved, onDirtyChange]);
-
-    const handleResetDraft = useCallback(() => {
-      if (!settings) return;
-      dirtyRef.current.clear();
-      const resetMaxCrew = clampMaxCrew(settings.maxConcurrentCrew ?? DEFAULT_MAX_CREW);
-      setDraft({
-        themePreference: settings.themePreference ?? DEFAULT_THEME,
-        defaultModel: settings.defaultModel ?? DEFAULT_MODEL,
-        defaultThoughtLevel: normalizeThoughtLevel(settings.defaultThoughtLevel),
-        defaultMode: (settings.defaultMode as AcpMode) || DEFAULT_MODE,
-        dispatchMode: settings.dispatchMode ?? DEFAULT_DISPATCH_MODE,
-        autoWakeCaptain: settings.autoWakeCaptain ?? true,
-        maxConcurrentCrew: resetMaxCrew,
-        autoCompactAt: settings.autoCompactAt ?? DEFAULT_COMPACT_AT,
-        knownProjects: settings.knownProjects ?? [],
-        antigravityBinPath: settings.antigravityBinPath ?? '',
-        acpSandbox: Boolean(settings.acpSandbox),
-        acpDisableTelemetry: Boolean(settings.acpDisableTelemetry),
-        crewDefaults: normalizeCrewDefaults(settings.crewDefaults),
-        remoteSsh: normalizeRemoteSsh(settings.remoteSsh),
-        workflowPolicy: normalizeWorkflowPolicy(settings.workflowPolicy, pstackDetected),
-        customModels: normalizeCustomModels(settings.customModels),
-      });
-      setMaxCrewInput(String(resetMaxCrew));
-      setMaxCrewError(null);
-      setAutoCompactInput(String(settings.autoCompactAt ?? DEFAULT_COMPACT_AT));
-      setAutoCompactError(null);
-      setSshPortInput(String(settings.remoteSsh?.port || 22));
-      setSshPortError(null);
-      setCustomFormOpen(false);
-      setCustomForm(createEmptyCustomModelForm());
-      setCustomFormError(null);
-      setCustomFormTestResult(null);
-      setCardTestResults({});
-      setSshTestResult(null);
-      setStatusFeedback(null);
-      setBinPathFeedback(null);
-    }, [settings, pstackDetected]);
-
-    const handleSave = useCallback(async () => {
-      const maxCrewCheck = validateMaxCrewInput(maxCrewInput);
-      if (!maxCrewCheck.ok) {
-        const errText = maxCrewCheck.error || '最大并行船员数无效';
-        setMaxCrewError(maxCrewCheck.error);
-        setActiveSection('fleet');
-        setStatusFeedback({ tone: 'error', text: errText });
-        toast.error(errText);
-        return;
-      }
-      const compactCheck = validateAutoCompactInput(autoCompactInput);
-      if (!compactCheck.ok) {
-        const errText = compactCheck.error || '上下文压缩阈值无效';
-        setAutoCompactError(compactCheck.error);
-        setActiveSection('fleet');
-        setStatusFeedback({ tone: 'error', text: errText });
-        toast.error(errText);
-        return;
-      }
-      const portCheck = validateSshPortInput(sshPortInput);
-      if (!portCheck.ok) {
-        const errText = portCheck.error || 'SSH 端口号无效';
-        setSshPortError(portCheck.error);
-        setActiveSection('runtime');
-        setStatusFeedback({ tone: 'error', text: errText });
-        toast.error(errText);
-        return;
-      }
-
-      setSaving(true);
-      setStatusFeedback(null);
-      const normalizedThought = normalizeThoughtLevel(draft.defaultThoughtLevel);
-      const cleanSsh: RemoteSSHNodeConfig = {
-        enabled: Boolean(remoteSsh.enabled),
-        label: (remoteSsh.label ?? '').trim() || undefined,
-        host: (remoteSsh.host ?? '').trim(),
-        port: portCheck.value,
-        identityFile: (remoteSsh.identityFile ?? '').trim() || undefined,
-        remoteBin: (remoteSsh.remoteBin ?? '').trim() || 'antigravity',
-        remoteWorkspace: (remoteSsh.remoteWorkspace ?? '').trim() || undefined,
-      };
-
-      try {
-        const updated = await bridge.updateSettings({
-          defaultModel: draft.defaultModel,
-          defaultThoughtLevel: normalizedThought,
-          defaultMode: draft.defaultMode,
-          dispatchMode: draft.dispatchMode,
-          autoWakeCaptain: draft.autoWakeCaptain,
-          maxConcurrentCrew: maxCrewCheck.value,
-          autoCompactAt: compactCheck.value,
-          antigravityBinPath: (draft.antigravityBinPath ?? '').trim(),
-          acpSandbox: Boolean(draft.acpSandbox),
-          acpDisableTelemetry: Boolean(draft.acpDisableTelemetry),
-          crewDefaults,
-          remoteSsh: cleanSsh,
-          workflowPolicy,
-        });
-        dirtyRef.current.clear();
-        const savedMaxCrew = clampMaxCrew(updated.maxConcurrentCrew ?? maxCrewCheck.value);
-        const savedCompact = updated.autoCompactAt ?? compactCheck.value;
-        const savedSsh = normalizeRemoteSsh(updated.remoteSsh);
-        setMaxCrewInput(String(savedMaxCrew));
-        setMaxCrewError(null);
-        setAutoCompactInput(String(savedCompact));
-        setAutoCompactError(null);
-        setSshPortInput(String(savedSsh.port || 22));
-        setSshPortError(null);
-        setDraft({
-          ...updated,
-          maxConcurrentCrew: savedMaxCrew,
-          autoCompactAt: savedCompact,
-          antigravityBinPath: updated.antigravityBinPath ?? '',
-          acpSandbox: Boolean(updated.acpSandbox),
-          acpDisableTelemetry: Boolean(updated.acpDisableTelemetry),
-          defaultThoughtLevel: normalizeThoughtLevel(updated.defaultThoughtLevel),
-          crewDefaults: normalizeCrewDefaults(updated.crewDefaults),
-          remoteSsh: savedSsh,
-          workflowPolicy: normalizeWorkflowPolicy(updated.workflowPolicy, pstackDetected),
-          customModels: normalizeCustomModels(updated.customModels),
-        });
-        const okText = '全部设置已保存并实时生效';
-        setStatusFeedback({ tone: 'ok', text: okText });
-        toast.success(okText);
-        setBinPathFeedback(null);
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        setStatusFeedback({ tone: 'error', text: errMsg });
-        toast.error(`保存设置失败：${errMsg}`);
-      } finally {
-        setSaving(false);
-      }
-    }, [
-      maxCrewInput,
-      autoCompactInput,
-      sshPortInput,
-      draft,
-      remoteSsh,
-      crewDefaults,
-      workflowPolicy,
-      pstackDetected,
-      toast,
-    ]);
+      onSectionDirtyChange?.(CLEAN_SECTION_DIRTY);
+    }, [onSectionDirtyChange]);
 
     const handleResetDefaults = useCallback(async () => {
-      if (resettingDefaults || saving) return;
+      if (resettingDefaults) return;
+      clearPendingTimers();
       setResettingDefaults(true);
       setStatusFeedback(null);
       const defaultCrew = normalizeCrewDefaults(undefined);
@@ -549,6 +503,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           autoWakeCaptain: true,
           maxConcurrentCrew: DEFAULT_MAX_CREW,
           autoCompactAt: DEFAULT_COMPACT_AT,
+          worktreeBaseDir: '',
           antigravityBinPath: '',
           acpSandbox: false,
           acpDisableTelemetry: false,
@@ -562,7 +517,6 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           workflowPolicy: defaultWorkflow,
         });
         onSetTheme(DEFAULT_THEME);
-        dirtyRef.current.clear();
         const savedMaxCrew = clampMaxCrew(updated.maxConcurrentCrew ?? DEFAULT_MAX_CREW);
         const savedCompact = updated.autoCompactAt ?? DEFAULT_COMPACT_AT;
         const savedSsh = normalizeRemoteSsh(updated.remoteSsh ?? defaultSsh);
@@ -580,6 +534,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           themePreference: updated.themePreference ?? DEFAULT_THEME,
           maxConcurrentCrew: savedMaxCrew,
           autoCompactAt: savedCompact,
+          worktreeBaseDir: updated.worktreeBaseDir ?? '',
           antigravityBinPath: updated.antigravityBinPath ?? '',
           acpSandbox: Boolean(updated.acpSandbox),
           acpDisableTelemetry: Boolean(updated.acpDisableTelemetry),
@@ -599,33 +554,26 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       } finally {
         setResettingDefaults(false);
       }
-    }, [resettingDefaults, saving, pstackDetected, onSetTheme, toast]);
-
-    useEffect(() => {
-      const onKeyDown = (e: KeyboardEvent) => {
-        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
-          if (!hasPersistableChanges || saving) return;
-          e.preventDefault();
-          void handleSave();
-        }
-      };
-      window.addEventListener('keydown', onKeyDown);
-      return () => window.removeEventListener('keydown', onKeyDown);
-    }, [hasPersistableChanges, saving, handleSave]);
+    }, [resettingDefaults, clearPendingTimers, pstackDetected, onSetTheme, toast]);
 
     const handleUpdateCrewDefaultProfile = useCallback(
       (patch: Partial<CrewModelProfile>) => {
+        const mergedProfile: CrewModelProfile = {
+          ...crewDefaults.defaultProfile!,
+          ...patch,
+        };
+        if (!mergedProfile.mode?.trim()) {
+          delete mergedProfile.mode;
+        }
         const next: CrewDefaultsConfig = {
-          defaultProfile: {
-            ...crewDefaults.defaultProfile!,
-            ...patch,
-          },
+          defaultProfile: mergedProfile,
           difficultyRouting: crewDefaults.difficultyRouting,
           roleProfiles: { ...(crewDefaults.roleProfiles ?? {}) },
         };
-        updateField('crewDefaults', next);
+        setDraft((prev) => ({ ...prev, crewDefaults: next }));
+        void persistSettingsPatch({ crewDefaults: next });
       },
-      [crewDefaults, updateField],
+      [crewDefaults, persistSettingsPatch],
     );
 
     const handleUpdateDifficultyRouting = useCallback(
@@ -650,13 +598,15 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           },
           roleProfiles: crewDefaults.roleProfiles,
         }).difficultyRouting;
-        updateField('crewDefaults', {
+        const next: CrewDefaultsConfig = {
           defaultProfile: { ...crewDefaults.defaultProfile! },
           difficultyRouting: nextRouting,
           roleProfiles: { ...(crewDefaults.roleProfiles ?? {}) },
-        });
+        };
+        setDraft((prev) => ({ ...prev, crewDefaults: next }));
+        void persistSettingsPatch({ crewDefaults: next });
       },
-      [crewDefaults, families, updateField],
+      [crewDefaults, families, persistSettingsPatch],
     );
 
     const handleUpdateCrewRoleProfile = useCallback(
@@ -671,45 +621,63 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         } else {
           delete nextRoles[role];
         }
-        updateField('crewDefaults', {
+        const next: CrewDefaultsConfig = {
           defaultProfile: { ...crewDefaults.defaultProfile! },
           difficultyRouting: crewDefaults.difficultyRouting,
           roleProfiles: nextRoles,
-        });
+        };
+        setDraft((prev) => ({ ...prev, crewDefaults: next }));
+        void persistSettingsPatch({ crewDefaults: next });
       },
-      [crewDefaults, updateField],
+      [crewDefaults, persistSettingsPatch],
     );
 
     const handleUpdateRemoteSshField = useCallback(
       <K extends keyof RemoteSSHNodeConfig>(key: K, value: RemoteSSHNodeConfig[K]) => {
         setSshTestResult(null);
-        updateField('remoteSsh', {
+        const nextRaw: RemoteSSHNodeConfig = {
           ...remoteSsh,
           [key]: value,
-        });
+        };
+        setDraft((prev) => ({ ...prev, remoteSsh: nextRaw }));
+        const portCheck = validateSshPortInput(sshPortInput);
+        const cleanPort = portCheck.ok ? portCheck.value : nextRaw.port || 22;
+        const cleanSsh = sanitizeRemoteSshForSave(nextRaw, cleanPort);
+        if (key === 'enabled') {
+          const timer = pendingTimersRef.current.remoteSsh;
+          if (typeof timer === 'number') window.clearTimeout(timer);
+          delete pendingTimersRef.current.remoteSsh;
+          delete pendingPayloadsRef.current.remoteSsh;
+          void persistSettingsPatch({ remoteSsh: cleanSsh });
+        } else {
+          scheduleDebouncedSave('remoteSsh', cleanSsh, 450);
+        }
       },
-      [remoteSsh, updateField],
+      [remoteSsh, sshPortInput, persistSettingsPatch, scheduleDebouncedSave],
     );
 
     const handleUpdateWorkflowPolicyField = useCallback(
       <K extends keyof WorkflowPolicy>(key: K, value: WorkflowPolicy[K]) => {
-        updateField('workflowPolicy', {
+        const next: WorkflowPolicy = {
           ...workflowPolicy,
           [key]: value,
-        });
+        };
+        setDraft((prev) => ({ ...prev, workflowPolicy: next }));
+        void persistSettingsPatch({ workflowPolicy: next });
       },
-      [workflowPolicy, updateField],
+      [workflowPolicy, persistSettingsPatch],
     );
 
     const handleOpenAddCustomModel = useCallback(() => {
-      setCustomForm(createEmptyCustomModelForm());
+      const next = createEmptyCustomModelForm();
+      setCustomForm(next);
       setCustomFormError(null);
       setCustomFormTestResult(null);
       setCustomFormOpen(true);
     }, []);
 
     const handleEditCustomModel = useCallback((item: CustomModelConfig) => {
-      setCustomForm({
+      const next: CustomModelFormState = {
         editingId: item.id,
         name: item.name,
         protocol: item.protocol,
@@ -719,7 +687,8 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         contextWindowInput: String(item.contextWindow ?? 128000),
         supportsThinking: Boolean(item.supportsThinking),
         showApiKey: false,
-      });
+      };
+      setCustomForm(next);
       setCustomFormError(null);
       setCustomFormTestResult(null);
       setCustomFormOpen(true);
@@ -733,7 +702,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         setDraft((prev) => ({ ...prev, customModels: cleanNext }));
         try {
           const updated = await bridge.updateSettings({ customModels: cleanNext });
-          dirtyRef.current.delete('customModels');
+          pendingKeysRef.current.delete('customModels');
           setDraft((prev) => ({
             ...prev,
             customModels: normalizeCustomModels(updated.customModels),
@@ -751,6 +720,30 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         }
       },
       [draft.customModels, toast],
+    );
+
+    const handleUpdateOrchestratorConfig = useCallback(
+      async (next: OrchestratorConfig) => {
+        const prevConfig = draft.orchestratorConfig;
+        setSavingOrchestratorConfig(true);
+        setDraft((prev) => ({ ...prev, orchestratorConfig: next }));
+        try {
+          const updated = await bridge.updateSettings({ orchestratorConfig: next });
+          setDraft((prev) => ({
+            ...prev,
+            orchestratorConfig: updated.orchestratorConfig ?? next,
+          }));
+          toast.success('已更新 Orchestrator 编排模型组合并同步至 CLI');
+        } catch (err) {
+          setDraft((prev) => ({ ...prev, orchestratorConfig: prevConfig }));
+          toast.error(
+            `更新 Orchestrator 组合失败：${err instanceof Error ? err.message : String(err)}`,
+          );
+        } finally {
+          setSavingOrchestratorConfig(false);
+        }
+      },
+      [draft.orchestratorConfig, toast],
     );
 
     const handleToggleCustomModelEnabled = useCallback(
@@ -776,8 +769,9 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           return copy;
         });
         if (customForm.editingId === id) {
+          const empty = createEmptyCustomModelForm();
           setCustomFormOpen(false);
-          setCustomForm(createEmptyCustomModelForm());
+          setCustomForm(empty);
           setCustomFormError(null);
           setCustomFormTestResult(null);
         }
@@ -915,8 +909,9 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         isEdit ? `已更新自定义模型「${name}」并生效` : `已保存并启用自定义模型「${name}」`,
       );
       if (ok) {
+        const empty = createEmptyCustomModelForm();
         setCustomFormOpen(false);
-        setCustomForm(createEmptyCustomModelForm());
+        setCustomForm(empty);
         setCustomFormError(null);
         setCustomFormTestResult(null);
       }
@@ -924,7 +919,8 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
 
     const handleCancelCustomForm = useCallback(() => {
       setCustomFormOpen(false);
-      setCustomForm(createEmptyCustomModelForm());
+      const emptyCustomForm = createEmptyCustomModelForm();
+      setCustomForm(emptyCustomForm);
       setCustomFormError(null);
       setCustomFormTestResult(null);
     }, []);
@@ -962,12 +958,17 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
     }, [remoteSsh, sshPortInput]);
 
     const handleApplyBinPath = useCallback(async () => {
+      const timer = pendingTimersRef.current.antigravityBinPath;
+      if (typeof timer === 'number') window.clearTimeout(timer);
+      delete pendingTimersRef.current.antigravityBinPath;
+      delete pendingPayloadsRef.current.antigravityBinPath;
+      pendingKeysRef.current.delete('antigravityBinPath');
+
       setApplyingBinPath(true);
       setBinPathFeedback(null);
       const cleanPath = (draft.antigravityBinPath ?? '').trim();
       try {
         const updated = await bridge.updateSettings({ antigravityBinPath: cleanPath });
-        dirtyRef.current.delete('antigravityBinPath');
         setDraft((prev) => ({
           ...prev,
           antigravityBinPath: updated.antigravityBinPath ?? cleanPath,
@@ -1023,6 +1024,53 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       }
     }, [toast]);
 
+    const handlePickWorktreeBaseDir = useCallback(async () => {
+      if (pickingWorktreeBaseDir) return;
+      setPickingWorktreeBaseDir(true);
+      try {
+        const picked = await bridge.pickFolder(
+          (draft.worktreeBaseDir ?? '').trim() || undefined,
+          '选择 Worktree 存储根目录',
+        );
+        if (picked) {
+          const timer = pendingTimersRef.current.worktreeBaseDir;
+          if (typeof timer === 'number') window.clearTimeout(timer);
+          delete pendingTimersRef.current.worktreeBaseDir;
+          delete pendingPayloadsRef.current.worktreeBaseDir;
+          setDraft((prev) => ({ ...prev, worktreeBaseDir: picked }));
+          void persistSettingsPatch({ worktreeBaseDir: picked.trim() });
+        }
+      } catch (err) {
+        toast.error(formatPickFolderError(err));
+      } finally {
+        setPickingWorktreeBaseDir(false);
+      }
+    }, [pickingWorktreeBaseDir, draft.worktreeBaseDir, persistSettingsPatch, toast]);
+
+    const handleWorktreeBaseDirChange = useCallback(
+      (val: string) => {
+        setDraft((prev) => ({ ...prev, worktreeBaseDir: val }));
+        scheduleDebouncedSave('worktreeBaseDir', val.trim(), 450);
+        setStatusFeedback(null);
+      },
+      [scheduleDebouncedSave],
+    );
+
+    const handleWorktreeBaseDirBlur = useCallback(() => {
+      if ('worktreeBaseDir' in pendingTimersRef.current) {
+        flushDebouncedKey('worktreeBaseDir');
+      }
+    }, [flushDebouncedKey]);
+
+    const handleResetWorktreeBaseDir = useCallback(() => {
+      const timer = pendingTimersRef.current.worktreeBaseDir;
+      if (typeof timer === 'number') window.clearTimeout(timer);
+      delete pendingTimersRef.current.worktreeBaseDir;
+      delete pendingPayloadsRef.current.worktreeBaseDir;
+      setDraft((prev) => ({ ...prev, worktreeBaseDir: '' }));
+      void persistSettingsPatch({ worktreeBaseDir: '' });
+    }, [persistSettingsPatch]);
+
     const handlePickProject = useCallback(async () => {
       if (pickingFolder || projectBusy) return;
       setPickingFolder(true);
@@ -1034,7 +1082,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         );
         if (picked) setNewProjectPath(picked);
       } catch (err) {
-        setProjectFeedback({ tone: 'error', text: formatPickError(err) });
+        setProjectFeedback({ tone: 'error', text: formatPickFolderError(err) });
       } finally {
         setPickingFolder(false);
       }
@@ -1074,7 +1122,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         }
         const nextEntry: WorkspaceOption = {
           path: raw,
-          name: folderBaseName(raw),
+          name: pathBasename(raw) || raw,
           isGit: false,
         };
         await persistKnownProjects([...current, nextEntry], '已添加到常用项目列表', true);
@@ -1125,80 +1173,114 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
 
     const handleChangeCaptainModel = useCallback(
       (model: string, thoughtLevel: AcpThoughtLevel) => {
-        updateField('defaultModel', model);
-        updateField('defaultThoughtLevel', thoughtLevel);
+        const normalizedThought = normalizeThoughtLevel(thoughtLevel);
+        setDraft((prev) => ({
+          ...prev,
+          defaultModel: model,
+          defaultThoughtLevel: normalizedThought,
+        }));
+        void persistSettingsPatch({
+          defaultModel: model,
+          defaultThoughtLevel: normalizedThought,
+        });
       },
-      [updateField],
+      [persistSettingsPatch],
     );
 
     const handleChangeDefaultMode = useCallback(
-      (mode: AcpMode) => updateField('defaultMode', mode),
-      [updateField],
+      (mode: AcpMode) => {
+        setDraft((prev) => ({ ...prev, defaultMode: mode }));
+        void persistSettingsPatch({ defaultMode: mode });
+      },
+      [persistSettingsPatch],
     );
 
     const handleChangeDispatchMode = useCallback(
-      (mode: DispatchMode) => updateField('dispatchMode', mode),
-      [updateField],
+      (mode: DispatchMode) => {
+        setDraft((prev) => ({ ...prev, dispatchMode: mode }));
+        void persistSettingsPatch({ dispatchMode: mode });
+      },
+      [persistSettingsPatch],
     );
 
     const handleChangeAutoWake = useCallback(
-      (enabled: boolean) => updateField('autoWakeCaptain', enabled),
-      [updateField],
+      (enabled: boolean) => {
+        setDraft((prev) => ({ ...prev, autoWakeCaptain: enabled }));
+        void persistSettingsPatch({ autoWakeCaptain: enabled });
+      },
+      [persistSettingsPatch],
     );
 
-    const handleMaxCrewChange = useCallback((raw: string) => {
-      dirtyRef.current.add('maxConcurrentCrew');
-      setMaxCrewInput(raw);
-      const check = validateMaxCrewInput(raw);
-      setMaxCrewError(check.ok ? null : check.error);
-      if (check.ok) {
-        setDraft((prev) => ({ ...prev, maxConcurrentCrew: check.value }));
-      }
-      setStatusFeedback(null);
-    }, []);
+    const handleMaxCrewChange = useCallback(
+      (raw: string) => {
+        setMaxCrewInput(raw);
+        const check = validateMaxCrewInput(raw);
+        setMaxCrewError(check.ok ? null : check.error);
+        if (check.ok) {
+          setDraft((prev) => ({ ...prev, maxConcurrentCrew: check.value }));
+          scheduleDebouncedSave('maxConcurrentCrew', check.value, 450);
+        }
+        setStatusFeedback(null);
+      },
+      [scheduleDebouncedSave],
+    );
 
     const handleMaxCrewBlur = useCallback(() => {
       const check = validateMaxCrewInput(maxCrewInput);
       setMaxCrewError(check.ok ? null : check.error);
       if (check.ok) {
         setMaxCrewInput(String(check.value));
-        updateField('maxConcurrentCrew', check.value);
+        if ('maxConcurrentCrew' in pendingTimersRef.current) {
+          flushDebouncedKey('maxConcurrentCrew');
+        } else if (check.value !== clampMaxCrew(settings?.maxConcurrentCrew ?? DEFAULT_MAX_CREW)) {
+          setDraft((prev) => ({ ...prev, maxConcurrentCrew: check.value }));
+          void persistSettingsPatch({ maxConcurrentCrew: check.value });
+        }
       }
-    }, [maxCrewInput, updateField]);
+    }, [maxCrewInput, settings?.maxConcurrentCrew, flushDebouncedKey, persistSettingsPatch]);
 
-    const handleAutoCompactChange = useCallback((raw: string) => {
-      dirtyRef.current.add('autoCompactAt');
-      setAutoCompactInput(raw);
-      const check = validateAutoCompactInput(raw);
-      setAutoCompactError(check.ok ? null : check.error);
-      if (check.ok) {
-        setDraft((prev) => ({ ...prev, autoCompactAt: check.value }));
-      }
-      setStatusFeedback(null);
-    }, []);
+    const handleAutoCompactChange = useCallback(
+      (raw: string) => {
+        setAutoCompactInput(raw);
+        const check = validateAutoCompactInput(raw);
+        setAutoCompactError(check.ok ? null : check.error);
+        if (check.ok) {
+          setDraft((prev) => ({ ...prev, autoCompactAt: check.value }));
+          scheduleDebouncedSave('autoCompactAt', check.value, 450);
+        }
+        setStatusFeedback(null);
+      },
+      [scheduleDebouncedSave],
+    );
 
     const handleAutoCompactBlur = useCallback(() => {
       const check = validateAutoCompactInput(autoCompactInput);
       setAutoCompactError(check.ok ? null : check.error);
       if (check.ok) {
         setAutoCompactInput(String(check.value));
-        updateField('autoCompactAt', check.value);
+        if ('autoCompactAt' in pendingTimersRef.current) {
+          flushDebouncedKey('autoCompactAt');
+        } else if (check.value !== (settings?.autoCompactAt ?? DEFAULT_COMPACT_AT)) {
+          setDraft((prev) => ({ ...prev, autoCompactAt: check.value }));
+          void persistSettingsPatch({ autoCompactAt: check.value });
+        }
       }
-    }, [autoCompactInput, updateField]);
+    }, [autoCompactInput, settings?.autoCompactAt, flushDebouncedKey, persistSettingsPatch]);
 
     const handleSshPortChange = useCallback(
       (raw: string) => {
-        dirtyRef.current.add('remoteSsh');
         setSshPortInput(raw);
         setSshTestResult(null);
         const check = validateSshPortInput(raw);
         setSshPortError(check.ok ? null : check.error);
         if (check.ok) {
-          handleUpdateRemoteSshField('port', check.value);
+          const nextRaw: RemoteSSHNodeConfig = { ...remoteSsh, port: check.value };
+          setDraft((prev) => ({ ...prev, remoteSsh: nextRaw }));
+          scheduleDebouncedSave('remoteSsh', sanitizeRemoteSshForSave(nextRaw, check.value), 450);
         }
         setStatusFeedback(null);
       },
-      [handleUpdateRemoteSshField],
+      [remoteSsh, scheduleDebouncedSave],
     );
 
     const handleSshPortBlur = useCallback(() => {
@@ -1206,19 +1288,23 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       setSshPortError(check.ok ? null : check.error);
       if (check.ok) {
         setSshPortInput(String(check.value));
-        handleUpdateRemoteSshField('port', check.value);
+        if ('remoteSsh' in pendingTimersRef.current) {
+          flushDebouncedKey('remoteSsh');
+        }
       }
-    }, [sshPortInput, handleUpdateRemoteSshField]);
+    }, [sshPortInput, flushDebouncedKey]);
+
+    const handleRemoteSshBlur = useCallback(() => {
+      const check = validateSshPortInput(sshPortInput);
+      if (check.ok && 'remoteSsh' in pendingTimersRef.current) {
+        flushDebouncedKey('remoteSsh');
+      }
+    }, [sshPortInput, flushDebouncedKey]);
 
     const hasSearchQuery = searchQuery.trim().length > 0;
     const matchingSections = useMemo(
       () => SETTINGS_SECTIONS.filter((sec) => matchesSettingsSection(sec, searchQuery)),
       [searchQuery],
-    );
-    const dirtySectionTitles = useMemo(
-      () =>
-        SETTINGS_SECTIONS.filter((sec) => sectionDirty[sec.id]).map((sec) => sec.title),
-      [sectionDirty],
     );
 
     const renderSectionContent = (secId: SettingsSectionId) => {
@@ -1259,7 +1345,16 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
               groupedFamilies={groupedFamilies}
               roleMatrixOpen={roleMatrixOpen}
               customizedRoleCount={customizedRoleCount}
-              hasUnsaved={sectionDirty.fleet}
+              hasUnsaved={false}
+              worktreeBaseDir={draft.worktreeBaseDir ?? ''}
+              pickingWorktreeBaseDir={pickingWorktreeBaseDir}
+              confirmResetDefaults={confirmResetDefaults}
+              resettingDefaults={resettingDefaults}
+              saving={resettingDefaults}
+              onWorktreeBaseDirChange={handleWorktreeBaseDirChange}
+              onWorktreeBaseDirBlur={handleWorktreeBaseDirBlur}
+              onResetWorktreeBaseDir={handleResetWorktreeBaseDir}
+              onPickWorktreeBaseDir={() => void handlePickWorktreeBaseDir()}
               onChangeCaptainModel={handleChangeCaptainModel}
               onChangeDefaultMode={handleChangeDefaultMode}
               onChangeDispatchMode={handleChangeDispatchMode}
@@ -1272,12 +1367,19 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
               onUpdateDifficultyRouting={handleUpdateDifficultyRouting}
               onToggleRoleMatrix={() => setRoleMatrixOpen((v) => !v)}
               onUpdateCrewRoleProfile={handleUpdateCrewRoleProfile}
+              onRequestResetDefaults={() => setConfirmResetDefaults(true)}
+              onConfirmResetDefaults={() => void handleResetDefaults()}
+              onCancelResetDefaults={() => setConfirmResetDefaults(false)}
             />
           );
         case 'models':
           return (
             <ModelsSection
               envStatus={envStatus}
+              families={families}
+              orchestratorConfig={draft.orchestratorConfig}
+              savingOrchestratorConfig={savingOrchestratorConfig}
+              probingRuntime={probing}
               customModels={customModels}
               customFormOpen={customFormOpen}
               customForm={customForm}
@@ -1287,6 +1389,8 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
               customFormTestResult={customFormTestResult}
               testingCardIds={testingCardIds}
               cardTestResults={cardTestResults}
+              onChangeOrchestratorConfig={(next) => void handleUpdateOrchestratorConfig(next)}
+              onProbeRuntime={() => void handleProbeRuntime()}
               onOpenAdd={handleOpenAddCustomModel}
               onEdit={handleEditCustomModel}
               onToggleEnabled={handleToggleCustomModelEnabled}
@@ -1319,7 +1423,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
               acpDisableTelemetry={Boolean(draft.acpDisableTelemetry)}
               binPathDirty={binPathDirty}
               applyingBinPath={applyingBinPath}
-              saving={saving}
+              saving={resettingDefaults}
               probing={probing}
               loggingOut={loggingOut}
               confirmLogout={confirmLogout}
@@ -1334,13 +1438,21 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
               onSetConfirmLogout={setConfirmLogout}
               onLogoutAcp={() => void handleLogoutAcp()}
               onChangeBinPath={(value) => {
-                updateField('antigravityBinPath', value);
+                setDraft((prev) => ({ ...prev, antigravityBinPath: value }));
+                scheduleDebouncedSave('antigravityBinPath', value.trim(), 600);
                 setBinPathFeedback(null);
               }}
               onApplyBinPath={() => void handleApplyBinPath()}
-              onToggleAcpSandbox={(enabled) => updateField('acpSandbox', enabled)}
-              onToggleAcpDisableTelemetry={(enabled) => updateField('acpDisableTelemetry', enabled)}
+              onToggleAcpSandbox={(enabled) => {
+                setDraft((prev) => ({ ...prev, acpSandbox: enabled }));
+                void persistSettingsPatch({ acpSandbox: enabled });
+              }}
+              onToggleAcpDisableTelemetry={(enabled) => {
+                setDraft((prev) => ({ ...prev, acpDisableTelemetry: enabled }));
+                void persistSettingsPatch({ acpDisableTelemetry: enabled });
+              }}
               onUpdateRemoteSshField={handleUpdateRemoteSshField}
+              onRemoteSshBlur={handleRemoteSshBlur}
               onSshPortInputChange={handleSshPortChange}
               onSshPortInputBlur={handleSshPortBlur}
               onTestRemoteSsh={() => void handleTestRemoteSSH()}
@@ -1352,222 +1464,63 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
     };
 
     return (
-      <section className="capy-main-card capy-page-card">
-        <header className="capy-card-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <IconSettings size={15} />
-            <span className="capy-header-title">全局设置</span>
-            <span className="capy-header-crumb">
-              · {hasSearchQuery ? `搜索结果 (${matchingSections.length})` : currentSectionMeta.title}
-            </span>
-          </div>
-          <div style={{ flex: 1 }} />
-          <div className="capy-settings-search-bar">
-            <IconSearch size={13} />
-            <input
-              type="text"
-              className="capy-settings-search-input"
-              placeholder="搜索设置项（模型、并发、SSH、工作流…）"
-              value={searchQuery}
-              aria-label="搜索设置项"
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                className="icon-btn sm"
-                title="清空搜索"
-                aria-label="清空搜索"
-                onClick={() => setSearchQuery('')}
-              >
-                <IconClose size={11} />
-              </button>
-            )}
-          </div>
-          {hasAnyUnsaved && <span className="badge primary">有未保存更改</span>}
-        </header>
-
-        {hasPersistableChanges && (
-          <div className="capy-settings-dirty-banner" role="status">
-            <span className="capy-settings-dirty-banner-text">
-              待保存变更：{dirtySectionTitles.join('、')}
-            </span>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <button
-                type="button"
-                className="btn sm ghost"
-                disabled={saving || resettingDefaults}
-                onClick={handleResetDraft}
-              >
-                撤销
-              </button>
-              <button
-                type="button"
-                className="btn sm primary"
-                disabled={saving || resettingDefaults}
-                onClick={() => void handleSave()}
-              >
-                <IconCheck size={12} />
-                <span>{saving ? '保存中…' : '保存 (Ctrl+S)'}</span>
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div className="capy-settings-shell">
-          <nav className="capy-settings-nav" aria-label="设置分类">
-            {SETTINGS_SECTIONS.map((sec) => {
-              const active = !hasSearchQuery && activeSection === sec.id;
-              const matched = matchingSections.some((m) => m.id === sec.id);
-              const dirty = sectionDirty[sec.id];
-              return (
-                <button
-                  key={sec.id}
-                  type="button"
-                  className={`capy-settings-nav-item ${active ? 'is-active' : ''} ${
-                    hasSearchQuery && !matched ? 'is-dimmed' : ''
+      <section className="capy-main-card capy-page-card capy-settings-page">
+        <div className="capy-settings-canvas">
+          <div className="capy-settings-canvas-inner">
+            <header className="capy-settings-page-head">
+              <h1 className="capy-settings-title capy-settings-page-title">
+                {hasSearchQuery
+                  ? `搜索：${searchQuery}`
+                  : currentSectionMeta.title}
+              </h1>
+              {statusFeedback && (
+                <span
+                  className={`capy-settings-status-note ${
+                    statusFeedback.tone === 'error' ? 'is-error' : 'is-ok'
                   }`}
-                  onClick={() => {
-                    setActiveSection(sec.id);
-                    if (hasSearchQuery) setSearchQuery('');
-                  }}
                 >
-                  <span className="capy-settings-nav-icon">{SECTION_ICONS[sec.id]}</span>
-                  <span className="capy-settings-nav-text">
-                    <span className="capy-settings-nav-title">{sec.title}</span>
-                    <span className="capy-settings-nav-desc">{sec.desc}</span>
-                  </span>
-                  {dirty && <span className="capy-settings-nav-dot" title="该分类有未保存更改" />}
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="capy-settings-content">
-            <div className="capy-settings-content-inner">
-              {hasSearchQuery ? (
-                matchingSections.length === 0 ? (
-                  <div className="rp-empty-state" style={{ padding: '42px 24px', marginTop: 12 }}>
-                    <div className="rp-empty-icon">
-                      <IconSearch size={18} />
-                    </div>
-                    <div className="rp-empty-title">未找到匹配「{searchQuery}」的设置项</div>
-                    <div className="rp-empty-desc">
-                      可尝试搜索：主题、目录、模型、思考强度、并发、Pi、Poteto、SSH、CLI 路径。
-                    </div>
-                    <button
-                      type="button"
-                      className="btn sm primary"
-                      style={{ marginTop: 10 }}
-                      onClick={() => setSearchQuery('')}
-                    >
-                      清空搜索
-                    </button>
-                  </div>
-                ) : (
-                  <div className="capy-settings-search-results">
-                    {matchingSections.map((sec) => (
-                      <div key={sec.id} className="capy-settings-search-group">
-                        <div className="capy-settings-search-group-head">
-                          {SECTION_ICONS[sec.id]}
-                          <span>{sec.title}</span>
-                          {sec.autoSave && (
-                            <span className="badge success" style={{ fontSize: 10 }}>
-                              自动保存
-                            </span>
-                          )}
-                        </div>
-                        {renderSectionContent(sec.id)}
-                      </div>
-                    ))}
-                  </div>
-                )
-              ) : (
-                renderSectionContent(activeSection)
+                  {statusFeedback.text}
+                </span>
               )}
-            </div>
+            </header>
+
+            {hasSearchQuery ? (
+              matchingSections.length === 0 ? (
+                <div className="rp-empty-state" style={{ padding: '42px 24px', marginTop: 12 }}>
+                  <div className="rp-empty-icon">
+                    <IconSearch size={18} />
+                  </div>
+                  <div className="rp-empty-title">未找到匹配「{searchQuery}」的设置项</div>
+                  <div className="rp-empty-desc">
+                    可尝试搜索：主题、目录、模型、Orchestrator、思考强度、并发、Pi、Poteto、SSH。
+                  </div>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    style={{ marginTop: 10 }}
+                    onClick={() => setSearchQuery('')}
+                  >
+                    清空搜索
+                  </button>
+                </div>
+              ) : (
+                <div className="capy-settings-search-results">
+                  {matchingSections.map((sec) => (
+                    <div key={sec.id} className="capy-settings-search-group">
+                      <div className="capy-settings-search-group-head">
+                        {SETTINGS_SECTION_ICONS[sec.id]}
+                        <span>{sec.title}</span>
+                      </div>
+                      {renderSectionContent(sec.id)}
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : (
+              renderSectionContent(activeSection)
+            )}
           </div>
         </div>
-
-        <footer className={`capy-settings-save-bar ${hasAnyUnsaved ? 'is-dirty' : ''}`}>
-          <div className="capy-settings-save-status">
-            {statusFeedback ? (
-              <span
-                style={{
-                  color: statusFeedback.tone === 'error' ? 'var(--danger)' : 'var(--primary)',
-                  fontWeight: 500,
-                }}
-              >
-                {statusFeedback.text}
-              </span>
-            ) : hasPersistableChanges ? (
-              <span style={{ color: 'var(--primary)', fontWeight: 600 }}>
-                有未保存的更改（{dirtySectionTitles.join('、')}）· 按 Ctrl+S 或点击「保存设置」生效
-              </span>
-            ) : customFormOpen ? (
-              <span style={{ color: 'var(--fg-secondary)', fontWeight: 500 }}>
-                正在编辑自定义模型表单 · 点击表单内「保存并立即生效」即可持久化
-              </span>
-            ) : (
-              <span style={{ color: 'var(--fg-tertiary)' }}>
-                所有设置已与本地磁盘同步（外观、常用目录与自定义模型修改即时保存）
-              </span>
-            )}
-          </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
-            {confirmResetDefaults ? (
-              <div className="inline-confirm-group capy-settings-reset-confirm">
-                <span className="inline-confirm-label">确认恢复默认（保留目录与自定义模型）？</span>
-                <button
-                  type="button"
-                  className="btn sm danger"
-                  disabled={resettingDefaults || saving}
-                  onClick={() => void handleResetDefaults()}
-                >
-                  {resettingDefaults ? '恢复中…' : '确认恢复'}
-                </button>
-                <button
-                  type="button"
-                  className="btn sm ghost"
-                  disabled={resettingDefaults}
-                  onClick={() => setConfirmResetDefaults(false)}
-                >
-                  取消
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="btn sm ghost"
-                disabled={saving || resettingDefaults}
-                title="恢复主题、模型、编排、工作流与 SSH 为出厂默认（保留常用目录与自定义模型）"
-                onClick={() => setConfirmResetDefaults(true)}
-              >
-                <IconUndo size={12} />
-                <span>恢复默认设置</span>
-              </button>
-            )}
-            {hasAnyUnsaved && (
-              <button
-                type="button"
-                className="btn sm ghost"
-                disabled={saving || resettingDefaults}
-                onClick={handleResetDraft}
-              >
-                撤销更改
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn primary"
-              disabled={saving || resettingDefaults || !hasPersistableChanges}
-              onClick={() => void handleSave()}
-            >
-              <IconCheck size={13} />
-              <span>{saving ? '保存中…' : '保存设置'}</span>
-            </button>
-          </div>
-        </footer>
       </section>
     );
   },

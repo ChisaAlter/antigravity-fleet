@@ -2,6 +2,8 @@ name: Mobile CI
 
 on:
   push:
+    branches:
+      - main
     paths:
       - "mobile/**"
       - "desktop/**"
@@ -45,13 +47,34 @@ jobs:
 
       - name: Run Go relay & desktop test suite
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           go vet -C relay ./...
           go test -C relay -count=1 ./...
           go test -C desktop -count=1 ./internal/remote/... ./internal/server/... ./internal/store/... ./cmd/captain-desktop/...
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install UI deps & build embedded frontend
+        shell: pwsh
+        run: |
+          npm ci
+          npm run check:ui
+          npm run build:ui
+          Copy-Item -Path dist/ui/* -Destination desktop/cmd/captain-desktop/ui_embed/ -Recurse -Force
+
       - name: Run Rust unit & Go-Rust E2E tests
         shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           cargo test --manifest-path mobile/ext/captain-mobile-native/Cargo.toml -- --nocapture
 
@@ -109,7 +132,9 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ""
 
       - name: Install Android NDK & build tools
         run: |

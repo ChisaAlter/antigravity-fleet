@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,8 +127,11 @@ func TestV3CleanInitNoBakOnMissingCorruptAndLegacySchema(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read reset state.json: %v", err)
 		}
-		if !strings.Contains(string(raw), `"schemaVersion": 3`) {
-			t.Fatalf("expected state.json rewritten to v3, got: %s", string(raw))
+		var probe struct {
+			SchemaVersion int `json:"schemaVersion"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil || probe.SchemaVersion != SchemaVersion {
+			t.Fatalf("expected state.json rewritten to v3, got: %s (err=%v)", string(raw), err)
 		}
 	})
 
@@ -617,8 +621,8 @@ func TestCaptainDriveSixCategoriesAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCaptain failed: %v", err)
 	}
-	if capMeta.DriveDir == "" || capJam.WorkspacePath != capMeta.DriveDir {
-		t.Fatalf("expected default workspace to fall back to captain DriveDir, jam=%q drive=%q", capJam.WorkspacePath, capMeta.DriveDir)
+	if capMeta.DriveDir == "" || capJam.WorkspacePath != "" || capMeta.DefaultWorkspacePath != "" {
+		t.Fatalf("expected unbound captain to keep empty WorkspacePath/DefaultWorkspacePath while initializing DriveDir, jam=%q defaultWs=%q drive=%q", capJam.WorkspacePath, capMeta.DefaultWorkspacePath, capMeta.DriveDir)
 	}
 
 	// 1. Verify all 6 categories initialized.
@@ -828,6 +832,12 @@ func TestSettingsAutoWakeFalseAndRecentWorkspaces(t *testing.T) {
 		t.Fatalf("unexpected settings after update: %+v", updated)
 	}
 
+	for _, m := range st.Models() {
+		if strings.HasPrefix(m.ID, "gemini-3.8-flash") || strings.HasPrefix(m.ID, "gemini-4-argon") {
+			t.Fatalf("unexpected deprecated model in DefaultAntigravityModels: %+v", m)
+		}
+	}
+
 	st.SetRuntimeStatus(RuntimeEnvironmentStatus{
 		AcpReady:   true,
 		AcpVersion: "1.5.17",
@@ -852,8 +862,9 @@ func TestSettingsAutoWakeFalseAndRecentWorkspaces(t *testing.T) {
 	if rt := reloaded.GetRuntimeStatus(); !rt.AcpReady || rt.AcpVersion != "1.5.17" || rt.AcpTier != "Google AI Ultra" {
 		t.Fatalf("reloaded runtimeStatus mismatch: %+v", rt)
 	}
-	if len(reloaded.Models()) != len(DefaultAntigravityModels())+1 {
-		t.Fatalf("expected persisted discovered model after reload, got %d", len(reloaded.Models()))
+	reloadedModels := reloaded.Models()
+	if len(reloadedModels) != 1 || reloadedModels[0].ID != "gemini-custom-acp" {
+		t.Fatalf("expected authoritative discovered models after reload, got %+v", reloadedModels)
 	}
 
 	recent := reloaded.ListRecentWorkspaces()
@@ -2703,5 +2714,479 @@ func TestRemoteSanitizationAndSnapshotOmitEvents(t *testing.T) {
 	// Original store settings must remain intact.
 	if st.GetSettings().CustomModels[0].APIKey != "sk-1234567890abcdef" {
 		t.Fatalf("SanitizeSnapshotForRemote mutated underlying store settings")
+	}
+}
+
+func TestResolveCrewProfileCaptainExplicitAutoPropagates(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	capJam, _, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:                "全自动船长",
+		DefaultWorkspacePath: wsDir,
+		AcpMode:              "auto",
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	// Global crew default has accept-edits, but Captain explicitly diverged to "auto".
+	if _, err := st.UpdateSettings(func(s *AppSettings) {
+		s.DefaultMode = "accept-edits"
+		if s.CrewDefaults == nil {
+			s.CrewDefaults = &CrewDefaultsConfig{}
+		}
+		s.CrewDefaults.DefaultProfile.Mode = "accept-edits"
+		s.CrewDefaults.RoleProfiles = map[string]CrewModelProfile{
+			string(CrewRoleReviewer): {Mode: "plan"},
+		}
+	}); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	coderProf, _ := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleCoder, "")
+	if coderProf.Mode != "auto" {
+		t.Fatalf("expected Captain explicit auto mode to propagate to coder crew, got %q", coderProf.Mode)
+	}
+	revProf, _ := st.ResolveCrewProfileWithTier(capJam.ID, CrewRoleReviewer, "")
+	if revProf.Mode != "plan" {
+		t.Fatalf("expected explicit role profile mode=plan to retain precedence, got %q", revProf.Mode)
+	}
+}
+
+func TestClearJamWorkspaceAndListRecentWorkspacesSkipsHomeDotDirs(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+
+	dotAgents := filepath.Join(homeDir, ".agents")
+	dotAgentsSub := filepath.Join(dotAgents, "skills")
+	realRepo := filepath.Join(homeDir, "real-repo")
+	_ = os.MkdirAll(dotAgentsSub, 0o755)
+	_ = os.MkdirAll(realRepo, 0o755)
+
+	dataDir := t.TempDir()
+	st, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, _, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:                "DotCap",
+		DefaultWorkspacePath: dotAgents,
+	}); err == nil {
+		t.Fatalf("expected CreateCaptain to reject hidden dot-directory %q", dotAgents)
+	}
+	if _, _, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:                "DotSubCap",
+		DefaultWorkspacePath: dotAgentsSub,
+	}); err == nil {
+		t.Fatalf("expected CreateCaptain to reject nested dot-directory %q", dotAgentsSub)
+	}
+	if _, _, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:                "HomeCap",
+		DefaultWorkspacePath: homeDir,
+	}); err == nil {
+		t.Fatalf("expected CreateCaptain to reject bare UserHomeDir %q", homeDir)
+	}
+
+	realCap, realMeta, err := st.CreateCaptain(CreateCaptainParams{
+		Alias:                "RealCap",
+		DefaultWorkspacePath: realRepo,
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptain realRepo: %v", err)
+	}
+	if err := ValidateWorkspaceDir(filepath.Join(realRepo, ".git")); err == nil {
+		t.Fatalf("expected ValidateWorkspaceDir to reject .git directory")
+	}
+	st.UpdateJam(realCap.ID, func(j *Jam) {
+		j.AcpSessionID = "sess-before-clear"
+	})
+
+	// Simulate legacy persisted settings containing ~/.agents and homeDir and verify startup healing removes them.
+	st.mu.Lock()
+	st.state.Settings.KnownProjects = []WorkspaceOption{
+		{Path: dotAgents, Name: ".agents"},
+		{Path: dotAgentsSub, Name: "skills"},
+		{Path: homeDir, Name: "home"},
+		{Path: realRepo, Name: "real-repo"},
+	}
+	if err := st.saveLocked(); err != nil {
+		st.mu.Unlock()
+		t.Fatalf("saveLocked: %v", err)
+	}
+	st.mu.Unlock()
+
+	reloaded, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	if known := reloaded.GetSettings().KnownProjects; len(known) != 1 || !strings.EqualFold(filepath.Clean(known[0].Path), filepath.Clean(realRepo)) {
+		t.Fatalf("expected startup healing to prune invalid KnownProjects, got %+v", known)
+	}
+
+	recent := reloaded.ListRecentWorkspaces()
+	for _, ws := range recent {
+		if strings.EqualFold(filepath.Clean(ws.Path), filepath.Clean(dotAgents)) ||
+			strings.EqualFold(filepath.Clean(ws.Path), filepath.Clean(dotAgentsSub)) ||
+			strings.EqualFold(filepath.Clean(ws.Path), filepath.Clean(homeDir)) {
+			t.Fatalf("expected disallowed workspace %q to be excluded from ListRecentWorkspaces, got %+v", ws.Path, recent)
+		}
+	}
+	foundReal := false
+	for _, ws := range recent {
+		if strings.EqualFold(filepath.Clean(ws.Path), filepath.Clean(realRepo)) {
+			foundReal = true
+		}
+	}
+	if !foundReal {
+		t.Fatalf("expected %q in ListRecentWorkspaces, got %+v", realRepo, recent)
+	}
+
+	cleared, err := st.ClearJamWorkspace(realCap.ID)
+	if err != nil {
+		t.Fatalf("ClearJamWorkspace: %v", err)
+	}
+	if cleared.WorkspacePath != "" || cleared.AcpSessionID != "" {
+		t.Fatalf("expected empty WorkspacePath and empty AcpSessionID after ClearJamWorkspace, got %+v", cleared)
+	}
+	metaAfter, ok := st.GetCaptain(realCap.ID)
+	if !ok || metaAfter.DefaultWorkspacePath != "" {
+		t.Fatalf("expected captain DefaultWorkspacePath cleared to empty, got %+v", metaAfter)
+	}
+
+	// Verify legacy state migration clears DriveDir falsely stored as WorkspacePath/DefaultWorkspacePath.
+	st.mu.Lock()
+	for i := range st.state.Captains {
+		if st.state.Captains[i].JamID == realCap.ID {
+			st.state.Captains[i].DefaultWorkspacePath = realMeta.DriveDir
+		}
+	}
+	for i := range st.state.Jams {
+		if st.state.Jams[i].ID == realCap.ID {
+			st.state.Jams[i].WorkspacePath = realMeta.DriveDir
+		}
+	}
+	st.normalizeStateLocked(&st.state)
+	var migratedCap CaptainMeta
+	for _, c := range st.state.Captains {
+		if c.JamID == realCap.ID {
+			migratedCap = c
+		}
+	}
+	st.mu.Unlock()
+	if migratedCap.DefaultWorkspacePath != "" {
+		t.Fatalf("expected normalizeStateLocked to clear DriveDir default workspace, got %q", migratedCap.DefaultWorkspacePath)
+	}
+	if j, ok := st.GetJam(realCap.ID); !ok || j.WorkspacePath != "" {
+		t.Fatalf("expected normalizeStateLocked to clear DriveDir jam workspace, got %+v", j)
+	}
+}
+
+func TestUpdateCaptainAndJamAtomic(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	wsDir := t.TempDir()
+	capJam, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "原子更新船长", DefaultWorkspacePath: wsDir})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	uCap, uJam, hasJam, uErr := st.UpdateCaptainAndJam(
+		capJam.ID,
+		func(c *CaptainMeta) { c.DefaultWorkspacePath = "" },
+		func(j *Jam) { j.WorkspacePath = "" },
+	)
+	if uErr != nil || !hasJam {
+		t.Fatalf("UpdateCaptainAndJam failed: hasJam=%v err=%v", hasJam, uErr)
+	}
+	if uCap.DefaultWorkspacePath != "" || uJam.WorkspacePath != "" {
+		t.Fatalf("expected both cleared atomically, got cap=%q jam=%q", uCap.DefaultWorkspacePath, uJam.WorkspacePath)
+	}
+	_, _, _, missingErr := st.UpdateCaptainAndJam("cap_missing", func(c *CaptainMeta) {}, nil)
+	if missingErr == nil {
+		t.Fatalf("expected error on missing captain")
+	}
+}
+
+func TestNoOpSkipsSaveLockedAndUpdateJamVolatile(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	capJam, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "防无变更写盘船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	rt := RuntimeEnvironmentStatus{AcpReady: true, AcpVersion: "1.2.3"}
+	if err := st.SetRuntimeStatusE(rt); err != nil {
+		t.Fatalf("SetRuntimeStatusE: %v", err)
+	}
+	models := []AntigravityModelInfo{{ID: "m1", DisplayName: "Model 1", Group: "G"}}
+	if err := st.SetDiscoveredModelsE(models); err != nil {
+		t.Fatalf("SetDiscoveredModelsE: %v", err)
+	}
+
+	statePath := filepath.Join(dir, stateFileName)
+	savedBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile state.json: %v", err)
+	}
+
+	// Replace state.json with a non-empty directory so ANY saveLocked() call fails immediately.
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("Remove state.json: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o755); err != nil {
+		t.Fatalf("MkdirAll blocker: %v", err)
+	}
+
+	// Zero-change calls MUST skip saveLocked() + fsync and succeed cleanly.
+	gotJam, ok := st.UpdateJam(capJam.ID, func(j *Jam) {
+		j.Title = capJam.Title
+		j.Status = capJam.Status
+	})
+	if !ok || gotJam.UpdatedAt != capJam.UpdatedAt || st.LastSaveError() != nil {
+		t.Fatalf("expected no-op UpdateJam to skip saveLocked: ok=%v err=%v", ok, st.LastSaveError())
+	}
+	if err := st.SetRuntimeStatusE(rt); err != nil {
+		t.Fatalf("expected no-op SetRuntimeStatusE to skip saveLocked, got: %v", err)
+	}
+	if err := st.SetDiscoveredModelsE(models); err != nil {
+		t.Fatalf("expected no-op SetDiscoveredModelsE to skip saveLocked, got: %v", err)
+	}
+	if _, ok := st.UpdateJamVolatile(capJam.ID, func(j *Jam) {
+		j.Title = capJam.Title
+	}); !ok {
+		t.Fatalf("no-op UpdateJamVolatile returned false")
+	}
+	// Because no-op UpdateJamVolatile did NOT set stateDirty, Close() must not attempt saveLocked().
+	if err := st.Close(); err != nil {
+		t.Fatalf("expected Close() with clean stateDirty to skip saveLocked, got: %v", err)
+	}
+
+	// Restore state.json and verify UpdateJamVolatile marks dirty without immediate disk write,
+	// and Close() flushes it idempotently.
+	if err := os.RemoveAll(statePath); err != nil {
+		t.Fatalf("RemoveAll blocker: %v", err)
+	}
+	if err := os.WriteFile(statePath, savedBytes, 0o600); err != nil {
+		t.Fatalf("restore state.json: %v", err)
+	}
+	beforeInfo, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("Stat state.json: %v", err)
+	}
+
+	updated, ok := st.UpdateJamVolatile(capJam.ID, func(j *Jam) {
+		j.ContextLedger = &ContextLedger{
+			JamID:       capJam.ID,
+			TotalTokens: 12345,
+			Utilization: 0.42,
+			Segments:    map[string]ContextSegmentStats{"total": {Key: "total", Tokens: 12345, Ratio: 1}},
+		}
+	})
+	if !ok || updated.ContextLedger == nil || updated.ContextLedger.TotalTokens != 12345 {
+		t.Fatalf("UpdateJamVolatile did not update in-memory state: ok=%v jam=%+v", ok, updated)
+	}
+	midRaw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile mid state.json: %v", err)
+	}
+	if bytes.Contains(midRaw, []byte("12345")) || !bytes.Equal(midRaw, savedBytes) {
+		t.Fatalf("UpdateJamVolatile should not immediately write state.json (beforeSize=%d)", beforeInfo.Size())
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() flush dirty state failed: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close() should be idempotent, got: %v", err)
+	}
+
+	reloaded, err := New(dir)
+	if err != nil {
+		t.Fatalf("reloaded New: %v", err)
+	}
+	t.Cleanup(func() { _ = reloaded.Close() })
+	gotReloaded, ok := reloaded.GetJam(capJam.ID)
+	if !ok || gotReloaded.ContextLedger == nil || gotReloaded.ContextLedger.TotalTokens != 12345 {
+		t.Fatalf("expected UpdateJamVolatile flushed on Close(), got %+v", gotReloaded.ContextLedger)
+	}
+}
+
+func TestScanAllSkillsCatalogReadonlyCacheAndIsolation(t *testing.T) {
+	writeSkill := func(root, dirName, name, desc, body string) {
+		t.Helper()
+		dir := filepath.Join(root, dirName)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		content := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n%s\n", name, desc, body)
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+			t.Fatalf("write SKILL.md: %v", err)
+		}
+	}
+
+	setupHome := func(version string, pstackSkills, globalSkills []string) string {
+		t.Helper()
+		home := t.TempDir()
+		if version != "" {
+			pstackRoot := filepath.Join(home, ".gemini", "config", "plugins", "pstack")
+			if err := os.MkdirAll(filepath.Join(pstackRoot, ".antigravity-plugin"), 0o755); err != nil {
+				t.Fatalf("mkdir pstack manifest: %v", err)
+			}
+			manifest := fmt.Sprintf(`{"name":"pstack","version":%q}`, version)
+			if err := os.WriteFile(filepath.Join(pstackRoot, ".antigravity-plugin", "plugin.json"), []byte(manifest), 0o600); err != nil {
+				t.Fatalf("write plugin.json: %v", err)
+			}
+			pDir := filepath.Join(pstackRoot, "skills")
+			if err := os.MkdirAll(pDir, 0o755); err != nil {
+				t.Fatalf("mkdir pstack skills: %v", err)
+			}
+			for _, sName := range pstackSkills {
+				writeSkill(pDir, sName, sName, "pstack-"+sName, "# "+sName)
+			}
+		}
+		gDir := filepath.Join(home, ".gemini", "config", "skills")
+		for _, gName := range globalSkills {
+			writeSkill(gDir, gName, gName, "global-"+gName, "# "+gName)
+		}
+		return home
+	}
+
+	homeA := setupHome("1.0.0", []string{"shared-skill", "pstack-only-a"}, []string{"global-only-a"})
+	homeB := setupHome("2.0.0", []string{"pstack-only-b"}, []string{"global-only-b"})
+	homeC := setupHome("", nil, []string{"global-only-c"})
+
+	curHome := homeA
+	origHomeFn := userHomeDirFn
+	userHomeDirFn = func() (string, error) { return curHome, nil }
+	t.Cleanup(func() { userHomeDirFn = origHomeFn })
+
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cap1, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "缓存船长1"})
+	if err != nil {
+		t.Fatalf("CreateCaptain 1: %v", err)
+	}
+	cap2, _, err := st.CreateCaptain(CreateCaptainParams{Alias: "缓存船长2"})
+	if err != nil {
+		t.Fatalf("CreateCaptain 2: %v", err)
+	}
+
+	if _, err := st.WriteDriveFile(cap1.ID, "skills/shared-skill/SKILL.md", "---\nname: shared-skill\ndescription: drive-override\n---\n# Drive Override\n"); err != nil {
+		t.Fatalf("WriteDriveFile cap1 shared-skill: %v", err)
+	}
+	if _, err := st.WriteDriveFile(cap1.ID, "skills/cap1-only/SKILL.md", "---\nname: cap1-only\ndescription: cap1\n---\n# Cap1\n"); err != nil {
+		t.Fatalf("WriteDriveFile cap1-only: %v", err)
+	}
+	if _, err := st.WriteDriveFile(cap2.ID, "skills/cap2-only/SKILL.md", "---\nname: cap2-only\ndescription: cap2\n---\n# Cap2\n"); err != nil {
+		t.Fatalf("WriteDriveFile cap2-only: %v", err)
+	}
+
+	// 1. First captain scan populates readonly pstack+global cache for homeA while cap1 Drive overrides shared-skill.
+	items1, ps1, err := st.ScanAllSkillsCatalog(cap1.ID)
+	if err != nil {
+		t.Fatalf("ScanAllSkillsCatalog cap1: %v", err)
+	}
+	if !ps1.Detected || ps1.Version != "1.0.0" || ps1.SkillCount != 2 {
+		t.Fatalf("unexpected PstackStatus cap1: %+v", ps1)
+	}
+	byName1 := make(map[string]SkillCatalogItem, len(items1))
+	for _, it := range items1 {
+		byName1[it.Name] = it
+	}
+	if byName1["shared-skill"].Source != SkillSourceDrive || byName1["shared-skill"].Description != "drive-override" {
+		t.Fatalf("expected cap1 drive override for shared-skill, got %+v", byName1["shared-skill"])
+	}
+	if byName1["pstack-only-a"].Source != SkillSourcePstack || byName1["global-only-a"].Source != SkillSourceGlobal || byName1["cap1-only"].Source != SkillSourceDrive {
+		t.Fatalf("unexpected cap1 catalog sources: %+v", byName1)
+	}
+
+	// 2. Delete readonly skills on disk in homeA and scan cap2: cache hit must still serve homeA readonly skills
+	//    without leaking cap1's Drive override or cap1-only skill.
+	if err := os.RemoveAll(filepath.Join(homeA, ".gemini", "config", "skills")); err != nil {
+		t.Fatalf("remove homeA global skills: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(homeA, ".gemini", "config", "plugins", "pstack", "skills")); err != nil {
+		t.Fatalf("remove homeA pstack skills: %v", err)
+	}
+
+	items2, ps2, err := st.ScanAllSkillsCatalog(cap2.ID)
+	if err != nil {
+		t.Fatalf("ScanAllSkillsCatalog cap2: %v", err)
+	}
+	if !ps2.Detected || ps2.Version != "1.0.0" || ps2.SkillCount != 2 {
+		t.Fatalf("unexpected cached PstackStatus cap2: %+v", ps2)
+	}
+	byName2 := make(map[string]SkillCatalogItem, len(items2))
+	for _, it := range items2 {
+		byName2[it.Name] = it
+	}
+	if byName2["shared-skill"].Source != SkillSourcePstack || byName2["shared-skill"].Description != "pstack-shared-skill" {
+		t.Fatalf("expected pstack shared-skill for cap2 (no cap1 drive leak), got %+v", byName2["shared-skill"])
+	}
+	if byName2["pstack-only-a"].Source != SkillSourcePstack || byName2["global-only-a"].Source != SkillSourceGlobal {
+		t.Fatalf("expected homeA readonly skills served from cache for cap2, got %+v", byName2)
+	}
+	if byName2["cap2-only"].Source != SkillSourceDrive {
+		t.Fatalf("expected cap2-only drive skill, got %+v", byName2["cap2-only"])
+	}
+	if _, leaked := byName2["cap1-only"]; leaked {
+		t.Fatalf("cap1-only leaked into cap2 catalog")
+	}
+
+	// 3. Switching userHomeDirFn to homeB isolates cache by (home, pstackSkillsDir, detected, version).
+	curHome = homeB
+	itemsB, psB, err := st.ScanAllSkillsCatalog(cap2.ID)
+	if err != nil {
+		t.Fatalf("ScanAllSkillsCatalog homeB: %v", err)
+	}
+	if !psB.Detected || psB.Version != "2.0.0" || psB.SkillCount != 1 {
+		t.Fatalf("unexpected PstackStatus homeB: %+v", psB)
+	}
+	byNameB := make(map[string]SkillCatalogItem, len(itemsB))
+	for _, it := range itemsB {
+		byNameB[it.Name] = it
+	}
+	if byNameB["pstack-only-b"].Source != SkillSourcePstack || byNameB["global-only-b"].Source != SkillSourceGlobal || byNameB["cap2-only"].Source != SkillSourceDrive {
+		t.Fatalf("unexpected homeB catalog: %+v", byNameB)
+	}
+	if _, stale := byNameB["pstack-only-a"]; stale {
+		t.Fatalf("homeA pstack skill leaked into homeB")
+	}
+	if _, stale := byNameB["global-only-a"]; stale {
+		t.Fatalf("homeA global skill leaked into homeB")
+	}
+
+	// 4. Switching userHomeDirFn to homeC (no pstack) isolates detected=false case too.
+	curHome = homeC
+	itemsC, psC, err := st.ScanAllSkillsCatalog(cap2.ID)
+	if err != nil {
+		t.Fatalf("ScanAllSkillsCatalog homeC: %v", err)
+	}
+	if psC.Detected || psC.SkillCount != 0 {
+		t.Fatalf("unexpected PstackStatus homeC: %+v", psC)
+	}
+	byNameC := make(map[string]SkillCatalogItem, len(itemsC))
+	for _, it := range itemsC {
+		byNameC[it.Name] = it
+	}
+	if byNameC["global-only-c"].Source != SkillSourceGlobal || byNameC["cap2-only"].Source != SkillSourceDrive {
+		t.Fatalf("unexpected homeC catalog: %+v", byNameC)
+	}
+	if _, stale := byNameC["pstack-only-b"]; stale {
+		t.Fatalf("homeB pstack skill leaked into homeC")
 	}
 }

@@ -8,13 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import {
-  IconAlertCircle,
-  IconAlertTriangle,
-  IconCheck,
-  IconClose,
-  IconInfo,
-} from './Icons';
+import { IconClose } from './Icons';
 
 export type ToastTone = 'success' | 'info' | 'warning' | 'error';
 
@@ -111,19 +105,6 @@ export function useToast(): ToastContextValue {
   return useContext(ToastContext);
 }
 
-const ToastToneIcon: React.FC<{ tone: ToastTone }> = ({ tone }) => {
-  switch (tone) {
-    case 'success':
-      return <IconCheck size={14} />;
-    case 'warning':
-      return <IconAlertTriangle size={14} />;
-    case 'error':
-      return <IconAlertCircle size={14} />;
-    default:
-      return <IconInfo size={14} />;
-  }
-};
-
 const ToastCard: React.FC<{
   toast: ToastRecord;
   onDismiss: (id: string) => void;
@@ -176,16 +157,13 @@ const ToastCard: React.FC<{
 
   return (
     <div
-      className={`toast-card is-${toast.tone} ${paused ? 'is-paused' : ''}`}
+      className={`toast-card is-${toast.tone} ${toast.title ? 'has-title' : 'is-single-line'} ${paused ? 'is-paused' : ''}`}
       role={toast.tone === 'error' || toast.tone === 'warning' ? 'alert' : 'status'}
       onMouseEnter={handlePause}
       onMouseLeave={handleResume}
       onFocus={handlePause}
       onBlur={handleResume}
     >
-      <span className={`toast-icon is-${toast.tone}`} aria-hidden="true">
-        <ToastToneIcon tone={toast.tone} />
-      </span>
       <div className="toast-body">
         {toast.title && <div className="toast-title">{toast.title}</div>}
         <div className="toast-message">{toast.message}</div>
@@ -207,12 +185,12 @@ const ToastCard: React.FC<{
       )}
       <button
         type="button"
-        className="icon-btn sm toast-close-btn"
+        className="toast-close-btn"
         aria-label="关闭通知"
         title="关闭"
         onClick={() => onDismiss(toast.id)}
       >
-        <IconClose size={11} />
+        <IconClose size={12} />
       </button>
     </div>
   );
@@ -221,6 +199,7 @@ const ToastCard: React.FC<{
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [toasts, setToasts] = useState<ToastRecord[]>([]);
   const seqRef = useRef(0);
+  const viewportRef = useRef<HTMLElement | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -301,6 +280,23 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => window.removeEventListener(CAPTAIN_TOAST_EVENT, handleToastEvent);
   }, [showToast]);
 
+  useEffect(() => {
+    const handleToastShortcut = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 't') {
+        const viewport = viewportRef.current;
+        if (!viewport) return;
+        e.preventDefault();
+        const firstInteractive = viewport.querySelector<HTMLElement>(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        );
+        (firstInteractive ?? viewport).focus();
+      }
+    };
+    window.addEventListener('keydown', handleToastShortcut);
+    return () => window.removeEventListener('keydown', handleToastShortcut);
+  }, []);
+
   const contextValue = useMemo<ToastContextValue>(
     () => ({
       showToast,
@@ -317,14 +313,20 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   return (
     <ToastContext.Provider value={contextValue}>
       {children}
-      {toasts.length > 0 &&
-        typeof document !== 'undefined' &&
+      {typeof document !== 'undefined' &&
         createPortal(
-          <div className="toast-viewport" aria-live="polite" aria-relevant="additions text">
+          <section
+            ref={viewportRef}
+            aria-label="通知 alt+T"
+            className="toast-viewport-bottom"
+            tabIndex={-1}
+            aria-live="polite"
+            aria-relevant="additions text"
+          >
             {toasts.map((item) => (
               <ToastCard key={item.id} toast={item} onDismiss={dismissToast} />
             ))}
-          </div>,
+          </section>,
           document.body,
         )}
     </ToastContext.Provider>

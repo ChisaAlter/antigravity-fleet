@@ -2,14 +2,11 @@ package main
 
 import (
 	"errors"
-	"fmt"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 
+	"agy-captain-desktop/internal/server"
 	"agy-captain-desktop/internal/store"
 
 	"github.com/egoist/mygo"
@@ -42,7 +39,7 @@ func (h *DesktopShellHelpers) parentWindow() *mygo.Window {
 // (falling back to os.UserHomeDir() and never landing in System32).
 func (h *DesktopShellHelpers) PickFolder(defaultPath, title string) (string, bool, error) {
 	if !mygo.App.IsReady() {
-		return "", true, nil
+		return "", false, errors.New("原生桌面对话框尚未就绪，请直接输入或粘贴本地项目路径")
 	}
 	resolvedTitle := strings.TrimSpace(title)
 	if resolvedTitle == "" {
@@ -131,7 +128,7 @@ func (h *DesktopShellHelpers) PickFile(defaultPath, title string, extensions []s
 // OpenExternal opens an http:// or https:// URL via mygo.Shell.OpenExternal,
 // falling back to OS launcher commands when the native loop is inactive or returns an error.
 func (h *DesktopShellHelpers) OpenExternal(rawURL string) error {
-	normalized, err := validateExternalURL(rawURL)
+	normalized, err := server.ValidateExternalURL(rawURL)
 	if err != nil {
 		return err
 	}
@@ -140,13 +137,13 @@ func (h *DesktopShellHelpers) OpenExternal(rawURL string) error {
 			return nil
 		}
 	}
-	return openExternalFallback(normalized)
+	return server.OpenExternalURLNormalized(normalized)
 }
 
 // OpenPath opens an existing local file or directory via mygo.Shell.OpenPath,
 // with safe file:/// decoding and OS fallback.
 func (h *DesktopShellHelpers) OpenPath(rawPath string) error {
-	abs, info, err := resolveExistingLocalPath(rawPath)
+	abs, info, err := server.ResolveExistingLocalPath(rawPath)
 	if err != nil {
 		return err
 	}
@@ -155,21 +152,27 @@ func (h *DesktopShellHelpers) OpenPath(rawPath string) error {
 			return nil
 		}
 	}
-	return openPathFallback(abs, info.IsDir())
+	return server.OpenLocalPathResolved(abs, info.IsDir())
 }
 
-// ShowItemInFolder reveals a local file or directory in the OS file manager via
-// mygo.Shell.ShowItemInFolder, with safe fallback.
+// ShowItemInFolder reveals a local file or opens a directory directly in the OS file manager via
+// mygo.Shell, with safe fallback.
 func (h *DesktopShellHelpers) ShowItemInFolder(rawPath string) error {
-	abs, info, err := resolveExistingLocalPath(rawPath)
+	abs, info, err := server.ResolveExistingLocalPath(rawPath)
 	if err != nil {
 		return err
 	}
 	if mygo.App.IsReady() {
-		mygo.Shell.ShowItemInFolder(abs)
-		return nil
+		if info.IsDir() {
+			if openErr := mygo.Shell.OpenPath(abs); openErr == nil {
+				return nil
+			}
+		} else {
+			mygo.Shell.ShowItemInFolder(abs)
+			return nil
+		}
 	}
-	return showItemInFolderFallback(abs, info.IsDir())
+	return server.ShowItemInFolderResolved(abs, info.IsDir())
 }
 
 // resolveSafeDefaultFolder normalizes defaultPath for native folder pickers,
@@ -222,142 +225,9 @@ func isSystemDirectory(dir string) bool {
 }
 
 func validateExternalURL(rawURL string) (string, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
-		return "", errors.New("url 不能为空")
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("无效的 URL: %w", err)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("出于安全限制，仅允许打开 http/https 链接（当前协议：%s）", parsed.Scheme)
-	}
-	if parsed.Host == "" {
-		return "", errors.New("URL 缺少有效主机名")
-	}
-	return parsed.String(), nil
-}
-
-func resolveExistingLocalPath(rawPath string) (string, os.FileInfo, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
-		return "", nil, errors.New("路径不能为空")
-	}
-	resolved := trimmed
-	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		p, err := decodeFileURIToPath(trimmed)
-		if err != nil {
-			return "", nil, err
-		}
-		resolved = p
-	}
-	abs, err := filepath.Abs(resolved)
-	if err != nil {
-		return "", nil, fmt.Errorf("解析本地路径失败: %w", err)
-	}
-	abs = filepath.Clean(abs)
-	info, err := os.Stat(abs)
-	if err != nil {
-		return "", nil, fmt.Errorf("目标路径不存在: %s", abs)
-	}
-	return abs, info, nil
+	return server.ValidateExternalURL(rawURL)
 }
 
 func decodeFileURIToPath(rawURI string) (string, error) {
-	u, err := url.Parse(rawURI)
-	if err != nil {
-		return "", fmt.Errorf("无效的 file:/// URI: %w", err)
-	}
-	if !strings.EqualFold(u.Scheme, "file") {
-		return "", errors.New("仅支持 file:/// 本地文件 URI")
-	}
-	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-		return "", errors.New("不支持远程主机 file URI")
-	}
-	decoded, err := url.PathUnescape(u.Path)
-	if err != nil {
-		return "", fmt.Errorf("无法解码 file:/// 路径: %w", err)
-	}
-	if runtime.GOOS == "windows" {
-		if len(decoded) >= 3 && decoded[0] == '/' && isASCIIAlphaByte(decoded[1]) && decoded[2] == ':' {
-			decoded = decoded[1:]
-		}
-		decoded = filepath.FromSlash(decoded)
-	}
-	if strings.TrimSpace(decoded) == "" {
-		return "", errors.New("file:/// 路径为空")
-	}
-	return filepath.Clean(decoded), nil
-}
-
-func isASCIIAlphaByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-func openExternalFallback(normalizedURL string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", normalizedURL)
-	case "darwin":
-		cmd = exec.Command("open", normalizedURL)
-	default:
-		cmd = exec.Command("xdg-open", normalizedURL)
-	}
-	hideCmdWindow(cmd)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("打开外部链接失败: %w", err)
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
-}
-
-func openPathFallback(abs string, isDir bool) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		if isDir {
-			cmd = exec.Command("explorer.exe", abs)
-		} else {
-			cmd = exec.Command("rundll32.exe", "shell32.dll,ShellExec_RunDLL", abs)
-		}
-	case "darwin":
-		cmd = exec.Command("open", abs)
-	default:
-		cmd = exec.Command("xdg-open", abs)
-	}
-	hideCmdWindow(cmd)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("打开本地路径失败: %w", err)
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
-}
-
-func showItemInFolderFallback(abs string, isDir bool) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		if isDir {
-			cmd = exec.Command("explorer.exe", abs)
-		} else {
-			cmd = exec.Command("explorer.exe", "/select,"+abs)
-		}
-	case "darwin":
-		cmd = exec.Command("open", "-R", abs)
-	default:
-		target := abs
-		if !isDir {
-			target = filepath.Dir(abs)
-		}
-		cmd = exec.Command("xdg-open", target)
-	}
-	hideCmdWindow(cmd)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("在文件管理器中显示失败: %w", err)
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	return server.DecodeFileURIToPath(rawURI)
 }

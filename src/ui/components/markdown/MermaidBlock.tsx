@@ -11,6 +11,7 @@ import {
   IconExpand,
   IconRefresh,
 } from '../Icons';
+import { copyTextSafe, useDocumentDarkMode } from '../../utils/dom';
 
 let mermaidModulePromise: Promise<Mermaid> | null = null;
 let mermaidRenderQueue: Promise<void> = Promise.resolve();
@@ -33,56 +34,6 @@ function enqueueMermaidTask<T>(task: (m: Mermaid) => Promise<T>): Promise<T> {
     () => undefined,
   );
   return run;
-}
-
-function readDocumentIsDark(): boolean {
-  if (typeof document === 'undefined') return false;
-  const el = document.documentElement;
-  return el.getAttribute('data-theme') === 'dark' || el.classList.contains('dark');
-}
-
-function useDocumentDarkMode(): boolean {
-  const [isDark, setIsDark] = useState<boolean>(() => readDocumentIsDark());
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const sync = () => setIsDark(readDocumentIsDark());
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'class'],
-    });
-    return () => observer.disconnect();
-  }, []);
-
-  return isDark;
-}
-
-function copyTextSafe(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard
-      .writeText(text)
-      .then(() => true)
-      .catch(() => fallbackCopy(text));
-  }
-  return Promise.resolve(fallbackCopy(text));
-}
-
-function fallbackCopy(text: string): boolean {
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 function downloadSvgFile(svgMarkup: string, filename = 'diagram.svg'): void {
@@ -213,6 +164,7 @@ const MermaidBlock: React.FC<MermaidBlockProps> = ({ code, isClosed = true }) =>
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         setFullscreen(false);
       }
     };

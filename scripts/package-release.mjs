@@ -83,6 +83,13 @@ function runNpmBuildUi() {
   }
 }
 
+function runBuildPiHost() {
+  execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-pi-host.mjs')], {
+    cwd: REPO_ROOT,
+    stdio: 'inherit',
+  });
+}
+
 function collectDirManifest(rootDir) {
   const map = new Map();
   if (!fs.existsSync(rootDir)) {
@@ -98,6 +105,9 @@ function collectDirManifest(rootDir) {
         walk(fullPath);
       } else if (entry.isFile()) {
         const rel = path.relative(rootDir, fullPath).split(path.sep).join('/');
+        if (rel === '.gitkeep') {
+          continue;
+        }
         map.set(rel, sha256File(fullPath));
       }
     }
@@ -526,6 +536,7 @@ function main() {
     runNpmBuildUi();
   }
   syncEmbeddedUi(distUiDir, embedDir);
+  runBuildPiHost();
 
   console.log('[2/4] Preparing Go toolchain environment & icon containers...');
   const goEnv = resolveGoBuildEnv();
@@ -533,6 +544,9 @@ function main() {
   const { width, height } = parsePngDimensions(iconPng, iconPngPath);
   const appIco = buildPngIco(iconPng, width, height);
   const appIcns = buildAppleIcns(iconPng);
+  const piHostDir = path.join(REPO_ROOT, 'dist', 'pi-host');
+  const piHostBundleBuf = fs.readFileSync(path.join(piHostDir, 'pi-host.bundle.mjs'));
+  const piHostPkgBuf = fs.readFileSync(path.join(piHostDir, 'package.json'));
   const licenseBuf = fs.readFileSync(licensePath);
   const readmeEnBuf = fs.readFileSync(readmeEnPath);
   const readmeZhBuf = fs.readFileSync(readmeZhPath);
@@ -562,6 +576,8 @@ function main() {
         writeZipArchive(archivePath, [
           { name: `${prefix}/captain-desktop.exe`, data: fs.readFileSync(binPath), mode: 0o755 },
           { name: `${prefix}/app.ico`, data: appIco, mode: 0o644 },
+          { name: `${prefix}/pi-host/pi-host.bundle.mjs`, data: piHostBundleBuf, mode: 0o644 },
+          { name: `${prefix}/pi-host/package.json`, data: piHostPkgBuf, mode: 0o644 },
           { name: `${prefix}/LICENSE`, data: licenseBuf, mode: 0o644 },
           { name: `${prefix}/README.md`, data: readmeEnBuf, mode: 0o644 },
           { name: `${prefix}/README.zh-CN.md`, data: readmeZhBuf, mode: 0o644 },
@@ -596,6 +612,19 @@ function main() {
           name: `${appRoot}/Contents/MacOS/captain-desktop`,
           data: fs.readFileSync(binPath),
           mode: 0o755,
+        },
+        { type: 'dir', name: `${appRoot}/Contents/MacOS/pi-host/`, mode: 0o755 },
+        {
+          type: 'file',
+          name: `${appRoot}/Contents/MacOS/pi-host/pi-host.bundle.mjs`,
+          data: piHostBundleBuf,
+          mode: 0o644,
+        },
+        {
+          type: 'file',
+          name: `${appRoot}/Contents/MacOS/pi-host/package.json`,
+          data: piHostPkgBuf,
+          mode: 0o644,
         },
         { type: 'file', name: `${appRoot}/Contents/Resources/AppIcon.icns`, data: appIcns, mode: 0o644 },
         { type: 'file', name: 'LICENSE', data: licenseBuf, mode: 0o644 },

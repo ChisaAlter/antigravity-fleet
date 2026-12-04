@@ -3,12 +3,10 @@ import {
   DEFAULT_COMPLEX_CREW_MODEL,
   DEFAULT_CREW_MODEL,
   DEFAULT_MAX_CREW,
-  DEFAULT_MODE,
   DEFAULT_THOUGHT_LEVEL,
   MAX_CONCURRENT_CREW_LIMIT,
   formatCustomModelId,
   isCustomModelId,
-  splitModelId,
   type AcpMode,
   type AcpThoughtLevel,
   type AntigravityModelFamily,
@@ -21,16 +19,16 @@ import {
   type CrewRole,
   type CustomModelConfig,
   type CustomModelProtocol,
-  type EffortTier,
   type RemoteSSHNodeConfig,
   type ReviewGateMode,
   type ThemePreference,
   type WorkflowPolicy,
 } from '../../../shared/protocol';
+import { toAcpThoughtLevel } from '../../utils/paths';
 
 export type SettingsSectionId = 'general' | 'fleet' | 'models' | 'workflow' | 'runtime' | 'remote';
 
-export interface SettingsSectionMeta {
+interface SettingsSectionMeta {
   id: SettingsSectionId;
   title: string;
   desc: string;
@@ -38,28 +36,39 @@ export interface SettingsSectionMeta {
   autoSave?: boolean;
 }
 
+export const SETTINGS_NAV_GROUPS: Array<{
+  id: 'general' | 'agents' | 'environment';
+  label: string;
+  sectionIds: SettingsSectionId[];
+}> = [
+  { id: 'general', label: '通用', sectionIds: ['general', 'models'] },
+  { id: 'agents', label: '智能体', sectionIds: ['fleet', 'workflow'] },
+  { id: 'environment', label: '环境', sectionIds: ['runtime', 'remote'] },
+];
+
 export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
   {
     id: 'general',
     title: '常规与外观',
-    desc: '界面主题与本机常用项目目录',
+    desc: '界面主题与常用项目目录',
     keywords:
       '常规 外观 主题 浅色 深色 跟随系统 theme light dark system 常用项目 目录 工作区 workspace project folder git',
     autoSave: true,
   },
   {
-    id: 'fleet',
-    title: '舰队与编排',
-    desc: '船长模型、派发策略、难度分档与角色覆写',
+    id: 'models',
+    title: '模型与编排',
+    desc: 'Orchestrator 双模型组合、官方目录与自定义模型',
     keywords:
-      '舰队 编排 船长 模型 思考强度 权限模式 auto accept-edits default plan 派发 异步 确认 自动唤醒 并行船员 并发 上下文 压缩 阈值 compact 难度分档 常规档 高难档 角色覆写 coder explorer reviewer architect 轻量省内存',
+      '模型 编排 orchestrator planner executor 规划者 执行者 思考强度 effort claude opus sonnet gemini neon hydrogen carbon argon 自定义 custom model pi 引擎 openai anthropic deepseek kimi glm openrouter base url api key 上下文 推理',
+    autoSave: true,
   },
   {
-    id: 'models',
-    title: '自定义模型',
-    desc: '内置 Pi 引擎与第三方 API 端点',
+    id: 'fleet',
+    title: '舰队与调度',
+    desc: '默认模型、派发策略、难度分档与角色覆写',
     keywords:
-      '自定义模型 custom model pi 引擎 openai anthropic deepseek kimi glm openrouter base url api key model id 上下文窗口 思考链 推理 连通测试',
+      '舰队 调度 船长 模型 思考强度 权限模式 auto accept-edits default plan 派发 异步 确认 自动唤醒 并行船员 并发 上下文 压缩 阈值 compact 难度分档 常规档 高难档 角色覆写 coder explorer reviewer architect 轻量省内存 worktree 工作树 存储根目录 磁盘 恢复默认',
     autoSave: true,
   },
   {
@@ -68,13 +77,15 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
     desc: 'Poteto 方法论门禁与审计轨迹',
     keywords:
       '工程 工作流 poteto pstack 架构 architect clarify blast-radius 影响面 deslop no-comments 决策审计 decisions.tsv 审查门禁 reviewGateMode off recommend strict',
+    autoSave: true,
   },
   {
     id: 'runtime',
-    title: '运行环境与远程节点',
-    desc: 'Antigravity CLI 诊断与 SSH 远端船员',
+    title: '运行环境与节点',
+    desc: 'Antigravity CLI 诊断与 SSH 远端节点',
     keywords:
-      '运行环境 runtime acp 诊断 cli 路径 antigravityBinPath 登录 退出登录 探测 probe 远程节点 remote ssh host port 私钥 identityFile remoteBin remoteWorkspace',
+      '运行环境 runtime acp 诊断 cli 路径 antigravityBinPath 登录 退出登录 探测 probe 沙箱 遥测 telemetry 隐私 条款 远程节点 remote ssh host port 私钥 identityFile remoteBin remoteWorkspace',
+    autoSave: true,
   },
   {
     id: 'remote',
@@ -194,7 +205,7 @@ export const REVIEW_GATE_OPTIONS: Array<{
   },
 ];
 
-export const DEFAULT_CUSTOM_CONTEXT_WINDOW = 128000;
+const DEFAULT_CUSTOM_CONTEXT_WINDOW = 128000;
 
 export interface CustomModelFormState {
   editingId: string | null;
@@ -213,7 +224,7 @@ export interface GroupedModelFamily {
   items: AntigravityModelFamily[];
 }
 
-export interface NumberValidationResult {
+interface NumberValidationResult {
   ok: boolean;
   value: number;
   error: string | null;
@@ -238,77 +249,70 @@ export function clampMaxCrew(n: number): number {
   return Math.max(1, Math.min(MAX_CONCURRENT_CREW_LIMIT, Math.round(n)));
 }
 
-export function validateMaxCrewInput(raw: string): NumberValidationResult {
+function validateIntRange(
+  raw: string,
+  min: number,
+  max: number,
+  fallback: number,
+  nonDigitError: string,
+  rangeError: string,
+  outOfRangeValue: (n: number) => number = (n) => (Number.isFinite(n) && n > max ? max : fallback),
+): NumberValidationResult {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
-    return {
-      ok: false,
-      value: DEFAULT_MAX_CREW,
-      error: `请输入 1 至 ${MAX_CONCURRENT_CREW_LIMIT} 之间的整数`,
-    };
+    return { ok: false, value: fallback, error: nonDigitError };
   }
   const n = Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(n) || n < 1 || n > MAX_CONCURRENT_CREW_LIMIT) {
-    return {
-      ok: false,
-      value: clampMaxCrew(n),
-      error: `并行船员数范围为 1 至 ${MAX_CONCURRENT_CREW_LIMIT}`,
-    };
+  if (!Number.isFinite(n) || n < min || n > max) {
+    return { ok: false, value: outOfRangeValue(n), error: rangeError };
   }
   return { ok: true, value: n, error: null };
+}
+
+export function validateMaxCrewInput(raw: string): NumberValidationResult {
+  return validateIntRange(
+    raw,
+    1,
+    MAX_CONCURRENT_CREW_LIMIT,
+    DEFAULT_MAX_CREW,
+    `请输入 1 至 ${MAX_CONCURRENT_CREW_LIMIT} 之间的整数`,
+    `并行船员数范围为 1 至 ${MAX_CONCURRENT_CREW_LIMIT}`,
+    clampMaxCrew,
+  );
 }
 
 export function validateAutoCompactInput(raw: string): NumberValidationResult {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return {
-      ok: false,
-      value: DEFAULT_COMPACT_AT,
-      error: '请输入不小于 20,000 的整数',
-    };
-  }
-  const n = Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(n) || n < 20_000 || n > 10_000_000) {
-    return {
-      ok: false,
-      value: Number.isFinite(n) && n > 10_000_000 ? 10_000_000 : DEFAULT_COMPACT_AT,
-      error: '上下文压缩阈值范围为 20,000 至 10,000,000 tokens',
-    };
-  }
-  return { ok: true, value: n, error: null };
+  return validateIntRange(
+    raw,
+    20_000,
+    10_000_000,
+    DEFAULT_COMPACT_AT,
+    '请输入不小于 20,000 的整数',
+    '上下文压缩阈值范围为 20,000 至 10,000,000 tokens',
+  );
 }
 
 export function validateSshPortInput(raw: string): NumberValidationResult {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return { ok: false, value: 22, error: '请输入 1 至 65535 之间的有效端口号' };
-  }
-  const n = Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(n) || n < 1 || n > 65535) {
-    return { ok: false, value: 22, error: 'SSH 端口范围为 1 至 65535' };
-  }
-  return { ok: true, value: n, error: null };
+  return validateIntRange(
+    raw,
+    1,
+    65535,
+    22,
+    '请输入 1 至 65535 之间的有效端口号',
+    'SSH 端口范围为 1 至 65535',
+    () => 22,
+  );
 }
 
 export function validateCustomContextWindowInput(raw: string): NumberValidationResult {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return {
-      ok: false,
-      value: DEFAULT_CUSTOM_CONTEXT_WINDOW,
-      error: '请输入 1,024 至 4,000,000 之间的整数',
-    };
-  }
-  const n = Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(n) || n < 1024 || n > 4_000_000) {
-    return {
-      ok: false,
-      value:
-        Number.isFinite(n) && n > 4_000_000 ? 4_000_000 : DEFAULT_CUSTOM_CONTEXT_WINDOW,
-      error: '上下文窗口范围为 1,024 至 4,000,000 tokens',
-    };
-  }
-  return { ok: true, value: n, error: null };
+  return validateIntRange(
+    raw,
+    1024,
+    4_000_000,
+    DEFAULT_CUSTOM_CONTEXT_WINDOW,
+    '请输入 1,024 至 4,000,000 之间的整数',
+    '上下文窗口范围为 1,024 至 4,000,000 tokens',
+  );
 }
 
 export function normalizeCustomModels(raw?: CustomModelConfig[] | null): CustomModelConfig[] {
@@ -377,23 +381,7 @@ export function formatContextTokensShort(tokens?: number): string {
 }
 
 export function normalizeThoughtLevel(level?: string | null): AcpThoughtLevel {
-  const clean = (level ?? '').trim().toLowerCase();
-  if (clean === 'low' || clean === 'medium' || clean === 'high' || clean === 'xhigh') {
-    return clean;
-  }
-  if (clean === 'max') return 'xhigh';
-  return DEFAULT_THOUGHT_LEVEL;
-}
-
-export function effortToThoughtLevel(effort: EffortTier): AcpThoughtLevel {
-  return effort === 'max' ? 'xhigh' : effort;
-}
-
-export function thoughtLevelToEffort(raw?: string | null): EffortTier | undefined {
-  const clean = (raw ?? '').trim().toLowerCase();
-  if (clean === 'low' || clean === 'medium' || clean === 'high') return clean;
-  if (clean === 'xhigh' || clean === 'max') return 'max';
-  return undefined;
+  return toAcpThoughtLevel(level) ?? DEFAULT_THOUGHT_LEVEL;
 }
 
 export function normalizeCrewProfile(raw?: CrewModelProfile | null): CrewModelProfile {
@@ -405,7 +393,7 @@ export function normalizeCrewProfile(raw?: CrewModelProfile | null): CrewModelPr
   return out;
 }
 
-export function normalizeTierProfile(raw?: CrewModelProfile | null): CrewModelProfile {
+function normalizeTierProfile(raw?: CrewModelProfile | null): CrewModelProfile {
   const cleaned = normalizeCrewProfile(raw);
   delete cleaned.mode;
   delete cleaned.executionTarget;
@@ -415,7 +403,7 @@ export function normalizeTierProfile(raw?: CrewModelProfile | null): CrewModelPr
   return cleaned;
 }
 
-export function normalizeDifficultyRouting(
+function normalizeDifficultyRouting(
   raw?: CrewDifficultyRouting | null,
 ): CrewDifficultyRouting {
   const standard = normalizeTierProfile(raw?.standard);
@@ -487,11 +475,12 @@ export function normalizeCrewDefaults(raw?: CrewDefaultsConfig | null): CrewDefa
       roleProfiles[role] = cleaned;
     }
   }
+  const cleanMode = def?.mode?.trim();
   return {
     defaultProfile: {
       model: def?.model?.trim() || DEFAULT_CREW_MODEL,
       thoughtLevel: normalizeThoughtLevel(def?.thoughtLevel),
-      mode: (def?.mode as AcpMode) || DEFAULT_MODE,
+      ...(cleanMode ? { mode: cleanMode as AcpMode } : {}),
       executionTarget: (def?.executionTarget as CrewExecutionTarget) || 'local',
     },
     difficultyRouting: normalizeDifficultyRouting(raw?.difficultyRouting),
@@ -563,43 +552,4 @@ export function normalizeWorkflowPolicy(
       gate === 'off' || gate === 'recommend' || gate === 'strict' ? gate : defaults.reviewGateMode,
     enableDecisionTrail: raw?.enableDecisionTrail ?? defaults.enableDecisionTrail,
   };
-}
-
-export function resolveEffortLabel(effort: EffortTier): string {
-  switch (effort) {
-    case 'low':
-      return '低';
-    case 'medium':
-      return '中';
-    case 'high':
-      return '高';
-    case 'max':
-      return '极高';
-  }
-}
-
-export function describeModelProfile(
-  modelId: string | undefined,
-  thoughtLevel: AcpThoughtLevel | undefined,
-  families: AntigravityModelFamily[],
-): string {
-  if (!modelId) return '跟随默认';
-  const split = splitModelId(modelId, families);
-  const customNoThinking = Boolean(split.family.isCustom && !split.family.supportsThinking);
-  if (customNoThinking) return split.family.displayName;
-  const eff = thoughtLevelToEffort(thoughtLevel) ?? split.effort;
-  return `${split.family.displayName} · ${resolveEffortLabel(eff)}`;
-}
-
-export function folderBaseName(p: string): string {
-  return p.split(/[\\/]/).filter(Boolean).pop() || p;
-}
-
-export function formatPickError(err: unknown): string {
-  const rec = err as { code?: string; message?: string } | null;
-  const msg = err instanceof Error ? err.message : rec?.message || String(err);
-  if (rec?.code === 'FORBIDDEN') {
-    return `所选目录无权访问（FORBIDDEN）：${msg}`;
-  }
-  return msg || '选择目录失败';
 }

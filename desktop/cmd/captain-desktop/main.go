@@ -22,7 +22,7 @@ import (
 	"agy-captain-desktop/internal/store"
 )
 
-const captainShutdownTimeout = 3500 * time.Millisecond
+const captainShutdownTimeout = 7 * time.Second
 
 type endpointInfo struct {
 	Port  int    `json:"port"`
@@ -53,6 +53,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化本地存储失败 (%s): %v", dataDir, err)
 	}
+	defer func() {
+		_ = st.Close()
+	}()
 
 	uiFS, err := EmbeddedUI()
 	if err != nil {
@@ -132,6 +135,7 @@ func main() {
 		lifecycle.Cleanup()
 		shutdownServer()
 		shutdownHost()
+		_ = st.Close()
 	})
 
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
@@ -153,6 +157,7 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		shutdownServer()
 		shutdownHost()
+		_ = st.Close()
 		log.Fatalf("运行桌面主循环失败: %v", err)
 	}
 }
@@ -221,6 +226,9 @@ func runHeadless(st *store.Store, uiFS fs.FS, port int, token, endpointFile stri
 	<-sigCh
 	shutdownServer()
 	shutdownHost()
+	if err := st.Close(); err != nil {
+		log.Printf("关闭本地存储失败: %v", err)
+	}
 }
 
 func writeEndpointOutputs(srv *server.Server, endpointFile string, printStdout bool) {
