@@ -84,7 +84,7 @@ npm run build:desktop
 
 ## Local Windows Installation
 
-Build and install `captain-desktop.exe` to `%LOCALAPPDATA%\Programs\Whitehole` with Desktop and Start Menu shortcuts (`白洞.lnk`):
+Build and install `captain-desktop.exe` to `%LOCALAPPDATA%\Programs\Whitehole` with Desktop and Start Menu shortcuts (`Whitehole.lnk`):
 
 ```powershell
 npm run install:local

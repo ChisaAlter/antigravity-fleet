@@ -248,6 +248,19 @@ type ConfigOption struct {
 	Options      []ConfigSelectOption `json:"options,omitempty"`
 }
 
+// SessionAvailableModel describes one model variant advertised inside SessionNewResult.Models.
+type SessionAvailableModel struct {
+	ModelID     string `json:"modelId"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// SessionModelsState describes the top-level `models` payload returned by session/new.
+type SessionModelsState struct {
+	CurrentModelID  string                  `json:"currentModelId,omitempty"`
+	AvailableModels []SessionAvailableModel `json:"availableModels,omitempty"`
+}
+
 // SessionNewResult is returned by session/new and session/resume (or session/load).
 type SessionNewResult struct {
 	SessionID     string          `json:"sessionId"`

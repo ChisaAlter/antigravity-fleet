@@ -3,6 +3,9 @@ import { createPortal } from 'react-dom';
 import { bridge } from '../bridge';
 import { IconClose, IconCopy, IconExpand, IconFolder, IconPlus } from './Icons';
 import { emitCaptainToast } from './Toast';
+import { OverflowFadeText } from './chrome/AnchoredPortalMenu';
+import { registerEscapeHandler } from './chrome/overlayEscapeStack';
+import { copyTextSafe } from '../utils/dom';
 
 export interface ImageLightboxProps {
   src: string;
@@ -46,30 +49,6 @@ function extractLocalPath(src: string, explicitLocalPath?: string, alt?: string)
   return null;
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // fallback below
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   src,
   alt,
@@ -86,6 +65,28 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   const dragOriginRef = useRef<{ x: number; y: number; startX: number; startY: number } | null>(
     null,
   );
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const prevFocusedRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    prevFocusedRef.current = document.activeElement as HTMLElement | null;
+    const raf = window.requestAnimationFrame(() => {
+      overlayRef.current?.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      const prev = prevFocusedRef.current;
+      prevFocusedRef.current = null;
+      if (prev && prev.isConnected) {
+        try {
+          prev.focus();
+        } catch {
+          // ignore focus restoration errors
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setFitMode(true);
@@ -129,13 +130,12 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   }, []);
 
   useEffect(() => {
+    const unregisterEscape = registerEscapeHandler(() => {
+      onClose();
+      return true;
+    }, 40);
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        onClose();
-      } else if (e.key === '+' || e.key === '=') {
+      if (e.key === '+' || e.key === '=') {
         e.preventDefault();
         zoomIn();
       } else if (e.key === '-' || e.key === '_') {
@@ -150,7 +150,10 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
+    return () => {
+      unregisterEscape();
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
   }, [onClose, zoomIn, zoomOut, resetOneToOne, resetFit]);
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -223,6 +226,9 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
 
   return createPortal(
     <div
+      ref={overlayRef}
+      tabIndex={-1}
+      data-overlay-layer="lightbox"
       className="lightbox-overlay"
       role="dialog"
       aria-modal="true"
@@ -231,9 +237,9 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
     >
       <div className="lightbox-toolbar" onClick={(e) => e.stopPropagation()}>
         <div className="lightbox-meta">
-          <span className="lightbox-title mask-fade-r" title={resolvedLocalPath || alt || src}>
+          <OverflowFadeText className="lightbox-title" title={resolvedLocalPath || alt || src}>
             {displayTitle}
-          </span>
+          </OverflowFadeText>
           {naturalSize && (
             <span className="lightbox-dim">
               {naturalSize.w} × {naturalSize.h}

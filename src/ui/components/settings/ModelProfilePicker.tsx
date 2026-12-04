@@ -10,11 +10,8 @@ import {
   type AntigravityModelFamily,
   type EffortTier,
 } from '../../../shared/protocol';
-import {
-  effortToThoughtLevel,
-  thoughtLevelToEffort,
-  type GroupedModelFamily,
-} from './settingsHelpers';
+import { toAcpThoughtLevel, toEffortTier } from '../../utils/paths';
+import { type GroupedModelFamily } from './settingsHelpers';
 
 export interface ModelProfilePickerProps {
   label?: string;
@@ -55,7 +52,7 @@ export const ModelProfilePicker: React.FC<ModelProfilePickerProps> = React.memo(
     const isCustom = Boolean(split && (split.family.isCustom || isCustomModelId(split.family.id)));
     const customNoThinking = Boolean(isCustom && !split?.family.supportsThinking);
     const supportedEfforts = split ? getSupportedEfforts(split.family) : [];
-    const profEffort = thoughtLevelToEffort(thoughtLevel);
+    const profEffort = toEffortTier(thoughtLevel);
     const effectiveEffort: EffortTier = split
       ? isCustom
         ? (profEffort ?? split.effort ?? 'high')
@@ -72,7 +69,7 @@ export const ModelProfilePicker: React.FC<ModelProfilePickerProps> = React.memo(
       const nextId = resolveModelId(famId, fallbackEffort, families);
       if (pickedFam?.isCustom || isCustomModelId(nextId)) {
         const nextThought = pickedFam?.supportsThinking
-          ? effortToThoughtLevel(fallbackEffort)
+          ? toAcpThoughtLevel(fallbackEffort)
           : undefined;
         onChange({ model: nextId, thoughtLevel: nextThought });
         return;
@@ -80,7 +77,7 @@ export const ModelProfilePicker: React.FC<ModelProfilePickerProps> = React.memo(
       const resolved = splitModelId(nextId, families);
       onChange({
         model: nextId,
-        thoughtLevel: effortToThoughtLevel(resolved.effort),
+        thoughtLevel: toAcpThoughtLevel(resolved.effort),
       });
     };
 
@@ -98,14 +95,14 @@ export const ModelProfilePicker: React.FC<ModelProfilePickerProps> = React.memo(
         const nextId = resolveModelId(split.family.id, val, families);
         onChange({
           model: nextId,
-          thoughtLevel: customNoThinking ? undefined : effortToThoughtLevel(val),
+          thoughtLevel: customNoThinking ? undefined : toAcpThoughtLevel(val),
         });
       } else {
-        onChange({ thoughtLevel: effortToThoughtLevel(val) });
+        onChange({ thoughtLevel: toAcpThoughtLevel(val) });
       }
     };
 
-    const selectStyle = compact ? { height: 30, padding: '0 8px', fontSize: 12 } : undefined;
+    const selectClassName = compact ? 'field-select is-compact' : 'field-select';
     const effortValue = customNoThinking
       ? effectiveEffort
       : hasModel
@@ -120,8 +117,7 @@ export const ModelProfilePicker: React.FC<ModelProfilePickerProps> = React.memo(
 
     const familySelect = (
       <select
-        className="field-select"
-        style={selectStyle}
+        className={selectClassName}
         value={split ? split.family.id : ''}
         onChange={(e) => handleFamilyChange(e.target.value)}
       >
@@ -140,8 +136,7 @@ export const ModelProfilePicker: React.FC<ModelProfilePickerProps> = React.memo(
 
     const effortSelect = (
       <select
-        className={`field-select ${layout === 'row' ? 'model-effort-select' : ''}`}
-        style={selectStyle}
+        className={`${selectClassName} ${layout === 'row' ? 'model-effort-select' : ''}`}
         value={effortValue}
         disabled={effortDisabled}
         title={effortTitle}
@@ -167,11 +162,11 @@ export const ModelProfilePicker: React.FC<ModelProfilePickerProps> = React.memo(
     if (layout === 'grid') {
       return (
         <>
-          <label className="form-label" style={{ gap: 3, fontSize: 11 }}>
+          <label className="form-label capy-compact-field-label">
             <span>{familyLabel}</span>
             {familySelect}
           </label>
-          <label className="form-label" style={{ gap: 3, fontSize: 11 }}>
+          <label className="form-label capy-compact-field-label">
             <span>{thoughtLabel}</span>
             {effortSelect}
           </label>

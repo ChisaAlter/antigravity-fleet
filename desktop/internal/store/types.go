@@ -520,12 +520,31 @@ type CaptainMeta struct {
 	UpdatedAt            string              `json:"updatedAt"`
 }
 
+// QueueAttachment stores attachment metadata carried inside PendingQueueItem so edited
+// or promoted queued prompts preserve their file/image attachments intact.
+type QueueAttachment struct {
+	ID       string `json:"id,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Path     string `json:"path,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Data     string `json:"data,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+}
+
 // PendingQueueItem represents a queued or steered prompt awaiting delivery on a Jam.
 type PendingQueueItem struct {
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	Delivery  string `json:"delivery"`
-	CreatedAt string `json:"createdAt"`
+	ID                  string            `json:"id"`
+	Text                string            `json:"text"`
+	Delivery            string            `json:"delivery"`
+	SkipEmitUserMessage bool              `json:"skipEmitUserMessage,omitempty"`
+	Attachments         []QueueAttachment `json:"attachments,omitempty"`
+	Model               string            `json:"model,omitempty"`
+	AcpThoughtLevel     string            `json:"acpThoughtLevel,omitempty"`
+	AcpMode             string            `json:"acpMode,omitempty"`
+	DispatchState       string            `json:"dispatchState,omitempty"`
+	CreatedAt           string            `json:"createdAt"`
 }
 
 // Jam represents either a persistent Captain conversation or an asynchronously dispatched Crew thread.
@@ -539,6 +558,7 @@ type Jam struct {
 	AcpSessionID           string                 `json:"acpSessionId,omitempty"`
 	WorkspacePath          string                 `json:"workspacePath"`
 	AdditionalDirs         []string               `json:"additionalDirs"`
+	ExplicitAdditionalDirs bool                   `json:"explicitAdditionalDirs,omitempty"`
 	WorktreeID             string                 `json:"worktreeId,omitempty"`
 	Model                  string                 `json:"model"`
 	AcpThoughtLevel        string                 `json:"acpThoughtLevel,omitempty"`
@@ -559,6 +579,9 @@ type Jam struct {
 	Unread                 bool                   `json:"unread"`
 	PersonActive           bool                   `json:"personActive,omitempty"`
 	PendingQueue           []PendingQueueItem     `json:"pendingQueue,omitempty"`
+	InFlightQueueItem      *PendingQueueItem      `json:"inFlightQueueItem,omitempty"`
+	ConfigVersion          uint64                 `json:"configVersion,omitempty"`
+	WorkspaceVersion       uint64                 `json:"workspaceVersion,omitempty"`
 	TaskID                 string                 `json:"taskId,omitempty"`
 	Usage                  *TokenUsage            `json:"usage,omitempty"`
 	ContextLedger          *ContextLedger         `json:"contextLedger,omitempty"`
@@ -646,10 +669,11 @@ type DispatchConfirmPayload struct {
 
 // AskAnswer stores the user's decision on a PendingAsk.
 type AskAnswer struct {
-	OptionID string `json:"optionId,omitempty"`
-	Decision string `json:"decision,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Note     string `json:"note,omitempty"`
+	OptionID      string `json:"optionId,omitempty"`
+	Decision      string `json:"decision,omitempty"`
+	Text          string `json:"text,omitempty"`
+	Note          string `json:"note,omitempty"`
+	RememberScope string `json:"rememberScope,omitempty"`
 }
 
 // PendingAsk represents an interactive permission, dispatch confirmation, or clarification request.
@@ -661,10 +685,11 @@ type PendingAsk struct {
 	Status          string                  `json:"status"`
 	Title           string                  `json:"title"`
 	Description     string                  `json:"description,omitempty"`
-	ToolCallID      string                  `json:"toolCallId,omitempty"`
-	ToolName        string                  `json:"toolName,omitempty"`
-	Command         string                  `json:"command,omitempty"`
-	Locations       []AskLocation           `json:"locations"`
+	ToolCallID        string                  `json:"toolCallId,omitempty"`
+	ToolName          string                  `json:"toolName,omitempty"`
+	Command           string                  `json:"command,omitempty"`
+	AllowSessionGrant *bool                   `json:"allowSessionGrant,omitempty"`
+	Locations         []AskLocation           `json:"locations"`
 	DiffPreview     *AskDiffPreview         `json:"diffPreview,omitempty"`
 	Options         []AskOption             `json:"options"`
 	DispatchPayload *DispatchConfirmPayload `json:"dispatchPayload,omitempty"`
@@ -749,22 +774,27 @@ type EventRecord struct {
 
 // WorktreeRecord tracks an isolated Git worktree attached to a Jam.
 type WorktreeRecord struct {
-	ID              string `json:"id"`
-	JamID           string `json:"jamId"`
-	CaptainID       string `json:"captainId,omitempty"`
-	RepoRoot        string `json:"repoRoot"`
-	WtPath          string `json:"wtPath"`
-	Branch          string `json:"branch"`
-	BaseBranch      string `json:"baseBranch,omitempty"`
-	BaseCommit      string `json:"baseCommit,omitempty"`
-	PID             int    `json:"pid,omitempty"`
-	Status          string `json:"status"`
-	ReviewStatus    string `json:"reviewStatus,omitempty"`
-	ReviewCrewID    string `json:"reviewCrewId,omitempty"`
-	ReviewSummary   string `json:"reviewSummary,omitempty"`
-	ReviewUpdatedAt string `json:"reviewUpdatedAt,omitempty"`
-	CreatedAt       string `json:"createdAt"`
-	CleanedAt       string `json:"cleanedAt,omitempty"`
+	ID                string `json:"id"`
+	JamID             string `json:"jamId"`
+	CaptainID         string `json:"captainId,omitempty"`
+	RepoRoot          string `json:"repoRoot"`
+	WtPath            string `json:"wtPath"`
+	Branch            string `json:"branch"`
+	BaseBranch        string `json:"baseBranch,omitempty"`
+	BaseCommit        string `json:"baseCommit,omitempty"`
+	PID               int    `json:"pid,omitempty"`
+	Status            string `json:"status"`
+	PendingOp         string `json:"pendingOp,omitempty"`
+	PendingStrategy   string `json:"pendingStrategy,omitempty"`
+	PendingBaseHead   string `json:"pendingBaseHead,omitempty"`
+	PendingBranchHead string `json:"pendingBranchHead,omitempty"`
+	PendingCommitSHA  string `json:"pendingCommitSha,omitempty"`
+	ReviewStatus      string `json:"reviewStatus,omitempty"`
+	ReviewCrewID      string `json:"reviewCrewId,omitempty"`
+	ReviewSummary     string `json:"reviewSummary,omitempty"`
+	ReviewUpdatedAt   string `json:"reviewUpdatedAt,omitempty"`
+	CreatedAt         string `json:"createdAt"`
+	CleanedAt         string `json:"cleanedAt,omitempty"`
 }
 
 // WorktreeDiffFile describes per-file changes within a WorktreeDiff.
@@ -813,6 +843,13 @@ type SidebarViewPrefs struct {
 	ArchivedOpen        bool     `json:"archivedOpen"`
 }
 
+// OrchestratorConfig stores planner and executor model choices synced with
+// Antigravity CLI settings.json ("orchestrator").
+type OrchestratorConfig struct {
+	Planner  string `json:"planner"`
+	Executor string `json:"executor"`
+}
+
 // AppSettings stores streamlined v3 desktop preferences.
 type AppSettings struct {
 	ThemePreference     string               `json:"themePreference"`
@@ -824,9 +861,11 @@ type AppSettings struct {
 	MaxConcurrentCrew   int                  `json:"maxConcurrentCrew"`
 	AutoCompactAt       int                  `json:"autoCompactAt"`
 	KnownProjects       []WorkspaceOption    `json:"knownProjects"`
+	WorktreeBaseDir     string               `json:"worktreeBaseDir,omitempty"`
 	AntigravityBinPath  string               `json:"antigravityBinPath,omitempty"`
 	AcpSandbox          bool                 `json:"acpSandbox,omitempty"`
 	AcpDisableTelemetry bool                 `json:"acpDisableTelemetry,omitempty"`
+	OrchestratorConfig  *OrchestratorConfig  `json:"orchestratorConfig,omitempty"`
 	CrewDefaults        *CrewDefaultsConfig  `json:"crewDefaults,omitempty"`
 	RemoteSSH           *RemoteSSHNodeConfig `json:"remoteSsh,omitempty"`
 	WorkflowPolicy      *WorkflowPolicy      `json:"workflowPolicy,omitempty"`

@@ -225,7 +225,7 @@ async fn test_go_rust_multiprocess_e2e() {
         "dist/ui/index.html must exist before building captain-desktop; run npm run build:ui first"
     );
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::Builder::new().prefix("whitehole-e2e-").tempdir().unwrap();
     let bin_ext = if cfg!(windows) { ".exe" } else { "" };
     let relay_bin = tmp.path().join(format!("relay-server{bin_ext}"));
     let desktop_bin = tmp.path().join(format!("captain-desktop{bin_ext}"));

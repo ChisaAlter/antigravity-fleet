@@ -14,11 +14,40 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	drivesDirName       = "drives"
 	maxSkillFileReadLen = 256 * 1024
+	pstackCacheTTL      = 30 * time.Second
+)
+
+type pstackCacheEntry struct {
+	detected  bool
+	version   string
+	skillsDir string
+	checkedAt time.Time
+}
+
+type readonlySkillsCacheKey struct {
+	home            string
+	pstackSkillsDir string
+	detected        bool
+	version         string
+}
+
+type readonlySkillsCacheEntry struct {
+	items       []SkillCatalogItem
+	pstackCount int
+	checkedAt   time.Time
+}
+
+var (
+	pstackCacheMu         sync.RWMutex
+	pstackCache           = make(map[string]pstackCacheEntry)
+	readonlySkillsCacheMu sync.RWMutex
+	readonlySkillsCache   = make(map[readonlySkillsCacheKey]readonlySkillsCacheEntry)
 )
 
 var (
@@ -565,13 +594,41 @@ func (s *Store) ScanSkillsCatalog(captainID string) ([]SkillCatalogItem, error) 
 }
 
 // DetectPstackPlugin performs a strictly read-only check for the installed pstack plugin
-// under ~/.gemini/config/plugins/pstack/.antigravity-plugin/plugin.json and skills/.
+// under ~/.gemini/config/plugins/pstack/.antigravity-plugin/plugin.json and skills/,
+// caching results per home directory for 30s to avoid repeated EvalSymlinks calls.
 func DetectPstackPlugin() (detected bool, version string, skillsDir string) {
 	home, err := userHomeDirFn()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return false, "", ""
 	}
+	homeKey := filepath.Clean(home)
+	now := time.Now()
 
+	pstackCacheMu.RLock()
+	if entry, ok := pstackCache[homeKey]; ok && now.Sub(entry.checkedAt) < pstackCacheTTL {
+		pstackCacheMu.RUnlock()
+		return entry.detected, entry.version, entry.skillsDir
+	}
+	pstackCacheMu.RUnlock()
+
+	detected, version, skillsDir = detectPstackPluginUncached(home)
+
+	pstackCacheMu.Lock()
+	if len(pstackCache) >= 16 {
+		clear(pstackCache)
+	}
+	pstackCache[homeKey] = pstackCacheEntry{
+		detected:  detected,
+		version:   version,
+		skillsDir: skillsDir,
+		checkedAt: time.Now(),
+	}
+	pstackCacheMu.Unlock()
+
+	return detected, version, skillsDir
+}
+
+func detectPstackPluginUncached(home string) (detected bool, version string, skillsDir string) {
 	pstackRoot := filepath.Join(home, ".gemini", "config", "plugins", "pstack")
 	rootStat, err := os.Stat(pstackRoot)
 	if err != nil || !rootStat.IsDir() {
@@ -652,29 +709,20 @@ func (s *Store) ScanAllSkillsCatalog(captainID string) ([]SkillCatalogItem, Psta
 		addUnique(driveItems)
 	}
 
-	// 2. Local pstack plugin skills (read-only).
+	// 2 & 3. Local pstack + global & builtin readonly skills (30s TTL cached per home/pstack identity).
 	detected, version, pstackSkillsDir := DetectPstackPlugin()
 	pstackStatus := PstackStatus{
 		Detected:  detected,
 		Version:   version,
 		SkillsDir: pstackSkillsDir,
 	}
-	if detected && pstackSkillsDir != "" {
-		pstackItems := scanSkillsDirectory(pstackSkillsDir, SkillSourcePstack, true, false)
-		pstackStatus.SkillCount = len(pstackItems)
-		addUnique(pstackItems)
-	}
-
-	// 3. Global config & builtin skills (read-only, internal components filtered).
+	homeKey := ""
 	if home, err := userHomeDirFn(); err == nil && strings.TrimSpace(home) != "" {
-		globalDirs := []string{
-			filepath.Join(home, ".gemini", "config", "skills"),
-			filepath.Join(home, ".gemini", "antigravity", "builtin", "skills"),
-		}
-		for _, gd := range globalDirs {
-			addUnique(scanSkillsDirectory(gd, SkillSourceGlobal, true, true))
-		}
+		homeKey = filepath.Clean(home)
 	}
+	readonlyItems, pstackCount := scanReadonlySkillsCached(homeKey, pstackSkillsDir, detected, version)
+	pstackStatus.SkillCount = pstackCount
+	addUnique(readonlyItems)
 
 	sort.SliceStable(items, func(i, j int) bool {
 		li := strings.ToLower(items[i].Name)
@@ -689,6 +737,71 @@ func (s *Store) ScanAllSkillsCatalog(captainID string) ([]SkillCatalogItem, Psta
 	})
 
 	return items, pstackStatus, nil
+}
+
+func scanReadonlySkillsCached(home, pstackSkillsDir string, detected bool, version string) ([]SkillCatalogItem, int) {
+	key := readonlySkillsCacheKey{
+		home:            home,
+		pstackSkillsDir: pstackSkillsDir,
+		detected:        detected,
+		version:         version,
+	}
+	now := time.Now()
+
+	readonlySkillsCacheMu.RLock()
+	if entry, ok := readonlySkillsCache[key]; ok && now.Sub(entry.checkedAt) < pstackCacheTTL {
+		cp := make([]SkillCatalogItem, len(entry.items))
+		copy(cp, entry.items)
+		pstackCount := entry.pstackCount
+		readonlySkillsCacheMu.RUnlock()
+		return cp, pstackCount
+	}
+	readonlySkillsCacheMu.RUnlock()
+
+	var merged []SkillCatalogItem
+	seen := make(map[string]bool)
+	appendUnique := func(batch []SkillCatalogItem) {
+		for _, item := range batch {
+			k := strings.ToLower(strings.TrimSpace(item.Name))
+			if k == "" || seen[k] {
+				continue
+			}
+			seen[k] = true
+			merged = append(merged, item)
+		}
+	}
+
+	pstackCount := 0
+	if detected && pstackSkillsDir != "" {
+		pstackItems := scanSkillsDirectory(pstackSkillsDir, SkillSourcePstack, true, false)
+		pstackCount = len(pstackItems)
+		appendUnique(pstackItems)
+	}
+	if home != "" {
+		globalDirs := []string{
+			filepath.Join(home, ".gemini", "config", "skills"),
+			filepath.Join(home, ".gemini", "antigravity", "builtin", "skills"),
+		}
+		for _, gd := range globalDirs {
+			appendUnique(scanSkillsDirectory(gd, SkillSourceGlobal, true, true))
+		}
+	}
+
+	stored := make([]SkillCatalogItem, len(merged))
+	copy(stored, merged)
+
+	readonlySkillsCacheMu.Lock()
+	if len(readonlySkillsCache) >= 16 {
+		clear(readonlySkillsCache)
+	}
+	readonlySkillsCache[key] = readonlySkillsCacheEntry{
+		items:       stored,
+		pstackCount: pstackCount,
+		checkedAt:   time.Now(),
+	}
+	readonlySkillsCacheMu.Unlock()
+
+	return merged, pstackCount
 }
 
 // ReadSkillContent safely reads the raw SKILL.md content of a skill from one of the
@@ -1238,6 +1351,71 @@ func IsRestrictedSystemDir(dir string) bool {
 		}
 	}
 
+	return false
+}
+
+// ValidateWorkspaceDir ensures a user-bound project workspace directory is not a restricted OS folder,
+// the bare user home root, Windows AppData (Roaming), or any hidden dot-directory (such as .agents, .claude, .git).
+func ValidateWorkspaceDir(dir string) error {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return errors.New("工作区路径不能为空")
+	}
+	if IsRestrictedSystemDir(trimmed) {
+		return fmt.Errorf("禁止将受限系统目录作为工作区: %s", trimmed)
+	}
+
+	cleaned := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = filepath.Clean(abs)
+	}
+
+	if home, err := userHomeDirFn(); err == nil && strings.TrimSpace(home) != "" {
+		absHome := filepath.Clean(strings.TrimSpace(home))
+		if a, aErr := filepath.Abs(absHome); aErr == nil {
+			absHome = filepath.Clean(a)
+		}
+		if samePathFold(cleaned, absHome) {
+			return fmt.Errorf("禁止直接将用户主目录作为工作区，请选择具体的项目子目录: %s", cleaned)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			if absAppData, err := filepath.Abs(appData); err == nil && isWithinDir(absAppData, cleaned) {
+				return fmt.Errorf("禁止将系统应用配置目录作为工作区: %s", cleaned)
+			}
+		}
+	}
+
+	if hasDotPathSegment(cleaned) {
+		return fmt.Errorf("禁止将隐藏或工具配置目录作为工作区: %s", cleaned)
+	}
+	return nil
+}
+
+func samePathFold(a, b string) bool {
+	na := strings.TrimRight(strings.ReplaceAll(filepath.Clean(a), `\`, "/"), "/")
+	nb := strings.TrimRight(strings.ReplaceAll(filepath.Clean(b), `\`, "/"), "/")
+	return strings.EqualFold(na, nb)
+}
+
+func hasDotPathSegment(cleaned string) bool {
+	slash := strings.ReplaceAll(filepath.Clean(cleaned), `\`, "/")
+	if vol := filepath.VolumeName(cleaned); vol != "" {
+		volSlash := strings.ReplaceAll(vol, `\`, "/")
+		if strings.HasPrefix(strings.ToLower(slash), strings.ToLower(volSlash)) {
+			slash = slash[len(volSlash):]
+		}
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
 	return false
 }
 

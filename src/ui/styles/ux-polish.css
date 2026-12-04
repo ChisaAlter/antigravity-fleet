@@ -6,7 +6,7 @@
 @keyframes toastSlideIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.98);
+    transform: translate3d(0, 8px, 0) scale(0.98);
   }
   to {
     opacity: 1;
@@ -38,85 +38,52 @@
    1. Global Toast Viewport & Cards
    ========================================================================== */
 
-.toast-viewport {
+.toast-viewport-bottom {
   position: fixed;
-  right: 16px;
+  left: 50%;
+  transform: translateX(-50%);
   bottom: 16px;
-  z-index: 280;
+  top: auto;
+  right: auto;
+  z-index: var(--z-toast);
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
+  align-items: center;
   gap: 8px;
-  width: min(390px, calc(100vw - 24px));
+  width: min(380px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
   pointer-events: none;
+  outline: none;
 }
 
 .toast-card {
   pointer-events: auto;
+  isolation: isolate;
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 11px;
-  border: 1px solid var(--border-secondary);
-  border-left-width: 3px;
-  background: color-mix(in srgb, var(--card-bg) 90%, transparent);
-  backdrop-filter: blur(14px) saturate(1.2);
-  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  min-width: 200px;
+  max-width: min(380px, calc(100vw - 32px));
+  min-height: 36px;
+  padding: 8px 10px 8px 12px;
+  border-radius: var(--radius-overlay);
+  border: 0.5px solid var(--border-2);
+  background: var(--popover);
   box-shadow: var(--sh-popover);
-  color: var(--fg-primary);
-  animation: toastSlideIn 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  color: var(--fg);
+  animation: toastSlideIn 160ms var(--ease-out-quint);
   transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.toast-card.has-title {
+  align-items: flex-start;
+  width: min(360px, calc(100vw - 32px));
+  padding: 10px 10px 10px 12px;
 }
 
 .toast-card:hover {
   box-shadow: var(--sh-modal);
-}
-
-.toast-card.is-success {
-  border-left-color: var(--success);
-}
-
-.toast-card.is-info {
-  border-left-color: var(--primary);
-}
-
-.toast-card.is-warning {
-  border-left-color: var(--warning);
-}
-
-.toast-card.is-error {
-  border-left-color: var(--danger);
-}
-
-.toast-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-
-.toast-icon.is-success {
-  background: var(--success-soft);
-  color: var(--success);
-}
-
-.toast-icon.is-info {
-  background: var(--primary-soft);
-  color: var(--primary);
-}
-
-.toast-icon.is-warning {
-  background: var(--warning-soft);
-  color: var(--warning);
-}
-
-.toast-icon.is-error {
-  background: var(--danger-soft);
-  color: var(--danger);
 }
 
 .toast-body {
@@ -124,32 +91,46 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 2px;
 }
 
 .toast-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--fg-primary);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
   line-height: 1.35;
 }
 
 .toast-message {
-  font-size: 12.5px;
-  color: var(--fg-secondary);
-  line-height: 1.45;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+  line-height: 1.4;
   word-break: break-word;
 }
 
+.toast-card.has-title .toast-message {
+  font-weight: 450;
+  color: var(--muted-foreground-1);
+}
+
 .toast-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
   flex-shrink: 0;
-  margin-top: -1px;
-  margin-right: -2px;
-  opacity: 0.68;
+  margin-left: 2px;
+  color: var(--fg-tertiary);
+  transition: background 110ms ease, color 110ms ease;
 }
 
 .toast-close-btn:hover {
-  opacity: 1;
+  background: var(--bg-hover);
+  color: var(--fg-primary);
 }
 
 /* ==========================================================================
@@ -159,12 +140,11 @@
 .lightbox-overlay {
   position: fixed;
   inset: 0;
-  z-index: 240;
+  z-index: var(--z-lightbox);
+  isolation: isolate;
   display: flex;
   flex-direction: column;
-  background: rgba(10, 12, 18, 0.84);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(10, 12, 18, 0.9);
   animation: lightboxFadeIn 130ms ease-out;
 }
 
@@ -313,36 +293,36 @@
 .inbox-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   margin-left: 10px;
   padding: 2px;
-  border-radius: 8px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-secondary);
+  border-radius: var(--radius);
+  background: var(--secondary);
+  border: 0.5px solid var(--border-1);
 }
 
 .inbox-tab-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
+  height: 22px;
   padding: 0 9px;
-  border-radius: 6px;
+  border-radius: 4px;
   font-size: 12px;
   font-weight: 500;
-  color: var(--fg-secondary);
+  color: var(--segmented-foreground);
   transition: background 100ms ease, color 100ms ease;
 }
 
 .inbox-tab-btn:hover {
-  color: var(--fg-primary);
+  color: var(--fg);
 }
 
 .inbox-tab-btn.active {
-  background: var(--card-bg);
-  color: var(--fg-primary);
-  font-weight: 600;
-  box-shadow: var(--sh-subtle);
+  background: var(--card);
+  color: var(--fg);
+  font-weight: 560;
+  box-shadow: var(--sh-plate);
 }
 
 .inbox-kbd-hints {
@@ -350,18 +330,21 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  font-size: 11px;
-  color: var(--fg-tertiary);
+  font-size: 12px;
+  color: var(--muted-foreground-2);
 }
 
 .inbox-kbd-hints kbd {
-  font-family: var(--font-code);
-  font-size: 10.5px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-secondary);
-  color: var(--fg-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 450;
+  height: 16px;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-kbd);
+  border: none;
+  background: var(--secondary);
+  color: var(--muted-foreground-1);
 }
 
 .inbox-batch-bar {
@@ -370,10 +353,10 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 10px 13px;
-  border-radius: 10px;
-  border: 1px solid var(--primary-border-subtle);
-  background: var(--primary-soft);
+  padding: 10px 14px;
+  border-radius: var(--radius-card);
+  border: 0.5px solid var(--border-1);
+  background: var(--panel);
 }
 
 .inbox-batch-info {
@@ -381,7 +364,7 @@
   align-items: center;
   gap: 7px;
   font-size: 12.5px;
-  color: var(--fg-primary);
+  color: var(--fg);
 }
 
 .inbox-batch-actions {
@@ -397,18 +380,14 @@
   gap: 4px;
 }
 
-.capy-inbox-card {
-  transition: border-color 120ms ease, box-shadow 120ms ease, background 120ms ease;
-}
-
 .capy-inbox-card.is-focused {
   border-color: var(--primary);
-  box-shadow: 0 0 0 2px var(--primary-soft), var(--sh-card);
+  box-shadow: 0 0 0 1px var(--primary), var(--sh-card);
 }
 
 .capy-inbox-card.is-history {
-  opacity: 0.92;
-  background: var(--bg-secondary);
+  opacity: 0.88;
+  background: var(--panel);
 }
 
 .inbox-risk-badge {
@@ -421,10 +400,10 @@
   font-size: 13px;
   line-height: 1.55;
   color: var(--fg-secondary);
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-secondary);
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--panel);
+  border: 0.5px solid var(--border-1);
 }
 
 .inbox-ask-markdown > :first-child {
@@ -435,93 +414,57 @@
   margin-bottom: 0;
 }
 
+.inbox-ask-markdown .md-body {
+  padding: 0;
+  display: block;
+}
+
+.inbox-history-note {
+  font-size: 12px;
+  color: var(--muted-foreground-2);
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--secondary);
+}
+
+.text-warning {
+  color: var(--warning-fg);
+}
+
 /* ==========================================================================
    4. Command Palette Fuzzy Highlight
    ========================================================================== */
 
 .cmd-palette-hl {
-  background: var(--primary-soft);
-  color: var(--primary);
+  background: var(--secondary);
+  color: var(--fg);
   font-weight: 600;
   border-radius: 3px;
-  padding: 0 1px;
+  padding: 0 2px;
 }
 
 .cmd-palette-item.active .cmd-palette-hl {
-  background: var(--primary-soft-hover);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  background: var(--border-2);
+  color: var(--fg);
+  text-decoration: none;
 }
 
 /* ==========================================================================
-   5. Settings Search Bar, Dirty Banner & Reset Flow
+   5. Settings Search Results & Inline Confirm
    ========================================================================== */
-
-.capy-settings-search-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: clamp(200px, 26vw, 290px);
-  height: 30px;
-  padding: 0 8px 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-secondary);
-  color: var(--fg-tertiary);
-  transition: border-color 110ms ease, background 110ms ease, box-shadow 110ms ease;
-}
-
-.capy-settings-search-bar:focus-within {
-  border-color: var(--primary-border);
-  background: var(--card-bg);
-  box-shadow: 0 0 0 2px var(--primary-soft);
-  color: var(--fg-primary);
-}
-
-.capy-settings-search-input {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  outline: none;
-  background: transparent;
-  font-size: 12.5px;
-  color: var(--fg-primary);
-}
-
-.capy-settings-dirty-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 7px 16px;
-  background: var(--primary-soft);
-  border-bottom: 1px solid var(--primary-border-subtle);
-  flex-shrink: 0;
-}
-
-.capy-settings-dirty-banner-text {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--primary);
-}
-
-.capy-settings-nav-item.is-dimmed {
-  opacity: 0.46;
-}
 
 .capy-settings-search-results {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 28px;
 }
 
 .capy-settings-search-group {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--border-secondary);
+  gap: 12px;
+  padding-bottom: 24px;
+  border-bottom: 0.5px solid var(--border-1);
 }
 
 .capy-settings-search-group:last-child {
@@ -533,9 +476,9 @@
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--fg);
 }
 
 .capy-settings-reset-confirm {
@@ -588,15 +531,13 @@
 
 .capy-tab-context-menu {
   position: fixed;
-  z-index: 160;
+  z-index: var(--z-popover);
   min-width: 176px;
   max-width: 240px;
   padding: 5px;
-  border-radius: 10px;
-  border: 1px solid var(--border-secondary);
-  background: color-mix(in srgb, var(--card-bg) 92%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  border-radius: var(--radius-overlay);
+  background: var(--popover);
+  border: 0.5px solid var(--border-2);
   box-shadow: var(--sh-popover);
   display: flex;
   flex-direction: column;
@@ -604,20 +545,8 @@
   animation: popIn 100ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.capy-workspace-split.is-crew-split .capy-side-card.is-drawer {
-  width: min(460px, calc(100vw - 36px));
-  animation: drawerSlideIn 150ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.capy-split-bridge-tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
 /* ==========================================================================
-   7. Zero-Captain Onboarding Checklist
+   7. Capy 1:1 Empty Home Canvas & Centered Floating Composer
    ========================================================================== */
 
 .empty-welcome {
@@ -625,247 +554,207 @@
   justify-content: safe center;
 }
 
-.onboarding-checklist {
-  width: min(580px, 100%);
-  margin-top: 8px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-secondary);
+.capy-main-card.is-home-canvas {
+  background: var(--panel);
+  position: relative;
+  overflow: hidden;
+}
+
+.capy-home-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  padding: 28px 28px 10dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.capy-home-center {
+  position: relative;
+  z-index: 1;
+  width: min(896px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.capy-home-env-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--success);
+}
+
+.capy-home-env-dot.is-ready {
+  background: var(--success);
+}
+
+.capy-home-env-dot.is-warn {
+  background: var(--warning);
+}
+
+.capy-home-env-dot.is-err {
+  background: var(--danger);
+}
+
+.capy-home-composer {
+  position: relative;
+  background: var(--card);
+  border: none;
+  border-radius: var(--radius-card);
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  text-align: left;
+  box-shadow: var(--sh-composer);
+  container-type: inline-size;
+  container-name: composer;
+  transition: box-shadow 130ms ease;
 }
 
-.onboarding-checklist-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--fg-primary);
-  padding: 0 2px 2px;
+.capy-home-composer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 0.5px;
+  background: linear-gradient(180deg, var(--border-2), var(--border-1));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
 }
 
-.onboarding-checklist-progress {
-  font-family: var(--font-code);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--primary);
-  padding: 2px 7px;
-  border-radius: 999px;
+.capy-home-composer:focus-within {
+  box-shadow: var(--sh-composer-focus);
+}
+
+.capy-home-canvas.drag-over .capy-home-composer {
   background: var(--primary-soft);
 }
+.capy-home-canvas.drag-over .capy-home-composer::after {
+  background: var(--primary);
+  padding: 1px;
+}
 
-.onboarding-step {
+.capy-home-textarea {
+  display: block;
+  width: 100%;
+  min-height: 76px;
+  max-height: 224px;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: 450;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  padding: 4px;
+  overflow-y: auto;
+}
+
+.capy-home-textarea::placeholder {
+  color: var(--muted-foreground-3);
+}
+
+.capy-home-toolbar {
   display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 9px 11px;
-  border-radius: 9px;
-  border: 1px solid var(--border-secondary);
-  background: var(--card-bg);
-  transition: border-color 120ms ease, background 120ms ease;
-}
-
-.onboarding-step.is-done {
-  border-color: var(--success-border);
-}
-
-.onboarding-step.is-warn {
-  border-color: var(--warning-border);
-}
-
-.onboarding-step-num {
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--bg-secondary);
-  color: var(--fg-secondary);
-  border: 1px solid var(--border-secondary);
-}
-
-.onboarding-step.is-done .onboarding-step-num {
-  background: var(--success-soft);
-  border-color: var(--success-border);
-  color: var(--success);
-}
-
-.onboarding-step.is-warn .onboarding-step-num {
-  background: var(--warning-soft);
-  border-color: var(--warning-border);
-  color: var(--warning);
-}
-
-.onboarding-step-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.onboarding-step-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--fg-primary);
-}
-
-.onboarding-step-desc {
-  font-size: 11.5px;
-  color: var(--fg-secondary);
-  line-height: 1.4;
-  word-break: break-word;
-}
-
-.onboarding-ws-code {
-  display: inline-block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-code);
-  font-size: 11px;
-  color: var(--primary);
-}
-
-.onboarding-recent-chips {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  margin-top: 4px;
-}
-
-.onboarding-recent-chip {
-  display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-secondary);
-  color: var(--fg-secondary);
-  font-size: 11px;
-  transition: border-color 100ms ease, color 100ms ease;
+  height: 28px;
+  min-height: 28px;
 }
 
-.onboarding-recent-chip:hover {
-  border-color: var(--primary-border);
-  color: var(--primary);
+.chat-pane.is-empty-session .model-popover,
+.chat-pane.is-empty-session .attach-popover {
+  top: calc(100% + 8px);
+  bottom: auto;
+  max-height: min(290px, 40vh);
 }
 
-.onboarding-step-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+.capy-home-send-btn.is-idle-empty {
+  background: var(--primary);
+  border-color: oklch(43.2% 0.1704 267.8);
+  color: var(--primary-text);
+  box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.12), 0 1px 2px oklch(0% 0 0 / 0.05);
+  cursor: pointer;
+  opacity: 1;
+}
+.capy-home-send-btn:disabled:not(.is-idle-empty) {
+  background: var(--secondary);
+  border-color: var(--border-1);
+  color: var(--muted-foreground-2);
+  box-shadow: none;
+  cursor: not-allowed;
+  opacity: 1;
 }
 
 /* ==========================================================================
-   8. Frosted Glass Overlays, Modals & Micro-Transitions
+   8. Solid Capy Popover & Command Surfaces (No Glass Blur Drift)
    ========================================================================== */
 
-.modal-backdrop,
-.cmd-palette-backdrop,
-.capy-drawer-backdrop {
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-}
-
-.popover-menu,
-.capy-header-menu {
-  background: color-mix(in srgb, var(--card-bg) 92%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-}
 
 .cmd-palette {
-  background: color-mix(in srgb, var(--card-bg) 94%, transparent);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-
-.modal-card {
-  animation: popIn 120ms cubic-bezier(0.16, 1, 0.3, 1);
+  isolation: isolate;
+  background: var(--popover);
 }
 
 /* ==========================================================================
    9. 1280x720 (Windows 125% / 150% DPI) Viewport & Split Optimization
    ========================================================================== */
 
-@media (max-width: 1320px) {
-  .capy-workspace-split.is-crew-split .capy-main-card,
-  .capy-split-crew-card {
-    min-width: 300px;
-  }
-
-  .capy-side-card:not(.is-drawer) {
-    width: clamp(276px, 26vw, 336px);
-    min-width: 260px;
-  }
-
-  .capy-pane-tab-label {
-    max-width: 108px;
-  }
-
-  .capy-pane-tab-sub {
-    max-width: 82px;
-  }
-
-  .inbox-kbd-hints {
-    display: none;
-  }
-}
-
 @media (max-height: 760px) {
   .empty-welcome {
-    padding: 14px 18px;
-    gap: 7px;
+    padding: 16px 20px;
+    gap: 8px;
   }
 
   .empty-welcome-emblem {
     margin-bottom: 0;
   }
 
-  .onboarding-checklist {
-    padding: 10px 12px;
-    gap: 6px;
+  .capy-home-canvas {
+    padding: 20px 24px 6dvh;
   }
 
-  .onboarding-step {
-    padding: 7px 10px;
+  .cmd-palette-backdrop {
+    padding-top: 8dvh;
   }
 
   .cmd-palette {
-    margin-top: 36px;
-    max-height: min(500px, calc(100vh - 64px));
+    max-height: min(500px, calc(100dvh - 64px));
   }
 
   .modal-card {
+    --modal-pad-y: 14px;
+    --modal-pad-x: 16px;
     max-height: calc(100vh - 24px);
-    padding: 14px 16px;
   }
 }
 
-@media (max-width: 720px) {
-  .toast-viewport {
-    right: 10px;
-    left: 10px;
-    bottom: 10px;
-    width: auto;
+@media (max-width: 768px) {
+  .toast-viewport-bottom {
+    bottom: 12px;
+    width: calc(100vw - 24px);
+    max-width: none;
   }
 
-  .onboarding-step {
-    flex-wrap: wrap;
+  .capy-home-canvas {
+    padding: 18px 14px 4dvh;
+  }
+
+  .capy-home-composer {
+    border-radius: var(--radius-card);
+    padding: 10px 10px 8px 12px;
   }
 }
 
@@ -873,7 +762,7 @@
   .toast-card,
   .lightbox-overlay,
   .capy-tab-context-menu,
-  .capy-workspace-split.is-crew-split .capy-side-card.is-drawer,
+  .capy-side-card.is-drawer,
   .modal-card {
     animation: none !important;
   }

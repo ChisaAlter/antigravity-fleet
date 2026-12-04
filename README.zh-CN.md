@@ -1,8 +1,8 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-# 白洞 (Whitehole)
+# Whitehole
 
-> **独立第三方与商标声明**：白洞（Whitehole）为独立的开源第三方多智能体桌面工作台，兼容 **Google Antigravity™ ACP** 与内置 Pi 引擎，与 Google LLC 无隶属、合作或官方背书关系。*Google Antigravity™* 为 Google LLC 的注册商标或产品名称。
+> **独立第三方与商标声明**：Whitehole 为独立的开源第三方多智能体桌面工作台，兼容 **Google Antigravity™ ACP** 与内置 Pi 引擎，与 Google LLC 无隶属、合作或官方背书关系。*Google Antigravity™* 为 Google LLC 的注册商标或产品名称。
 
 基于官方 **Google Antigravity™ ACP**（`agy acp --stdio` / `antigravity.exe acp --stdio`）与内置 **Pi**（`@mariozechner/pi-coding-agent --mode rpc`）双引擎的多智能体船长/船员分屏编排桌面工作台（Go + MyGo 原生桌面外壳 + React / TypeScript 单文件前端）。
 
@@ -83,7 +83,7 @@ npm run build:desktop
 
 ## Windows 本机一键安装
 
-运行以下命令将编译并安装 `captain-desktop.exe` 至 `%LOCALAPPDATA%\Programs\Whitehole`，同时生成桌面与开始菜单快捷方式（`白洞.lnk`）：
+运行以下命令将编译并安装 `captain-desktop.exe` 至 `%LOCALAPPDATA%\Programs\Whitehole`，同时生成桌面与开始菜单快捷方式（`Whitehole.lnk`）：
 
 ```powershell
 npm run install:local

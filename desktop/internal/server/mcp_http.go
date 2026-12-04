@@ -530,14 +530,14 @@ func captainMCPToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "archive_crew",
-			Description: "仅在用户明确要求归档、清理或全部停止时调用：归档船员会话并从侧栏默认列表移入已归档折叠区，同时关闭其 ACP 子进程并清理干净的隔离 worktree（若存在未提交改动需传 discardWorktree=true 或 force=true）。注意：done/idle 状态的船员不占用并发配额，船员完工后严禁自主调用本工具，必须保留其在侧栏可见以便用户查看对话、Diff 或追问。",
+			Description: "仅在用户明确要求归档、清理或全部停止时调用：归档船员会话并从侧栏默认列表移入已归档折叠区，同时关闭其 ACP 子进程并清理干净且已合入的隔离 worktree（若存在未提交改动或未合入提交，必须显式传 force=true 才允许强制丢弃）。注意：done/idle 状态的船员不占用并发配额，船员完工后严禁自主调用本工具，必须保留其在侧栏可见以便用户查看对话、Diff 或追问。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"crewId":          map[string]any{"type": "string", "description": "船员 Jam ID 或 CREW-N 编号"},
 					"code":            map[string]any{"type": "string", "description": "可选别名：CREW-N 编号"},
-					"discardWorktree": map[string]any{"type": "boolean", "description": "是否强制丢弃该船员关联的未提交 worktree 改动"},
-					"force":           map[string]any{"type": "boolean", "description": "是否强制归档并清理脏 worktree"},
+					"discardWorktree": map[string]any{"type": "boolean", "description": "归档时尝试清理干净且已合入的 worktree（不会强制丢弃未提交改动或未合入提交；强删须传 force=true）"},
+					"force":           map[string]any{"type": "boolean", "description": "是否显式授权强制归档并丢弃存在未提交改动或未合入提交的 worktree"},
 				},
 				"required": []string{"crewId"},
 			},
@@ -1022,25 +1022,25 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 			cleanTierReason = ""
 		}
 
-		explicitThought := normalizeThoughtLevelValue(t.ThoughtLevel)
+		explicitThought := normalizeThoughtLevel(t.ThoughtLevel)
 		crewThought := explicitThought
 		if crewThought == "" && explicitModel != "" && !store.IsCustomModelID(crewModel) {
 			_, tl := acp.SplitModelAndThought(crewModel)
-			crewThought = normalizeThoughtLevelValue(tl)
+			crewThought = normalizeThoughtLevel(tl)
 		}
 		if crewThought == "" && !(explicitModel != "" && store.IsCustomModelID(crewModel)) {
-			crewThought = normalizeThoughtLevelValue(profile.ThoughtLevel)
+			crewThought = normalizeThoughtLevel(profile.ThoughtLevel)
 		}
 		if crewThought == "" && !store.IsCustomModelID(crewModel) {
 			_, tl := acp.SplitModelAndThought(crewModel)
-			crewThought = normalizeThoughtLevelValue(tl)
+			crewThought = normalizeThoughtLevel(tl)
 		}
 		if store.IsCustomModelID(crewModel) {
 			if cm, found := store.FindCustomModel(settings, crewModel); found && !cm.SupportsThinking {
 				crewThought = ""
 			}
 		} else if crewThought == "" {
-			crewThought = normalizeThoughtLevelValue(settings.DefaultThoughtLevel)
+			crewThought = normalizeThoughtLevel(settings.DefaultThoughtLevel)
 		}
 
 		crewMode := strings.TrimSpace(t.Mode)
@@ -1250,7 +1250,8 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 				}
 				continue
 			}
-			wt, wtErr := worktree.Create(repoRoot, jam.ID, "")
+			wtBaseDir := strings.TrimSpace(s.store.GetSettings().WorktreeBaseDir)
+			wt, wtErr := worktree.Create(repoRoot, jam.ID, wtBaseDir)
 			if wtErr != nil {
 				if !pt.worktreeExplicit && strings.Contains(wtErr.Error(), "HEAD 不存在") {
 					// Unborn Git repository without initial commit: skip auto worktree gracefully.
@@ -1394,10 +1395,39 @@ func (s *Server) dispatchCrewTasks(captainID string, tasks []dispatchTaskSpec, r
 	s.SyncTaskbar()
 
 	for _, item := range toLaunch {
-		_ = s.acpMgr.EnqueuePrompt(item.jamID, PromptRequest{
+		if err := s.acpMgr.EnqueuePrompt(item.jamID, PromptRequest{
 			Text:     item.brief,
 			Delivery: "queue",
-		})
+		}); err != nil {
+			errMsg := fmt.Sprintf("船员任务入队失败：%v", err)
+			if ev, evErr := s.store.AppendEvent(item.jamID, "error", map[string]any{
+				"code":        "ENQUEUE_ERROR",
+				"message":     errMsg,
+				"recoverable": true,
+			}); evErr == nil {
+				s.BroadcastEvent(ev)
+			}
+			if failedJam, ok := s.store.UpdateJam(item.jamID, func(j *store.Jam) {
+				j.Status = store.JamStatusError
+				j.FinalState = "error"
+				j.ActiveRunStartedAt = ""
+				j.LastSummary = compactSummary(errMsg, 160)
+			}); ok {
+				var cards []store.ThreadCard
+				if c, cOk := s.store.BuildThreadCard(failedJam.ID); cOk {
+					cards = append(cards, c)
+				}
+				if failedJam.CaptainID != "" {
+					if cc, ccOk := s.store.BuildThreadCard(failedJam.CaptainID); ccOk {
+						cards = append(cards, cc)
+					}
+				}
+				s.BroadcastStatePatch(store.StatePatch{
+					Jams:  []store.Jam{failedJam},
+					Cards: cards,
+				})
+			}
+		}
 	}
 
 	return &dispatchOutcome{
@@ -1585,6 +1615,10 @@ func (s *Server) mcpToolMessageCrew(captainID string, rawArgs json.RawMessage) m
 	// Enforce MaxConcurrentCrew when waking a non-active crew under dispatchMu.
 	s.dispatchMu.Lock()
 	crew, _ = s.store.GetJam(crew.ID)
+	if crew.PersonActive {
+		s.dispatchMu.Unlock()
+		return mcpToolError(fmt.Sprintf("船员 %s 正由用户人工接管中，暂停船长自动插话。请等待用户交还对话后再联系该船员。", crew.Code))
+	}
 	isAlreadyActive := crew.Status == store.JamStatusWorking || crew.Status == store.JamStatusWaiting
 	if !isAlreadyActive {
 		settings := s.store.GetSettings()
@@ -1688,43 +1722,43 @@ func (s *Server) archiveCrewJam(jamID string, discardWorktree bool, force bool) 
 
 	var activeWt *store.WorktreeRecord
 	if jam.WorktreeID != "" {
-		if wt, wtOk := s.store.GetWorktree(jam.WorktreeID); wtOk && wt.Status == "active" {
-			wtCopy := wt
-			activeWt = &wtCopy
-		}
-	}
-
-	// Backend-enforced dirty worktree guard unless force or discardWorktree is explicitly set.
-	if activeWt != nil && !force && !discardWorktree {
-		if _, statErr := os.Stat(activeWt.WtPath); statErr == nil {
-			dirty, dirtyErr := worktree.CheckDirty(context.Background(), activeWt.WtPath)
-			if dirtyErr != nil {
-				return store.Jam{}, "", fmt.Errorf("检查船员 Worktree 脏状态失败: %w", dirtyErr)
+		if wtSnapshot, wtOk := s.store.GetWorktree(jam.WorktreeID); wtOk && wtSnapshot.Status == "active" {
+			releaseOp, lockErr := s.acpMgr.BeginWorktreeLifecycleOp(wtSnapshot, false)
+			if lockErr != nil {
+				return store.Jam{}, "", lockErr
 			}
-			if dirty != nil && dirty.Total > 0 {
-				return store.Jam{}, "", fmt.Errorf(
-					"%w：船员 %s 关联的隔离 Worktree (%s) 存在 %d 个未提交变更（%s），请先合并或显式传入 discardWorktree=true / force=true 后再归档",
-					errArchiveWorktreeDirty, jam.Code, activeWt.Branch, dirty.Total, strings.Join(dirty.Files, ", "),
-				)
+			defer releaseOp()
+
+			latestJam, jFound := s.store.GetJam(jamID)
+			if !jFound {
+				return store.Jam{}, "", fmt.Errorf("会话不存在: %s", jamID)
+			}
+			jam = latestJam
+			if wtLatest, latestOk := s.store.GetWorktree(wtSnapshot.ID); latestOk && wtLatest.Status == "active" {
+				if wtLatest.PendingOp != "" && wtLatest.PendingOp != "discard" {
+					return store.Jam{}, "", fmt.Errorf("worktree %s 正在执行 %s 收尾，请先完成对应恢复操作", wtLatest.ID, wtLatest.PendingOp)
+				}
+				wtCopy := wtLatest
+				activeWt = &wtCopy
 			}
 		}
-	}
-
-	if activeWt != nil {
-		s.acpMgr.ReleaseWorktreeSessions(*activeWt)
-	} else {
-		s.acpMgr.StopJam(jam.ID)
-		s.acpMgr.InvalidateSession(jam.ID)
 	}
 
 	var removedWorktreeIDs []string
 	var updatedWorktrees []store.WorktreeRecord
-	clearWtID := false
+	var updatedJam store.Jam
+	var settledAt string
+
 	if activeWt != nil {
-		// Always clean up active worktree (whether clean or explicitly discarded/forced) so no orphan dirs/branches leak.
-		if err := worktree.Discard(activeWt); err != nil {
-			return store.Jam{}, "", fmt.Errorf("清理船员隔离 Worktree (%s) 失败: %w", activeWt.Branch, err)
+		processedWt, _, rpcErr := s.discardWorktreePhase1(*activeWt, force, true)
+		if rpcErr != nil {
+			if rpcErr.Code == "WORKTREE_DIRTY" {
+				return store.Jam{}, "", fmt.Errorf("%w：%s", errArchiveWorktreeDirty, rpcErr.Message)
+			}
+			return store.Jam{}, "", errors.New(rpcErr.Message)
 		}
+		*activeWt = processedWt
+
 		if latestWt, ok := s.store.GetWorktree(activeWt.ID); ok {
 			activeWt.ReviewStatus = latestWt.ReviewStatus
 			activeWt.ReviewCrewID = latestWt.ReviewCrewID
@@ -1737,11 +1771,27 @@ func (s *Server) archiveCrewJam(jamID string, discardWorktree bool, force bool) 
 			activeWt.ReviewSummary = "编码船员已归档，独立审查已中止"
 			activeWt.ReviewUpdatedAt = nowISO()
 		}
-		if err := s.store.SaveWorktree(*activeWt); err != nil {
-			return store.Jam{}, "", fmt.Errorf("保存 Worktree 清理状态失败: %v", err)
+		var jamOk bool
+		var saveErr error
+		updatedJam, jamOk, saveErr = s.store.CompleteWorktreeLifecycle(*activeWt, true)
+		if saveErr != nil {
+			return store.Jam{}, "", fmt.Errorf("保存 Worktree 清理与归档状态失败: %v", saveErr)
+		}
+		if jamOk {
+			settledAt = updatedJam.SettledAt
 		}
 		removedWorktreeIDs = append(removedWorktreeIDs, activeWt.ID)
-		clearWtID = true
+	} else {
+		s.acpMgr.StopJam(jam.ID)
+		s.acpMgr.InvalidateSession(jam.ID)
+		settledAt = nowISO()
+		updatedJam, _ = s.store.UpdateJam(jam.ID, func(j *store.Jam) {
+			j.Status = store.JamStatusArchived
+			j.SettledAt = settledAt
+			j.Unread = false
+			j.ActiveRunStartedAt = ""
+			j.PersonActive = false
+		})
 	}
 
 	if strings.TrimSpace(jam.ReviewTargetWorktreeID) != "" {
@@ -1749,18 +1799,6 @@ func (s *Server) archiveCrewJam(jamID string, discardWorktree bool, force bool) 
 			updatedWorktrees = append(updatedWorktrees, resetWT)
 		}
 	}
-
-	settledAt := nowISO()
-	updatedJam, _ := s.store.UpdateJam(jam.ID, func(j *store.Jam) {
-		j.Status = store.JamStatusArchived
-		j.SettledAt = settledAt
-		j.Unread = false
-		j.ActiveRunStartedAt = ""
-		j.PersonActive = false
-		if clearWtID {
-			j.WorktreeID = ""
-		}
-	})
 
 	ev, err := s.store.AppendEvent(jam.ID, "control", map[string]any{
 		"command": "archive",
@@ -2799,11 +2837,22 @@ func (s *Server) crewToolClarifyQuestions(crew store.Jam, rawArgs json.RawMessag
 	}
 
 	updatedCrew, _ := s.store.UpdateJam(crew.ID, func(j *store.Jam) {
+		j.Status = store.JamStatusWaiting
 		j.FinalState = "pending_user"
 		j.Unread = true
 	})
 
 	var cards []store.ThreadCard
+	var tasks []store.CaptainTask
+	if updatedCrew.TaskID != "" {
+		if updatedTask, tOk := s.store.UpdateTask(updatedCrew.TaskID, func(tk *store.CaptainTask) {
+			if tk.Status == store.TaskStatusInProgress || tk.Status == store.TaskStatusTodo || tk.Status == store.TaskStatusWaiting {
+				tk.Status = store.TaskStatusNeedsYou
+			}
+		}); tOk {
+			tasks = append(tasks, updatedTask)
+		}
+	}
 	if c, ok := s.store.BuildThreadCard(updatedCrew.ID); ok {
 		cards = append(cards, c)
 	}
@@ -2815,6 +2864,7 @@ func (s *Server) crewToolClarifyQuestions(crew store.Jam, rawArgs json.RawMessag
 		Asks:  []store.PendingAsk{ask},
 		Jams:  []store.Jam{updatedCrew},
 		Cards: cards,
+		Tasks: tasks,
 	})
 	s.SyncTaskbar()
 

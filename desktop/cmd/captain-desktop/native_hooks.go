@@ -163,11 +163,11 @@ func (s *NativeShell) BuildMainWindowOptions(origin, loadURL string) mygo.Window
 	}
 	return mygo.WindowOptions{
 		URL:                   loadURL,
-		Title:                 "白洞 · Whitehole",
-		Width:                 1360,
-		Height:                860,
-		MinWidth:              960,
-		MinHeight:             640,
+		Title:                 "Whitehole",
+		Width:                 1240,
+		Height:                780,
+		MinWidth:              920,
+		MinHeight:             620,
 		Hidden:                true,
 		TitleBarStyle:         mygo.TitleBarHidden,
 		TrafficLightPosition:  DefaultMacTrafficLightPosition(),

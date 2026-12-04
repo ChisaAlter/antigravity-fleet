@@ -1,14 +1,23 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   CREW_TIER_META,
   DEFAULT_MODEL,
+  DEFAULT_ORCHESTRATOR_CONFIG,
   EFFORT_LABELS,
-  MODEL_GROUP_ORDER,
   findAntigravityModel,
   formatCustomModelId,
   getSupportedEfforts,
   isCustomModelId,
+  isOrchestratorModelId,
   mergeModelsWithCustom,
   resolveModelFamilies,
   resolveModelId,
@@ -18,6 +27,7 @@ import {
   type AntigravityModelFamily,
   type AntigravityModelInfo,
   type AppSettings,
+  type AskAnswer,
   type AskDiffPreview,
   type AskLocation,
   type AskOption,
@@ -26,8 +36,6 @@ import {
   type ChatAttachment,
   type ChatDelivery,
   type ControlEventPayload,
-  type CrewExecutionTarget,
-  type CrewRole,
   type DeltaStepPayload,
   type DriveFileInfo,
   type EffortTier,
@@ -37,60 +45,93 @@ import {
   type JamId,
   type MessageEventPayload,
   type NotificationEventPayload,
+  type OrchestratorConfig,
   type PendingAsk,
   type PendingQueueItem,
   type SkillCatalogItem,
   type SkillCategory,
-  type ThreadCompletionEventPayload,
   type ToolResultEventPayload,
   type WorkspaceFileEntry,
+  type WorkspaceOption,
   type WorktreeRecord,
 } from '../../shared/protocol';
-import { bridge, useJamDelta, useJamEvents, type BridgeStatus, type StreamDelta, type StreamItem } from '../bridge';
+import {
+  bridge,
+  useHasJamDelta,
+  useJamDelta,
+  useJamEvents,
+  type BridgeStatus,
+  type StreamDelta,
+  type StreamItem,
+} from '../bridge';
 import { formatAltShortcut, formatShortcut } from '../platform';
 import type { BridgeTab } from './BridgePanel';
-import { resolvePathAgainstBase, type GenUiHostAction } from './GenerativeUI';
+import { OverflowFadeText } from './chrome/AnchoredPortalMenu';
+import { registerEscapeHandler } from './chrome/overlayEscapeStack';
+import { resolvePathAgainstBase, type GenUiHostAction } from './chat/genUiHelpers';
 import {
-  CaptainAvatar,
+  ModelEffortPopover,
+  deriveModelSelectionMeta,
+  formatOrchestratorShortSummary,
+  resolveModelProvider,
+} from './chat/ModelEffortPopover';
+import { copyTextSafe } from '../utils/dom';
+import {
+  formatBytes,
+  isCaptainDrivePath,
+  pathBasename,
+  toAcpThoughtLevel,
+  toEffortTier,
+} from '../utils/paths';
+import {
   DotMatrix3x3,
   IconAlertCircle,
   IconArrowDown,
+  IconArrowUp,
   IconBranch,
-  IconBrandBadge,
   IconCheck,
   IconCheckSquare,
   IconChevDown,
   IconChevLeft,
   IconChevRight,
   IconChevUp,
-  IconClock,
   IconClose,
-  IconCloud,
   IconCopy,
   IconDiff,
   IconDrive,
-  IconEdit,
   IconFile,
   IconFolder,
   IconImage,
   IconInfo,
-  IconModel,
+  IconMonitor,
   IconPaperclip,
   IconPause,
   IconPlay,
   IconPlus,
+  IconProviderLogo,
   IconRefresh,
   IconSearch,
-  IconSend,
   IconShield,
-  IconSparkles,
   IconStop,
   IconTerminal,
   IconUndo,
   IconUsers,
-  LiveTimer,
 } from './Icons';
 import { Markdown } from './Markdown';
+import {
+  ActivityLine,
+  ComposerAttachmentChips,
+  DEFAULT_SLASH_COMMANDS,
+  MessageActionRail,
+  applySlashInsertion,
+  computeTranscriptRowRhythm,
+  findSlashCommandAtCursor,
+  formatChatTimestamp,
+  loadAttachmentFromPath,
+  readFileAsBase64,
+  type ActivityStage,
+  type TranscriptRowSpacingInput,
+} from './chat/TranscriptChrome';
 import {
   applyMentionInsertion,
   buildMentionCatalog,
@@ -109,6 +150,18 @@ import {
   type MinimapEntry,
   type VirtualTranscriptHandle,
 } from './chat/VirtualTranscript';
+import {
+  inferAskOptionDecisionEnhanced,
+  resolveEffectiveAcpMode,
+} from './chat/PermissionModePicker';
+import { PermissionActionButtons } from './chat/PermissionActionButtons';
+import { WorkspacePickerPopover } from './chat/WorkspacePickerPopover';
+import {
+  cleanToolSummary,
+  formatToolDisplayName,
+  toHostFileUri,
+} from './chat/toolDisplay';
+import { emitCaptainToast } from './Toast';
 
 export interface ChatPaneProps {
   jam: Jam;
@@ -118,6 +171,8 @@ export interface ChatPaneProps {
   delta?: StreamDelta;
   asks: PendingAsk[];
   worktree?: WorktreeRecord | null;
+  recentWorkspaces?: WorkspaceOption[];
+  excludeAskJamId?: JamId | null;
   settings: AppSettings | null;
   models: AntigravityModelInfo[];
   bridgeStatus?: BridgeStatus;
@@ -125,7 +180,6 @@ export interface ChatPaneProps {
   workspaceBranch?: string | null;
   onBindWorkspace?: () => Promise<void> | void;
   onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
-  onBackToCaptain?: () => void;
   onOpenBridge?: (tab?: BridgeTab) => void;
   onOpenNeedsYou?: () => void;
   onOpenSettings?: () => void;
@@ -137,82 +191,6 @@ export interface ChatPaneProps {
 // ============================================================================
 // Constants & Helpers
 // ============================================================================
-
-const CAPTAIN_STARTER_PROMPTS = [
-  '先看下仓库现状并拆单',
-  '用 /plan 规划一个需求',
-  '把团队规范写进 CREW.md',
-];
-
-interface WorkflowStarterChip {
-  label: string;
-  prompt: string;
-  hint: string;
-}
-
-const CAPTAIN_POTETO_LAUNCHERS: WorkflowStarterChip[] = [
-  {
-    label: '先研判设计 (/how + /architect)',
-    prompt: '/architect 先用 /how 摸清现状并给出接口与模块草图：',
-    hint: '先梳理现状与模块边界，再下发船员实现',
-  },
-  {
-    label: '影响面评估 (/blast-radius)',
-    prompt: '/blast-radius 在改动前先评估影响面并实证：',
-    hint: '跨文件改动前先排查波及范围与风险点',
-  },
-  {
-    label: '多方案竞技 (/arena)',
-    prompt: '/arena 对比多个方案并融合最优解：',
-    hint: '并发探索多候选方案并择优整合',
-  },
-  {
-    label: '双路代码审查 (/thermos)',
-    prompt: '/thermos 派独立审查船员做双路安全与质量审查：',
-    hint: '独立审查船员执行安全/Bug 与代码质量双路门禁',
-  },
-];
-
-const CREW_QUICK_LAUNCHERS: WorkflowStarterChip[] = [
-  {
-    label: '/boost 深度多视角推进',
-    prompt: '/boost ',
-    hint: '使用反重力原生 /boost 增强规划与深度推理',
-  },
-  {
-    label: '/swarm 并行拆解子任务',
-    prompt: '/swarm ',
-    hint: '在船员内使用反重力原生 /swarm 并发拆解子任务',
-  },
-  {
-    label: '/tdd 先写复现单测再修复',
-    prompt: '/tdd ',
-    hint: '先编写本地复现单测再动手修复实现',
-  },
-];
-
-const SESSION_QUICK_LAUNCHERS: WorkflowStarterChip[] = [
-  {
-    label: '/boost 深度增强',
-    prompt: '/boost ',
-    hint: '启用反重力 /boost 多视角规划与深度推理',
-  },
-  {
-    label: '/plan 制定计划',
-    prompt: '/plan ',
-    hint: '先输出清晰的实施计划再动手修改',
-  },
-  {
-    label: '/architect 架构设计',
-    prompt: '/architect ',
-    hint: '梳理现状边界并给出接口与模块设计',
-  },
-  {
-    label: '/how 调研代码',
-    prompt: '/how ',
-    hint: '快速梳理代码现状、调用链与实现细节',
-  },
-];
 
 const OFFICIAL_COMMAND_ORDER = [
   'boost',
@@ -228,19 +206,6 @@ const OFFICIAL_COMMAND_ORDER = [
 ] as const;
 
 const OFFICIAL_WORKFLOW_NAMES = new Set<string>(OFFICIAL_COMMAND_ORDER);
-
-const DEFAULT_SLASH_COMMANDS: AcpCommand[] = [
-  { name: 'boost', description: '反重力深度增强模式（多视角规划与推进）' },
-  { name: 'swarm', description: '反重力原生蜂群并行拆解子任务' },
-  { name: 'plan', description: '先输出清晰的实施计划再动手修改' },
-  { name: 'goal', description: '设定长期目标并持续自主推进' },
-  { name: 'compact', description: '压缩当前会话上下文窗口' },
-  { name: 'browser', description: '调用反重力浏览器工具完成网页操作与验证' },
-  { name: 'teamwork', description: '反重力团队协同工作流' },
-  { name: 'grill-me', description: '交互式追问对齐关键设计与边界决策' },
-  { name: 'learn', description: '总结并沉淀当前经验到规范与记忆' },
-  { name: 'schedule', description: '安排定时或周期性执行任务' },
-];
 
 const FALLBACK_WORKFLOW_SKILLS = new Set([
   'poteto-mode',
@@ -337,26 +302,6 @@ const CAPTAIN_POTETO_TEMPLATES: Record<string, string> = {
   teach: '/teach 请并行梳理现状与历史动机并讲清楚：',
 };
 
-const CREW_ROLE_META: Record<CrewRole, { label: string; title: string }> = {
-  coder: { label: '编码', title: '编码船员（负责功能实现与单测）' },
-  explorer: { label: '探索', title: '探索船员（负责调研取证与影响面评估）' },
-  reviewer: { label: '审查', title: '独立审查船员（负责安全/质量/对抗审查门禁）' },
-  architect: { label: '架构', title: '架构船员（负责接口契约与模块设计）' },
-};
-
-const CREW_EXECUTION_TARGET_META: Record<
-  CrewExecutionTarget,
-  { label: string; title: string; isCloud?: boolean }
-> = {
-  local: { label: '本机独立', title: '本机独立 ACP 进程执行' },
-  lightweight: { label: '轻量省内存', title: '本机轻量模式（闲置自动休眠释放内存）' },
-  remote_ssh: {
-    label: '云端 SSH',
-    title: '通过远程 SSH 节点执行（零本地 CPU/内存占用）',
-    isCloud: true,
-  },
-};
-
 type SlashGroupKey = 'official' | 'workflow' | 'review' | 'research' | 'custom' | 'principle';
 
 const SLASH_GROUP_META: Array<{ key: SlashGroupKey; label: string }> = [
@@ -416,113 +361,6 @@ type ToolResultWithLocations = ToolResultEventPayload & {
 
 type ExtendedAssistantPayload = Partial<AssistantEventPayload>;
 
-function extractHoistedCrews(steps: TurnStepEntry[], crewList?: Jam[]): Jam[] {
-  if (!crewList || crewList.length === 0 || steps.length === 0) return [];
-
-  const byId = new Map<string, Jam>();
-  const byCode = new Map<string, Jam>();
-  for (const crew of crewList) {
-    if (crew.id) byId.set(crew.id, crew);
-    if (crew.code) byCode.set(crew.code.trim().toUpperCase(), crew);
-  }
-
-  const matched: Jam[] = [];
-  const seen = new Set<JamId>();
-  const addMatch = (jam?: Jam) => {
-    if (!jam || seen.has(jam.id)) return;
-    seen.add(jam.id);
-    matched.push(jam);
-  };
-  const matchRef = (rawId?: unknown, rawCode?: unknown) => {
-    if (typeof rawId === 'string' && rawId.trim()) {
-      const hit = byId.get(rawId.trim());
-      if (hit) addMatch(hit);
-    }
-    if (typeof rawCode === 'string' && rawCode.trim()) {
-      const hit = byCode.get(rawCode.trim().toUpperCase());
-      if (hit) addMatch(hit);
-    }
-  };
-
-  for (const step of steps) {
-    if (step.kind !== 'tool') continue;
-    const toolLower = (step.toolName ?? '').toLowerCase();
-    if (
-      !toolLower.includes('dispatch_crew') &&
-      !toolLower.includes('crew_dispatch') &&
-      !toolLower.includes('message_crew')
-    ) {
-      continue;
-    }
-
-    if (step.args && typeof step.args === 'object') {
-      const argsObj = step.args as Record<string, unknown>;
-      matchRef(argsObj.crewId ?? argsObj.jamId, argsObj.crewCode ?? argsObj.code);
-    }
-
-    const rawOut = step.output?.trim();
-    if (!rawOut) continue;
-
-    let parsedOk = false;
-    try {
-      const parsed = JSON.parse(rawOut) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object') {
-        parsedOk = true;
-        if (Array.isArray(parsed.dispatched)) {
-          for (const item of parsed.dispatched) {
-            if (!item || typeof item !== 'object') continue;
-            const rec = item as Record<string, unknown>;
-            matchRef(rec.jamId ?? rec.crewId ?? rec.id, rec.code ?? rec.crewCode);
-          }
-        }
-        matchRef(
-          parsed.crewId ?? parsed.jamId ?? parsed.childJamId,
-          parsed.crewCode ?? parsed.code,
-        );
-      }
-    } catch {
-      // Fall back to regex matching for formatted/wrapped output strings
-    }
-
-    if (!parsedOk) {
-      const codeMatches = rawOut.match(/\bCREW-\d+\b/gi);
-      if (codeMatches) {
-        for (const c of codeMatches) {
-          addMatch(byCode.get(c.toUpperCase()));
-        }
-      }
-      const idMatches = rawOut.match(/\bjam_[a-z0-9]+\b/gi);
-      if (idMatches) {
-        for (const id of idMatches) {
-          addMatch(byId.get(id));
-        }
-      }
-    }
-  }
-
-  return matched;
-}
-
-/** Normalize UI EffortTier or raw value to real Antigravity ACP thought_level enum (`low | medium | high | xhigh`). */
-function toAcpThoughtLevel(raw?: string | null): 'low' | 'medium' | 'high' | 'xhigh' | undefined {
-  const val = (raw ?? '').trim().toLowerCase();
-  if (val === 'low') return 'low';
-  if (val === 'medium') return 'medium';
-  if (val === 'high') return 'high';
-  if (val === 'xhigh' || val === 'max') return 'xhigh';
-  return undefined;
-}
-
-/** Normalize ACP thought_level (`xhigh` / `high` / `medium` / `low`) to UI `EffortTier`. */
-function toEffortTier(raw?: string | null): EffortTier | undefined {
-  const val = (raw ?? '').trim().toLowerCase();
-  if (val === 'low') return 'low';
-  if (val === 'medium') return 'medium';
-  if (val === 'high') return 'high';
-  if (val === 'xhigh' || val === 'max') return 'max';
-  return undefined;
-}
-
 function mergeLocations(a?: AskLocation[], b?: AskLocation[]): AskLocation[] | undefined {
   if ((!a || a.length === 0) && (!b || b.length === 0)) return undefined;
   const out: AskLocation[] = [];
@@ -552,72 +390,14 @@ function isNativeDesktopWebView(): boolean {
 
 function hasOpenOverlayInDom(): boolean {
   if (typeof document === 'undefined') return false;
-  return Boolean(
-    document.querySelector(
-      '[role="dialog"], .modal-backdrop, .capy-modal-overlay, .cmd-palette-overlay, .sidebar-context-menu, .capy-header-menu',
-    ),
+  const matches = document.querySelectorAll(
+    '[role="dialog"]:not([aria-hidden="true"]), .modal-backdrop, .capy-modal-overlay, .cmd-palette-overlay, .sidebar-context-menu, .capy-header-menu, .capy-msg-menu, .capy-pane-picker, .capy-win-tab-menu, .lightbox-overlay, .capy-drawer-backdrop, .attach-popover, .model-popover',
   );
-}
-
-function getPermissionOptionMeta(opt: AskOption): {
-  decision: 'approve' | 'deny';
-  tone: 'allow-always' | 'allow' | 'deny';
-  scopeHint?: string;
-} {
-  const k = (opt.kind || '').toLowerCase();
-  const id = (opt.optionId || '').toLowerCase();
-  const decision = inferAskOptionDecision(opt);
-  if (decision === 'deny') {
-    const isAlways = k.includes('always') || id.includes('always');
-    return {
-      decision: 'deny',
-      tone: 'deny',
-      scopeHint: isAlways ? '本次会话始终拒绝' : '仅本次拒绝',
-    };
+  for (const el of matches) {
+    if (!el.closest('[aria-hidden="true"]')) return true;
   }
-  if (k.includes('always') || id.includes('always')) {
-    return {
-      decision: 'approve',
-      tone: 'allow-always',
-      scopeHint: '本次会话始终允许',
-    };
-  }
-  return {
-    decision: 'approve',
-    tone: 'allow',
-    scopeHint: '仅允许本次',
-  };
+  return false;
 }
-
-const TOOL_LABELS: Record<string, string> = {
-  read: 'Read',
-  read_file: 'Read',
-  view_file: 'Read',
-  write: 'Write',
-  write_file: 'Write',
-  write_to_file: 'Write',
-  edit: 'Edit',
-  edit_file: 'Edit',
-  replace_file_content: 'Edit',
-  multi_replace_file_content: 'Edit',
-  apply_patch: 'Patch',
-  bash: 'Run',
-  run_command: 'Run',
-  command_status: 'Command',
-  send_command_input: 'Input',
-  execute: 'Run',
-  grep_search: 'Search',
-  find_by_name: 'Find',
-  list_dir: 'List',
-  search_web: 'Search Web',
-  dispatch_crew: '派发船员',
-  crew_dispatch: '派发船员',
-  task_create: '创建任务',
-  task_update: '更新任务',
-  drive_read: '读取 Drive',
-  drive_write: '写入 Drive',
-  ask_user: '向你确认',
-};
 
 const TERMINAL_TOOL_NAMES = new Set([
   'bash',
@@ -631,34 +411,12 @@ const TERMINAL_TOOL_NAMES = new Set([
 
 const LONG_OUTPUT_PREVIEW_CHARS = 1800;
 
-function pathBasename(p?: string | null): string {
-  if (!p) return '';
-  const clean = p.replace(/[\\/]+$/, '');
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : clean;
-}
-
-function normalizePathCompare(p?: string | null): string {
-  return (p ?? '').trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
-}
-
-function isCaptainDrivePath(pathStr?: string | null, driveDir?: string | null): boolean {
-  const clean = (pathStr ?? '').trim();
-  if (!clean) return true;
-  if (driveDir && normalizePathCompare(clean) === normalizePathCompare(driveDir)) {
-    return true;
-  }
-  if (/[\\/]drives[\\/]cap_[a-z0-9]+(?:[\\/]|$)/i.test(clean)) {
-    return true;
-  }
-  const base = pathBasename(clean);
-  return /^cap_[0-9a-z]{10,}$/i.test(base);
-}
-
-function toFileUri(rawPath: string): string {
-  const slashPath = rawPath.replace(/\\/g, '/');
-  if (/^file:\/\//i.test(slashPath)) return slashPath;
-  return slashPath.startsWith('/') ? `file://${slashPath}` : `file:///${slashPath}`;
+function openFileWithFeedback(rawPath: string, line?: number): void {
+  const uri = toHostFileUri(rawPath, line);
+  if (!uri) return;
+  void bridge.openFileInHost(uri).catch((err) => {
+    emitCaptainToast(`打开文件失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+  });
 }
 
 function formatDurationMs(ms?: number): string {
@@ -669,86 +427,6 @@ function formatDurationMs(ms?: number): string {
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem === 0 ? `${min}m` : `${min}m ${rem}s`;
-}
-
-function formatTokens(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard
-      .writeText(text)
-      .then(() => true)
-      .catch(() => fallbackCopyPlain(text));
-  }
-  return Promise.resolve(fallbackCopyPlain(text));
-}
-
-function fallbackCopyPlain(text: string): boolean {
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-function summarizeArgs(args: unknown, fallbackSummary?: string): string {
-  if (fallbackSummary && fallbackSummary.trim()) {
-    const clean = fallbackSummary.trim().replace(/\s+/g, ' ');
-    return clean.length > 76 ? `${clean.slice(0, 76)}…` : clean;
-  }
-  if (!args) return '';
-  if (typeof args === 'string') {
-    const clean = args.trim().replace(/\s+/g, ' ');
-    return clean.length > 76 ? `${clean.slice(0, 76)}…` : clean;
-  }
-  if (typeof args === 'object') {
-    const obj = args as Record<string, unknown>;
-    const candidate =
-      obj.command ??
-      obj.cmd ??
-      obj.CommandLine ??
-      obj.path ??
-      obj.file_path ??
-      obj.Path ??
-      obj.TargetFile ??
-      obj.file ??
-      obj.pattern ??
-      obj.query ??
-      obj.Query ??
-      obj.url ??
-      obj.title ??
-      obj.text;
-    if (typeof candidate === 'string' && candidate.trim()) {
-      const clean = candidate.trim().replace(/\s+/g, ' ');
-      return clean.length > 76 ? `${clean.slice(0, 76)}…` : clean;
-    }
-    const entries = Object.entries(obj).filter(([, v]) => v !== undefined && v !== null);
-    if (entries.length === 0) return '';
-    const preview = entries
-      .slice(0, 2)
-      .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
-      .join(' · ');
-    return preview.length > 76 ? `${preview.slice(0, 76)}…` : preview;
-  }
-  return String(args).slice(0, 76);
 }
 
 function formatKeyParams(args: unknown): Array<{ label: string; value: string }> {
@@ -795,64 +473,10 @@ function formatKeyParams(args: unknown): Array<{ label: string; value: string }>
   return rows;
 }
 
-function findSlashCommandAtStart(value: string): { query: string } | null {
-  const match = /^\/([^\s]*)$/.exec(value);
-  return match ? { query: match[1] ?? '' } : null;
-}
-
-type RunStageKey =
-  | 'queued'
-  | 'waiting_first_token'
-  | 'thinking'
-  | 'running_tool'
-  | 'waiting_approval';
-
-const RUN_STAGE_META: Record<
-  RunStageKey,
-  { label: string; badgeClass: string; defaultHint: string }
-> = {
-  queued: {
-    label: '排队中',
-    badgeClass: 'badge',
-    defaultHint: '消息已提交，正在等待调度启动…',
-  },
-  waiting_first_token: {
-    label: '等待首字',
-    badgeClass: 'badge primary',
-    defaultHint: '会话已启动，等待模型或远程节点返回首字…',
-  },
-  thinking: {
-    label: '思考中',
-    badgeClass: 'badge primary',
-    defaultHint: '模型正在深度推理思考…',
-  },
-  running_tool: {
-    label: '执行工具中',
-    badgeClass: 'badge primary',
-    defaultHint: '正在执行工具调用…',
-  },
-  waiting_approval: {
-    label: '等待审批',
-    badgeClass: 'badge warning',
-    defaultHint: '等待你在下方确认权限或补充澄清…',
-  },
-};
+type RunStageKey = ActivityStage;
 
 function inferAskOptionDecision(opt: AskOption): 'approve' | 'deny' {
-  const k = opt.kind.toLowerCase();
-  const n = opt.name.toLowerCase();
-  if (
-    k.includes('reject') ||
-    k.includes('deny') ||
-    k.includes('cancel') ||
-    n.includes('deny') ||
-    n.includes('reject') ||
-    n.includes('拒绝') ||
-    n.includes('取消')
-  ) {
-    return 'deny';
-  }
-  return 'approve';
+  return inferAskOptionDecisionEnhanced(opt) === 'reject' ? 'deny' : 'approve';
 }
 
 function isThinkingStep(step: DeltaStepPayload): boolean {
@@ -891,21 +515,81 @@ function isInternalHiddenEvent(ev: EventRecord): boolean {
   return false;
 }
 
-interface DiffLineEntry {
-  kind: 'add' | 'del' | 'hunk' | 'ctx';
+export type DiffLineKind = 'add' | 'del' | 'hunk' | 'ctx';
+
+export interface DiffLineEntry {
+  kind: DiffLineKind;
   text: string;
 }
 
+/** Classify a unified diff line into semantic display kind. */
+export function classifyDiffLineKind(line: string, headerAsHunk = false): DiffLineKind {
+  if (line.startsWith('@@')) return 'hunk';
+  if (line.startsWith('+++') || line.startsWith('---')) {
+    return headerAsHunk ? 'hunk' : 'ctx';
+  }
+  if (line.startsWith('+')) return 'add';
+  if (line.startsWith('-')) return 'del';
+  return 'ctx';
+}
+
+/** Resolve target crew ID by explicit ID or case-insensitive crew code. */
+export function resolveGenUiCrewTarget(
+  crewList: Jam[],
+  crewId?: string,
+  crewCode?: string,
+): string {
+  const direct = crewId?.trim() || '';
+  if (direct) return direct;
+  if (!crewCode) return '';
+  const codeUpper = crewCode.trim().toUpperCase();
+  return crewList.find((c) => c.code.toUpperCase() === codeUpper)?.id ?? '';
+}
+
+/** Resolve a GenUI file path against workspace/drive roots and open in host IDE. */
+export async function openGenUiFilePath(
+  rawPath: string,
+  workspacePath?: string,
+  driveDir?: string,
+): Promise<void> {
+  const resolved =
+    resolvePathAgainstBase(rawPath, workspacePath) ??
+    resolvePathAgainstBase(rawPath, driveDir) ??
+    rawPath;
+  await bridge.openFileInHost(toHostFileUri(resolved));
+}
+
+export const DiffLineList: React.FC<{
+  lines: ReadonlyArray<DiffLineEntry>;
+  maxLines?: number;
+  expanded?: boolean;
+  onExpand?: () => void;
+  expandLabel?: (remaining: number) => string;
+}> = React.memo(({ lines, maxLines, expanded = true, onExpand, expandLabel }) => {
+  const truncated = !expanded && maxLines !== undefined && lines.length > maxLines;
+  const visible = truncated ? lines.slice(0, maxLines) : lines;
+  return (
+    <>
+      {visible.map((line, idx) => (
+        <div key={idx} className={line.kind === 'ctx' ? 'diff-line' : `diff-line ${line.kind}`}>
+          {line.text || ' '}
+        </div>
+      ))}
+      {truncated && onExpand && maxLines !== undefined && (
+        <button type="button" className="step-diff-more" onClick={onExpand}>
+          {expandLabel ? expandLabel(lines.length - maxLines) : `展开剩余 ${lines.length - maxLines} 行`}
+        </button>
+      )}
+    </>
+  );
+});
+
 function buildDiffLinesFromPreview(preview: AskDiffPreview): DiffLineEntry[] {
   if (preview.diff && preview.diff.trim()) {
-    return preview.diff.replace(/\r\n?/g, '\n').split('\n').map((line) => {
-      if (line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---')) {
-        return { kind: 'hunk', text: line };
-      }
-      if (line.startsWith('+')) return { kind: 'add', text: line };
-      if (line.startsWith('-')) return { kind: 'del', text: line };
-      return { kind: 'ctx', text: line };
-    });
+    return preview.diff
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => ({ kind: classifyDiffLineKind(line, true), text: line }));
   }
   const oldLines = preview.oldText ? preview.oldText.replace(/\r\n?/g, '\n').split('\n') : [];
   const newLines = preview.newText ? preview.newText.replace(/\r\n?/g, '\n').split('\n') : [];
@@ -954,19 +638,6 @@ function extractStepDiffLines(args?: unknown, output?: string): DiffLineEntry[] 
   return null;
 }
 
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('读取图片失败'));
-    reader.readAsDataURL(file);
-  });
-}
-
 // ============================================================================
 // Sub-components
 // ============================================================================
@@ -978,16 +649,16 @@ const LocationPills: React.FC<{ locations?: AskLocation[] }> = React.memo(({ loc
       {locations.map((loc, idx) => {
         const base = pathBasename(loc.path) || loc.path;
         const label = loc.line ? `${base}:${loc.line}` : base;
-        const uri = toFileUri(loc.path) + (loc.line ? `#L${loc.line}` : '');
+        const uri = toHostFileUri(loc.path) + (loc.line ? `#L${loc.line}` : '');
         return (
           <a
             key={`${loc.path}-${loc.line ?? 0}-${idx}`}
             href={uri}
-            className="md-file-link step-location-pill"
+            className="step-location-pill"
             title={`${loc.path}${loc.line ? `:${loc.line}` : ''}（点击打开或复制路径）`}
             onClick={(e) => {
               e.preventDefault();
-              void bridge.openFileInHost(uri);
+              openFileWithFeedback(loc.path, loc.line);
             }}
           >
             <IconFile size={11} />
@@ -1026,20 +697,20 @@ const MessageAttachmentsRow: React.FC<{
           );
         }
           const rawPath = att.path || att.name;
-          const uri = att.path ? toFileUri(att.path) : undefined;
+          const uri = att.path ? toHostFileUri(att.path) : undefined;
           return uri ? (
             <a
               key={key}
               href={uri}
-              className="md-file-link msg-file-pill"
+              className="msg-file-pill"
               title={`${rawPath}（点击打开或复制路径）`}
               onClick={(e) => {
                 e.preventDefault();
-                void bridge.openFileInHost(uri);
+                openFileWithFeedback(att.path || rawPath);
               }}
             >
               <IconFile size={11.5} />
-              <span className="md-file-link-name">{att.name || pathBasename(rawPath)}</span>
+              <span>{att.name || pathBasename(rawPath)}</span>
             </a>
           ) : (
             <span key={key} className="msg-file-pill">
@@ -1052,29 +723,6 @@ const MessageAttachmentsRow: React.FC<{
     );
   },
 );
-
-const READ_TOOL_NAMES = new Set([
-  'read',
-  'read_file',
-  'view_file',
-  'grep_search',
-  'find_by_name',
-  'list_dir',
-  'drive_read',
-  'search_web',
-]);
-
-const WRITE_TOOL_NAMES = new Set([
-  'write',
-  'write_file',
-  'write_to_file',
-  'edit',
-  'edit_file',
-  'replace_file_content',
-  'multi_replace_file_content',
-  'apply_patch',
-  'drive_write',
-]);
 
 const StepDetailPanel: React.FC<{
   toolName?: string;
@@ -1098,7 +746,6 @@ const StepDetailPanel: React.FC<{
   onPreviewImage,
 }) => {
   const [expandedFull, setExpandedFull] = useState(false);
-  const [outputFilter, setOutputFilter] = useState('');
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -1113,34 +760,16 @@ const StepDetailPanel: React.FC<{
   const isTerminal = Boolean(toolName && TERMINAL_TOOL_NAMES.has(toolName.toLowerCase()));
 
   const fullText = (thinkingText ?? output ?? '').trim();
-  const outputLines = useMemo(() => (output ? output.replace(/\r\n?/g, '\n').split('\n') : []), [output]);
-  const showOutputSearch = !thinkingText && Boolean(output) && (output!.length > 500 || outputLines.length > 12);
-
-  const filteredOutputInfo = useMemo(() => {
-    if (!output) return { text: '', matchCount: 0, totalLines: 0 };
-    const q = outputFilter.trim().toLowerCase();
-    if (!q) {
-      return { text: fullText, matchCount: outputLines.length, totalLines: outputLines.length };
-    }
-    const matched = outputLines.filter((line) => line.toLowerCase().includes(q));
-    return {
-      text: matched.join('\n'),
-      matchCount: matched.length,
-      totalLines: outputLines.length,
-    };
-  }, [output, outputFilter, fullText, outputLines]);
-
-  const activeText = outputFilter.trim() && !thinkingText ? filteredOutputInfo.text : fullText;
-  const isLong = activeText.length > LONG_OUTPUT_PREVIEW_CHARS;
+  const isLong = fullText.length > LONG_OUTPUT_PREVIEW_CHARS;
   const displayedText =
-    isLong && !expandedFull && !outputFilter.trim()
-      ? `${activeText.slice(0, LONG_OUTPUT_PREVIEW_CHARS)}…`
-      : activeText;
+    isLong && !expandedFull
+      ? `${fullText.slice(0, LONG_OUTPUT_PREVIEW_CHARS)}…`
+      : fullText;
 
   const handleCopy = () => {
     const payload =
       fullText || (diffLines ? diffLines.map((l) => l.text).join('\n') : JSON.stringify(args ?? '', null, 2));
-    void copyTextToClipboard(payload).then((ok) => {
+    void copyTextSafe(payload).then((ok) => {
       if (!ok) return;
       setCopied(true);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -1154,24 +783,7 @@ const StepDetailPanel: React.FC<{
   return (
     <div className="step-detail-box">
       <div className="step-detail-actions">
-        {showOutputSearch && (
-          <div className="capy-step-filter-box">
-            <IconSearch size={11} />
-            <input
-              type="text"
-              className="capy-step-filter-input"
-              value={outputFilter}
-              onChange={(e) => setOutputFilter(e.target.value)}
-              placeholder="过滤输出关键词…"
-            />
-            {outputFilter.trim() && (
-              <span className="capy-step-filter-count">
-                {filteredOutputInfo.matchCount}/{filteredOutputInfo.totalLines}
-              </span>
-            )}
-          </div>
-        )}
-        {isLong && !outputFilter.trim() && (
+        {isLong && (
           <button
             type="button"
             className="step-mini-btn"
@@ -1214,20 +826,13 @@ const StepDetailPanel: React.FC<{
 
       {diffLines && diffLines.length > 0 && (
         <div className="step-diff-box">
-          {(expandedFull ? diffLines : diffLines.slice(0, 60)).map((line, idx) => (
-            <div key={idx} className={`diff-line ${line.kind === 'ctx' ? '' : line.kind}`}>
-              {line.text || ' '}
-            </div>
-          ))}
-          {!expandedFull && diffLines.length > 60 && (
-            <button
-              type="button"
-              className="step-diff-more"
-              onClick={() => setExpandedFull(true)}
-            >
-              还有 {diffLines.length - 60} 行变更 · 点击展开全部
-            </button>
-          )}
+          <DiffLineList
+            lines={diffLines}
+            maxLines={60}
+            expanded={expandedFull}
+            onExpand={() => setExpandedFull(true)}
+            expandLabel={(rem) => `还有 ${rem} 行变更 · 点击展开全部`}
+          />
         </div>
       )}
 
@@ -1237,8 +842,8 @@ const StepDetailPanel: React.FC<{
             {isTerminal && <IconTerminal size={11} />}
             <span>{isError ? '错误输出' : isTerminal ? '终端输出' : '输出'}</span>
           </div>
-          <pre className={`step-output-pre ${expandedFull || outputFilter.trim() ? 'expanded' : ''}`}>
-            {displayedText || (outputFilter.trim() ? '（无匹配该关键词的输出行）' : '')}
+          <pre className={`step-output-pre ${expandedFull ? 'expanded' : ''}`}>
+            {displayedText}
           </pre>
         </div>
       )}
@@ -1249,7 +854,6 @@ const StepDetailPanel: React.FC<{
 const CompactDiffPreview: React.FC<{ preview: AskDiffPreview }> = React.memo(({ preview }) => {
   const lines = useMemo(() => buildDiffLinesFromPreview(preview), [preview]);
   const [showAll, setShowAll] = useState(false);
-  const visible = showAll ? lines : lines.slice(0, 40);
 
   return (
     <div className="ask-diff-box">
@@ -1262,20 +866,13 @@ const CompactDiffPreview: React.FC<{ preview: AskDiffPreview }> = React.memo(({ 
         </div>
       )}
       <div className="ask-diff-body">
-        {visible.map((line, i) => (
-          <div key={i} className={`diff-line ${line.kind === 'ctx' ? '' : line.kind}`}>
-            {line.text || ' '}
-          </div>
-        ))}
-        {!showAll && lines.length > 40 && (
-          <button
-            type="button"
-            className="step-diff-more"
-            onClick={() => setShowAll(true)}
-          >
-            展开剩余 {lines.length - 40} 行 Diff
-          </button>
-        )}
+        <DiffLineList
+          lines={lines}
+          maxLines={40}
+          expanded={showAll}
+          onExpand={() => setShowAll(true)}
+          expandLabel={(rem) => `展开剩余 ${rem} 行 Diff`}
+        />
       </div>
     </div>
   );
@@ -1368,6 +965,63 @@ function buildTranscriptItems(events: EventRecord[]): TranscriptItem[] {
   return items;
 }
 
+function computeIsSilentHousekeeping(
+  rawReplyText: string,
+  hasSilentFlag: boolean,
+  isAutoWakeTurn: boolean,
+): boolean {
+  const strippedReply = rawReplyText.replace(/^\[SILENT\]\s*/i, '').trim();
+  let isSilent =
+    hasSilentFlag ||
+    (isAutoWakeTurn && rawReplyText.startsWith('[SILENT]')) ||
+    /^\[SILENT\](?:\s|$)/.test(rawReplyText);
+  if (
+    strippedReply.length > 220 ||
+    /(?:^|\n)#{1,4}\s|(?:^|\n)[-*]\s|```/.test(strippedReply)
+  ) {
+    isSilent = false;
+  }
+  return isSilent;
+}
+
+function inspectAssistantTurnForRhythm(events: EventRecord[]): {
+  isQuietOps: boolean;
+  hasActivityLine: boolean;
+} {
+  let totalDurationMs = 0;
+  let isAborted = false;
+  let hasSilentFlag = false;
+  let isAutoWakeTurn = false;
+  let hasStep = false;
+  const textSegments: string[] = [];
+
+  for (const ev of events) {
+    const p = ev.payload as ExtendedAssistantPayload | undefined;
+    if (!p) continue;
+    if (p.stopReason === 'aborted') isAborted = true;
+    if (p.silentHousekeeping === true) hasSilentFlag = true;
+    if (p.isAutoWake === true) isAutoWakeTurn = true;
+    if (p.durationMs && p.durationMs > 0) totalDurationMs += p.durationMs;
+
+    const blocks = Array.isArray(p.blocks) ? p.blocks : [];
+    for (const block of blocks) {
+      if (!block) continue;
+      if (block.type === 'thinking') {
+        if ((block.text ?? '').trim()) hasStep = true;
+      } else if (block.type === 'tool_use') {
+        hasStep = true;
+      } else if (block.type === 'text') {
+        if (block.text && block.text.trim()) textSegments.push(block.text);
+      }
+    }
+  }
+
+  const rawReplyText = textSegments.join('\n\n').trim();
+  const isQuietOps = computeIsSilentHousekeeping(rawReplyText, hasSilentFlag, isAutoWakeTurn);
+  const hasActivityLine = Boolean(formatDurationMs(totalDurationMs)) || hasStep || isAborted;
+  return { isQuietOps, hasActivityLine };
+}
+
 interface TurnStepEntry {
   kind: 'thinking' | 'tool';
   status: 'thinking' | 'running' | 'ok' | 'error' | 'aborted';
@@ -1383,6 +1037,73 @@ interface TurnStepEntry {
   isError?: boolean;
 }
 
+const StepRowEntry: React.FC<{
+  step: TurnStepEntry;
+  isLive?: boolean;
+  open: boolean;
+  onToggle: () => void;
+  workspacePath?: string;
+  driveDir?: string;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = React.memo(({ step, isLive = false, open, onToggle, workspacePath, driveDir, onPreviewImage }) => {
+  const expandable = Boolean(
+    step.thinkingText || step.args || step.output || step.locations?.length,
+  );
+  const stepDur = formatDurationMs(step.durationMs);
+  const isThink = step.kind === 'thinking';
+  const isRunning = step.status === 'running';
+  const titleText = isThink
+    ? isRunning
+      ? '思考中'
+      : stepDur
+        ? `思考 ${stepDur}`
+        : '已思考'
+    : step.title;
+
+  return (
+    <div className="capy-step-entry">
+      <div
+        className={`capy-step-row ${expandable ? 'clickable' : 'static'} ${open ? 'open' : ''}`}
+        onClick={() => expandable && onToggle()}
+      >
+        <span
+          className={`capy-step-title ${isRunning ? 'is-active' : ''} ${
+            isLive && isRunning ? 'capy-text-shimmer' : ''
+          }`}
+        >
+          {titleText}
+        </span>
+        {!isThink && step.paramSummary && (
+          <OverflowFadeText className="capy-step-target" title={step.paramSummary}>
+            {step.paramSummary}
+          </OverflowFadeText>
+        )}
+        {!isThink && stepDur && <span className="capy-step-dur">{stepDur}</span>}
+        {step.status === 'error' && <span className="capy-step-err">失败</span>}
+        {step.status === 'aborted' && <span className="capy-step-aborted">已中止</span>}
+        {expandable && (
+          <span className={`capy-step-chev ${open ? 'is-open' : ''}`} aria-hidden="true">
+            <IconChevRight size={14} />
+          </span>
+        )}
+      </div>
+      {open && expandable && (
+        <StepDetailPanel
+          toolName={step.toolName}
+          thinkingText={step.thinkingText}
+          args={step.args}
+          output={step.output}
+          locations={step.locations}
+          isError={step.isError}
+          workspacePath={workspacePath}
+          driveDir={driveDir}
+          onPreviewImage={onPreviewImage}
+        />
+      )}
+    </div>
+  );
+});
+
 const ExecutionStepsSummary: React.FC<{
   steps: TurnStepEntry[];
   isLive: boolean;
@@ -1393,9 +1114,7 @@ const ExecutionStepsSummary: React.FC<{
   startedAt?: string | null;
   durationMs?: number;
   isAborted?: boolean;
-  activeHint?: string;
   liveStage?: RunStageKey;
-  liveStageLabel?: string;
   pendingQueueCount?: number;
   workspacePath?: string;
   driveDir?: string;
@@ -1410,236 +1129,93 @@ const ExecutionStepsSummary: React.FC<{
   startedAt,
   durationMs,
   isAborted = false,
-  activeHint,
   liveStage,
-  liveStageLabel,
   pendingQueueCount = 0,
   workspacePath,
   driveDir,
   onPreviewImage,
 }) => {
-  const [stepQuery, setStepQuery] = useState('');
-
-  const stats = useMemo(() => {
-    let readCount = 0;
-    let writeCount = 0;
-    let cmdCount = 0;
-    let errorCount = 0;
+  const errorCount = useMemo(() => {
+    let count = 0;
     for (const s of steps) {
-      if (s.status === 'error') errorCount++;
-      if (s.kind !== 'tool') continue;
-      const name = (s.toolName ?? '').toLowerCase();
-      if (READ_TOOL_NAMES.has(name)) readCount++;
-      else if (WRITE_TOOL_NAMES.has(name)) writeCount++;
-      else if (TERMINAL_TOOL_NAMES.has(name)) cmdCount++;
+      if (s.status === 'error') count++;
     }
-    return { readCount, writeCount, cmdCount, errorCount };
+    return count;
   }, [steps]);
-
-  const filteredSteps = useMemo(() => {
-    const q = stepQuery.trim().toLowerCase();
-    if (!q) return steps;
-    return steps.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.toolName ?? '').toLowerCase().includes(q) ||
-        s.paramSummary.toLowerCase().includes(q) ||
-        (s.thinkingText ?? '').toLowerCase().includes(q) ||
-        (s.output ?? '').toLowerCase().includes(q),
-    );
-  }, [steps, stepQuery]);
 
   const durLabel = formatDurationMs(durationMs);
   const canExpand = steps.length > 0;
-  const showSearch = steps.length >= 4 || steps.some((s) => (s.output?.length ?? 0) > 400);
 
   if (!isLive && steps.length === 0 && !durLabel && !isAborted) {
     return null;
   }
 
+  const activityState = isLive
+    ? {
+        kind: 'working' as const,
+        stage: liveStage ?? 'thinking',
+        startedAt: startedAt || new Date().toISOString(),
+        pendingQueueCount,
+        errorCount,
+      }
+    : {
+        kind: 'settled' as const,
+        durationLabel: durLabel || undefined,
+        stepCount: steps.length,
+        errorCount,
+        isAborted,
+      };
+
   return (
-    <div className="turn-steps-wrap capy-exec-capsule">
-      <div className="capy-exec-capsule-bar">
-        <button
-          type="button"
-          className={`capy-exec-capsule-row ${isOpen ? 'open' : ''} ${isLive ? 'live' : ''} ${
-            stats.errorCount > 0 ? 'has-error' : ''
-          }`}
-          disabled={!canExpand}
-          onClick={() => canExpand && onToggleOpen()}
-          title={canExpand ? (isOpen ? '收起执行过程' : '展开查看执行步骤与思考过程') : undefined}
-        >
-          <span className="capy-exec-status-icon" aria-hidden="true">
-            {isLive ? (
-              <DotMatrix3x3 small />
-            ) : stats.errorCount > 0 ? (
-              <span className="turn-error-dot">✕</span>
-            ) : isAborted ? (
-              <span className="capy-exec-warn-dot" />
-            ) : (
-              <IconCheck size={11.5} />
-            )}
-          </span>
-
-          <span
-            className="capy-exec-label"
-            data-run-stage={isLive ? liveStage : undefined}
-            style={
-              isLive && liveStage === 'waiting_approval'
-                ? { color: 'var(--warning)' }
-                : undefined
-            }
-          >
-            {isLive
-              ? liveStageLabel || '执行中'
-              : isAborted
-                ? '已中止'
-                : stats.errorCount > 0
-                  ? '部分失败'
-                  : '执行过程'}
-          </span>
-
-          <span className="capy-exec-capsule-stats">
-            {steps.length > 0 && <span className="capy-exec-stat">{steps.length} 步</span>}
-            {stats.readCount > 0 && <span className="capy-exec-stat">读 {stats.readCount}</span>}
-            {stats.writeCount > 0 && <span className="capy-exec-stat">改 {stats.writeCount}</span>}
-            {stats.cmdCount > 0 && <span className="capy-exec-stat">命令 {stats.cmdCount}</span>}
-            {stats.errorCount > 0 && (
-              <span className="capy-exec-stat danger">{stats.errorCount} 失败</span>
-            )}
-            {isLive && pendingQueueCount > 0 && (
-              <span className="capy-exec-stat">{pendingQueueCount} 条排队中</span>
-            )}
-            {isLive && startedAt ? (
-              <span className="capy-exec-stat is-dur">
-                <LiveTimer startedAt={startedAt} />
-              </span>
-            ) : durLabel ? (
-              <span className="capy-exec-stat is-dur">{durLabel}</span>
-            ) : null}
-          </span>
-
-          {isLive && !isOpen && activeHint && (
-            <span className="capy-exec-live-hint mask-fade-r">{activeHint}</span>
-          )}
-
-          {canExpand && (
-            <span className="capy-exec-chev">
-              {isOpen ? <IconChevDown size={12} /> : <IconChevRight size={12} />}
-            </span>
-          )}
-        </button>
-
-        {isAborted && <span className="capy-aborted-badge">已中止</span>}
-      </div>
-
-      {isOpen && steps.length > 0 && (
+    <ActivityLine
+      state={activityState}
+      isOpen={isOpen && steps.length > 0}
+      canExpand={canExpand}
+      onToggleOpen={onToggleOpen}
+    >
+      {steps.length > 0 && (
         <div className="capy-exec-body">
-          {showSearch && (
-            <div className="capy-exec-search-row">
-              <IconSearch size={12} />
-              <input
-                type="text"
-                className="capy-exec-search-input"
-                value={stepQuery}
-                onChange={(e) => setStepQuery(e.target.value)}
-                placeholder="筛选步骤名称、目标路径或输出内容…"
+          <div className={`capy-step-stream ${isLive ? 'live' : 'history'}`}>
+            {steps.map((step) => (
+              <StepRowEntry
+                key={step.key}
+                step={step}
+                isLive={isLive}
+                open={Boolean(expandedSteps[step.key])}
+                onToggle={() => onToggleStep(step.key)}
+                workspacePath={workspacePath}
+                driveDir={driveDir}
+                onPreviewImage={onPreviewImage}
               />
-              {stepQuery.trim() && (
-                <button
-                  type="button"
-                  className="step-mini-btn"
-                  onClick={() => setStepQuery('')}
-                >
-                  清空 ({filteredSteps.length}/{steps.length})
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="capy-step-stream history">
-            {filteredSteps.length === 0 ? (
-              <div className="capy-step-empty">没有匹配「{stepQuery}」的步骤</div>
-            ) : (
-              filteredSteps.map((step) => {
-                const open = Boolean(expandedSteps[step.key]);
-                const expandable = Boolean(
-                  step.thinkingText || step.args || step.output || step.locations?.length,
-                );
-                const stepDur = formatDurationMs(step.durationMs);
-                const isThink = step.kind === 'thinking';
-                const isRunning = step.status === 'running';
-                return (
-                  <div key={step.key} className="capy-step-entry">
-                    <div
-                      className={`capy-step-row ${expandable ? 'clickable' : 'static'} ${open ? 'open' : ''}`}
-                      onClick={() => expandable && onToggleStep(step.key)}
-                    >
-                      <span className={`capy-step-title ${isRunning ? 'is-active' : ''}`}>
-                        {isThink
-                          ? isRunning
-                            ? '思考中'
-                            : stepDur
-                              ? `思考 ${stepDur}`
-                              : '已思考'
-                          : step.title}
-                      </span>
-                      {!isThink && step.paramSummary && (
-                        <span className="capy-step-target" title={step.paramSummary}>
-                          {step.paramSummary}
-                        </span>
-                      )}
-                      {!isThink && stepDur && (
-                        <span className="capy-step-dur">{stepDur}</span>
-                      )}
-                      {isRunning && !isThink && (
-                        <span className="capy-step-running">运行中</span>
-                      )}
-                      {step.status === 'error' && (
-                        <span className="capy-step-err">失败</span>
-                      )}
-                      {step.status === 'aborted' && (
-                        <span className="capy-step-aborted">已中止</span>
-                      )}
-                    </div>
-                    {open && expandable && (
-                      <StepDetailPanel
-                        toolName={step.toolName}
-                        thinkingText={step.thinkingText}
-                        args={step.args}
-                        output={step.output}
-                        locations={step.locations}
-                        isError={step.isError}
-                        workspacePath={workspacePath}
-                        driveDir={driveDir}
-                        onPreviewImage={onPreviewImage}
-                      />
-                    )}
-                  </div>
-                );
-              })
-            )}
+            ))}
           </div>
         </div>
       )}
-    </div>
+    </ActivityLine>
   );
 });
+
+interface AssistantReplySegment {
+  key: string;
+  text: string;
+  ts: string;
+  modelLabel?: string;
+  inputTokens: number;
+  outputTokens: number;
+  hasUsage: boolean;
+  durLabel: string;
+}
 
 const AssistantTurnGroupRow: React.FC<{
   jamId: JamId;
   jamCode?: string;
   group: Extract<TranscriptItem, { kind: 'assistant_turn' }>;
-  isLastTurn: boolean;
-  defaultStepsOpen?: boolean;
   toolResultsByCallId: Map<string, ToolResultWithLocations>;
   modelDisplayById: Map<string, string>;
-  crewList?: Jam[];
   canRegenerate?: boolean;
   canExcerptToNotes?: boolean;
   workspacePath?: string;
   driveDir?: string;
-  onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
   onGenUiAction?: (action: GenUiHostAction) => void;
   onPreviewImage?: (src: string, alt?: string) => void;
   onQuoteReply?: (replyText: string) => void;
@@ -1650,16 +1226,12 @@ const AssistantTurnGroupRow: React.FC<{
     jamId,
     jamCode,
     group,
-    isLastTurn,
-    defaultStepsOpen = false,
     toolResultsByCallId,
     modelDisplayById,
-    crewList,
     canRegenerate = true,
     canExcerptToNotes = false,
     workspacePath,
     driveDir,
-    onSelectCrew,
     onGenUiAction,
     onPreviewImage,
     onQuoteReply,
@@ -1669,26 +1241,16 @@ const AssistantTurnGroupRow: React.FC<{
   const firstEv = group.events[0];
   const anchorId = `ev-${jamId}-${firstEv.seq}`;
   const groupKey = `${anchorId}:turn-steps`;
-  const [groupOpen, setGroupOpen] = useState<boolean>(defaultStepsOpen);
+  const [groupOpen, setGroupOpen] = useState<boolean>(false);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const onToggleStep = useCallback((key: string) => {
     setExpandedSteps((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
-  const [copiedReply, setCopiedReply] = useState(false);
-  const [excerptState, setExcerptState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const copyTimerRef = useRef<number | null>(null);
-  const excerptTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      if (excerptTimerRef.current !== null) window.clearTimeout(excerptTimerRef.current);
-    };
   }, []);
 
   const computed = useMemo(() => {
     const steps: TurnStepEntry[] = [];
     const textSegments: string[] = [];
+    const replySegments: AssistantReplySegment[] = [];
     let totalDurationMs = 0;
     let totalIn = 0;
     let totalOut = 0;
@@ -1710,13 +1272,17 @@ const AssistantTurnGroupRow: React.FC<{
         totalIn += p.usage.inputTokens ?? 0;
         totalOut += p.usage.outputTokens ?? 0;
       }
+      let evModelId = modelId;
       if (typeof p.model === 'string' && p.model) {
         modelId = p.model;
+        evModelId = p.model;
       } else if (p.model && typeof p.model === 'object' && p.model.modelId) {
         modelId = p.model.modelId;
+        evModelId = p.model.modelId;
       }
 
       let thinkIdx = 0;
+      const evTextChunks: string[] = [];
       const blocks = Array.isArray(p.blocks) ? p.blocks : [];
       for (const block of blocks) {
         if (!block) continue;
@@ -1728,7 +1294,7 @@ const AssistantTurnGroupRow: React.FC<{
             status: 'thinking',
             key: `${anchorId}:ev${ev.seq}:think:${thinkIdx++}`,
             title: '思考',
-            paramSummary: summarizeArgs(undefined, cleanThink.split('\n')[0]),
+            paramSummary: cleanToolSummary(undefined, cleanThink.split('\n')[0]),
             thinkingText: cleanThink,
           });
         } else if (block.type === 'tool_use') {
@@ -1752,8 +1318,8 @@ const AssistantTurnGroupRow: React.FC<{
             status: stepStatus,
             key: `${anchorId}:tool:${block.toolCallId || `${ev.seq}-${steps.length}`}`,
             toolName: block.toolName,
-            title: TOOL_LABELS[block.toolName] || block.toolName || '工具调用',
-            paramSummary: summarizeArgs(block.args, block.summary),
+            title: formatToolDisplayName(block.toolName),
+            paramSummary: cleanToolSummary(block.args, block.summary, block.toolName),
             durationMs: res?.durationMs ?? block.durationMs,
             args: block.args,
             output: outputStr,
@@ -1761,7 +1327,29 @@ const AssistantTurnGroupRow: React.FC<{
             isError: stepStatus === 'error',
           });
         } else if (block.type === 'text') {
-          if (block.text && block.text.trim()) textSegments.push(block.text);
+          if (block.text && block.text.trim()) {
+            textSegments.push(block.text);
+            evTextChunks.push(block.text);
+          }
+        }
+      }
+
+      if (evTextChunks.length > 0) {
+        const segText = evTextChunks.join('\n\n').replace(/^\[SILENT\]\s*/i, '').trim();
+        if (segText) {
+          const evModelLabel = evModelId
+            ? modelDisplayById.get(evModelId) ?? findAntigravityModel(evModelId)?.displayName ?? evModelId
+            : undefined;
+          replySegments.push({
+            key: `seg-${ev.seq}`,
+            text: segText,
+            ts: formatChatTimestamp(ev.ts),
+            modelLabel: evModelLabel,
+            inputTokens: p.usage?.inputTokens ?? 0,
+            outputTokens: p.usage?.outputTokens ?? 0,
+            hasUsage: Boolean(p.usage),
+            durLabel: formatDurationMs(p.durationMs),
+          });
         }
       }
     }
@@ -1773,16 +1361,11 @@ const AssistantTurnGroupRow: React.FC<{
       : undefined;
     const rawReplyText = textSegments.join('\n\n').trim();
     const strippedReply = rawReplyText.replace(/^\[SILENT\]\s*/i, '').trim();
-    let isSilentHousekeeping =
-      hasSilentFlag ||
-      (isAutoWakeTurn && rawReplyText.startsWith('[SILENT]')) ||
-      /^\[SILENT\](?:\s|$)/.test(rawReplyText);
-    if (
-      strippedReply.length > 220 ||
-      /(?:^|\n)#{1,4}\s|(?:^|\n)[-*]\s|```/.test(strippedReply)
-    ) {
-      isSilentHousekeeping = false;
-    }
+    const isSilentHousekeeping = computeIsSilentHousekeeping(
+      rawReplyText,
+      hasSilentFlag,
+      isAutoWakeTurn,
+    );
     const replyText =
       isSilentHousekeeping || /^\[SILENT\](?:\s|$)/i.test(rawReplyText)
         ? strippedReply
@@ -1800,6 +1383,7 @@ const AssistantTurnGroupRow: React.FC<{
       isAbortedTurn,
       isSilentHousekeeping,
       replyText,
+      replySegments,
     };
   }, [group.events, toolResultsByCallId, anchorId, modelDisplayById]);
 
@@ -1815,63 +1399,8 @@ const AssistantTurnGroupRow: React.FC<{
     isAbortedTurn,
     isSilentHousekeeping,
     replyText,
+    replySegments,
   } = computed;
-
-  const hoistedCrews = useMemo(
-    () => (onSelectCrew ? extractHoistedCrews(steps, crewList) : []),
-    [crewList, onSelectCrew, steps],
-  );
-
-  const renderHoistedCrewChips = () => {
-    if (hoistedCrews.length === 0 || !onSelectCrew) return null;
-    return (
-      <div className="capy-hoisted-crew-list">
-        {hoistedCrews.map((crew) => {
-          const isWorkingCrew = crew.status === 'working';
-          const dotTone =
-            crew.status === 'done'
-              ? 'success'
-              : crew.status === 'error'
-                ? 'danger'
-                : crew.status === 'waiting'
-                  ? 'warning'
-                  : '';
-          const stateText =
-            crew.status === 'working'
-              ? '运行中'
-              : crew.status === 'waiting'
-                ? '待确认'
-                : crew.status === 'done'
-                  ? '已完成'
-                  : crew.status === 'error'
-                    ? '失败'
-                    : crew.status === 'archived'
-                      ? '已归档'
-                      : '已就绪';
-          return (
-            <button
-              key={crew.id}
-              type="button"
-              className={`capy-hoisted-crew-chip is-${crew.status}`}
-              onClick={() => onSelectCrew(crew.id, false)}
-              title={`点击在右侧分屏打开 ${crew.code} 对话`}
-            >
-              {isWorkingCrew ? (
-                <DotMatrix3x3 small />
-              ) : (
-                <span className={`crew-line-dot ${dotTone}`} aria-hidden="true" />
-              )}
-              <span className="crew-line-code">{crew.code}</span>
-              <span className="capy-hoisted-crew-title">{crew.title || '船员任务'}</span>
-              <span className="capy-hoisted-crew-action">
-                {stateText} · 查看会话 ›
-              </span>
-            </button>
-          );
-        })}
-      </div>
-    );
-  };
 
   if (isSilentHousekeeping) {
     const canExpandQuiet = steps.length > 0 || Boolean(replyText);
@@ -1882,73 +1411,36 @@ const AssistantTurnGroupRow: React.FC<{
         : `后台同步${durLabel ? ` · ${durLabel}` : ''}`;
 
     return (
-      <div id={anchorId} className={`agent-turn is-quiet-ops ${isLastTurn ? 'last-turn' : ''}`}>
-        <div className="turn-steps-wrap is-quiet-ops">
-          <button
-            type="button"
-            className={`turn-duration-trigger is-quiet-ops ${groupOpen ? 'open' : ''}`}
-            disabled={!canExpandQuiet}
-            onClick={() => canExpandQuiet && setGroupOpen((v) => !v)}
-            title={canExpandQuiet ? '点击展开或收起后台操作详情' : undefined}
-          >
-            <span>{quietSummary}</span>
-            {errorStepCount > 0 && (
-              <span className="turn-duration-error">
-                ，{errorStepCount} 项失败
-                <span className="turn-error-dot" aria-hidden="true">✕</span>
-              </span>
-            )}
-            {quietPreview && !groupOpen && (
-              <span className="capy-quiet-ops-note">· {quietPreview}</span>
-            )}
-            {canExpandQuiet && (
-              groupOpen ? <IconChevDown size={11} /> : <IconChevRight size={11} />
-            )}
-          </button>
-          {isAbortedTurn && <span className="capy-aborted-badge">已中止</span>}
-
-          {groupOpen && replyText && (
-            <div className="capy-quiet-ops-note">{replyText}</div>
-          )}
-          {groupOpen && steps.length > 0 && (
+      <div id={anchorId} className="agent-turn is-quiet-ops">
+        <ActivityLine
+          state={{
+            kind: 'settled',
+            customLabel: quietPreview && !groupOpen ? `${quietSummary} · ${quietPreview}` : quietSummary,
+            stepCount: steps.length,
+            errorCount: errorStepCount,
+            isAborted: isAbortedTurn,
+          }}
+          isOpen={groupOpen && canExpandQuiet}
+          canExpand={canExpandQuiet}
+          onToggleOpen={() => setGroupOpen((v) => !v)}
+        >
+          {replyText && <div className="capy-quiet-ops-note">{replyText}</div>}
+          {steps.length > 0 && (
             <div className="capy-step-stream history">
-              {steps.map((step) => {
-                const open = Boolean(expandedSteps[step.key]);
-                const expandable = Boolean(
-                  step.thinkingText || step.args || step.output || step.locations?.length,
-                );
-                return (
-                  <div key={step.key} className="capy-step-entry">
-                    <div
-                      className={`capy-step-row ${expandable ? 'clickable' : 'static'} ${open ? 'open' : ''}`}
-                      onClick={() => expandable && onToggleStep(step.key)}
-                    >
-                      <span className="capy-step-title">{step.title}</span>
-                      {step.paramSummary && (
-                        <span className="capy-step-target">{step.paramSummary}</span>
-                      )}
-                    </div>
-                    {open && expandable && (
-                      <StepDetailPanel
-                        toolName={step.toolName}
-                        thinkingText={step.thinkingText}
-                        args={step.args}
-                        output={step.output}
-                        locations={step.locations}
-                        isError={step.isError}
-                        workspacePath={workspacePath}
-                        driveDir={driveDir}
-                        onPreviewImage={onPreviewImage}
-                      />
-                    )}
-                  </div>
-                );
-              })}
+              {steps.map((step) => (
+                <StepRowEntry
+                  key={step.key}
+                  step={step}
+                  open={Boolean(expandedSteps[step.key])}
+                  onToggle={() => onToggleStep(step.key)}
+                  workspacePath={workspacePath}
+                  driveDir={driveDir}
+                  onPreviewImage={onPreviewImage}
+                />
+              ))}
             </div>
           )}
-        </div>
-
-        {renderHoistedCrewChips()}
+        </ActivityLine>
       </div>
     );
   }
@@ -1966,8 +1458,10 @@ const AssistantTurnGroupRow: React.FC<{
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const formattedTs = formatChatTimestamp(group.ts);
+
   return (
-    <div id={anchorId} className={`agent-turn ${isLastTurn ? 'last-turn' : ''}`}>
+    <div id={anchorId} className="agent-turn">
       <ExecutionStepsSummary
         key={groupKey}
         steps={steps}
@@ -1983,267 +1477,58 @@ const AssistantTurnGroupRow: React.FC<{
         onPreviewImage={onPreviewImage}
       />
 
-      {renderHoistedCrewChips()}
-
-      {replyText && (
-        <Markdown
-          text={replyText}
-          onGenUiAction={onGenUiAction}
-          onPreviewImage={onPreviewImage}
-          workspacePath={workspacePath}
-          driveDir={driveDir}
-          stateScopeKey={`${jamId}:${anchorId}`}
-          headingIdPrefix={anchorId}
-        />
-      )}
-
-      {(modelLabel || hasUsage || replyText || isAbortedTurn) && (
-        <div className="turn-meta-foot">
-          {modelLabel && <span>{modelLabel}</span>}
-          {hasUsage && (
-            <span>
-              输入 {formatTokens(totalIn)} / 输出 {formatTokens(totalOut)}
-            </span>
-          )}
-          {isAbortedTurn && !replyText && (
-            <span className="capy-aborted-badge">本轮已中止</span>
-          )}
-          <div className="turn-foot-actions">
-            {replyText && onQuoteReply && (
-              <button
-                type="button"
-                className="turn-foot-btn"
-                title="引用此回复到输入框"
-                onClick={() => onQuoteReply(replyText)}
-              >
-                <span>引用</span>
-              </button>
-            )}
-            {group.lastUserPrompt && onRegenerateTurn && (
-              <button
-                type="button"
-                className="turn-foot-btn"
-                disabled={!canRegenerate}
-                title="使用同一条用户指令重新生成本轮"
-                onClick={() => onRegenerateTurn(group.lastUserPrompt!)}
-              >
-                <IconRefresh size={11} />
-                <span>重新生成</span>
-              </button>
-            )}
-            {replyText && canExcerptToNotes && onExcerptToNotes && (
-              <button
-                type="button"
-                className={`turn-foot-btn ${excerptState === 'saved' ? 'copied' : ''}`}
-                disabled={excerptState === 'saving'}
-                title="追加摘录到船长 Drive 的 NOTES.md"
-                onClick={() => {
-                  setExcerptState('saving');
-                  void onExcerptToNotes(replyText).then((ok) => {
-                    setExcerptState(ok ? 'saved' : 'error');
-                    if (excerptTimerRef.current !== null) {
-                      window.clearTimeout(excerptTimerRef.current);
-                    }
-                    excerptTimerRef.current = window.setTimeout(() => {
-                      setExcerptState('idle');
-                      excerptTimerRef.current = null;
-                    }, 1800);
-                  });
+      {replySegments.length > 0 ? (
+        replySegments.map((seg, segIdx) => {
+          const isLastSeg = segIdx === replySegments.length - 1;
+          const segTs = seg.ts || formattedTs || undefined;
+          return (
+            <div key={seg.key} className="agent-message-wrap msg-rail-host">
+              <Markdown
+                text={seg.text}
+                onGenUiAction={onGenUiAction}
+                onPreviewImage={onPreviewImage}
+                workspacePath={workspacePath}
+                driveDir={driveDir}
+                stateScopeKey={`${jamId}:${anchorId}:${seg.key}`}
+                headingIdPrefix={segIdx === 0 ? anchorId : undefined}
+              />
+              {isLastSeg && isAbortedTurn && <div className="msg-interrupted-note">已中止</div>}
+              <MessageActionRail
+                timestamp={segTs}
+                copyText={seg.text}
+                copyTitle="复制回复"
+                onQuote={onQuoteReply ? () => onQuoteReply(seg.text) : undefined}
+                onRegenerate={
+                  group.lastUserPrompt && onRegenerateTurn
+                    ? () => onRegenerateTurn(group.lastUserPrompt!)
+                    : undefined
+                }
+                canRegenerate={canRegenerate}
+                onExcerptToNotes={
+                  canExcerptToNotes && onExcerptToNotes
+                    ? () => onExcerptToNotes(seg.text)
+                    : undefined
+                }
+                canExcerptToNotes={canExcerptToNotes}
+                onExportMarkdown={handleExportTurnMarkdown}
+                meta={{
+                  modelLabel: seg.modelLabel || modelLabel,
+                  inputTokens: seg.hasUsage ? seg.inputTokens : totalIn,
+                  outputTokens: seg.hasUsage ? seg.outputTokens : totalOut,
+                  hasUsage: seg.hasUsage || hasUsage,
+                  durationLabel: seg.durLabel || durLabel || undefined,
+                  timestamp: segTs,
                 }}
-              >
-                <span>
-                  {excerptState === 'saving'
-                    ? '摘录中…'
-                    : excerptState === 'saved'
-                      ? '✓ 已存 NOTES'
-                      : excerptState === 'error'
-                        ? '摘录失败'
-                        : '摘录到 NOTES'}
-                </span>
-              </button>
-            )}
-            {replyText && (
-              <button
-                type="button"
-                className="turn-foot-btn"
-                title="导出本条回复为 Markdown 文件"
-                onClick={handleExportTurnMarkdown}
-              >
-                <span>导出 MD</span>
-              </button>
-            )}
-            {replyText && (
-              <button
-                type="button"
-                className={`turn-copy-btn ${copiedReply ? 'copied' : ''}`}
-                title="复制回复内容"
-                onClick={() => {
-                  void copyTextToClipboard(replyText).then((ok) => {
-                    if (!ok) return;
-                    setCopiedReply(true);
-                    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-                    copyTimerRef.current = window.setTimeout(() => {
-                      setCopiedReply(false);
-                      copyTimerRef.current = null;
-                    }, 1600);
-                  });
-                }}
-              >
-                {copiedReply ? (
-                  <span>✓ 已复制</span>
-                ) : (
-                  <>
-                    <IconCopy size={11.5} />
-                    <span>复制</span>
-                  </>
-                )}
-              </button>
-            )}
+              />
+            </div>
+          );
+        })
+      ) : (
+        isAbortedTurn && (
+          <div className="agent-message-wrap">
+            <div className="msg-interrupted-note">已中止</div>
           </div>
-        </div>
-      )}
-    </div>
-  );
-});
-
-const CrewCompletionCard: React.FC<{
-  anchorId: string;
-  payload: Partial<ThreadCompletionEventPayload>;
-  workspacePath?: string;
-  driveDir?: string;
-  onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
-  onGenUiAction?: (action: GenUiHostAction) => void;
-  onPreviewImage?: (src: string, alt?: string) => void;
-}> = React.memo(({
-  anchorId,
-  payload,
-  workspacePath,
-  driveDir,
-  onSelectCrew,
-  onGenUiAction,
-  onPreviewImage,
-}) => {
-  const [expanded, setExpanded] = useState(false);
-  const crewId = payload.crewJamId || payload.childJamId || '';
-  const code = payload.crewCode || payload.threadCode || 'CREW';
-  const outcome = payload.outcome || 'completed';
-  const outcomeLabel =
-    outcome === 'completed'
-      ? '已完成'
-      : outcome === 'aborted'
-        ? '已中止'
-        : outcome === 'canceled'
-          ? '已取消'
-          : '失败';
-  const outcomeTone =
-    outcome === 'completed'
-      ? 'success'
-      : outcome === 'aborted' || outcome === 'canceled'
-        ? 'muted'
-        : 'danger';
-  const prs = Array.isArray(payload.pullRequests) ? payload.pullRequests : [];
-  const filesChanged =
-    payload.diffFilesCount ??
-    prs.reduce((sum, pr) => sum + (pr.filesChanged ?? 0), 0);
-  const titleText = (payload.title ?? '').trim();
-  const summaryText = (payload.summary ?? '').trim();
-  const previewText = stripMarkdownForPreview(summaryText, 360);
-  const hasDistinctSummary =
-    Boolean(previewText) && previewText !== titleText && summaryText !== titleText;
-  const isLongSummary =
-    Boolean(summaryText) &&
-    (summaryText.includes('\n') ||
-      summaryText.length > 100 ||
-      previewText !== summaryText);
-
-  return (
-    <div id={anchorId} className="crew-completion-line">
-      <div
-        className="crew-completion-row"
-        onClick={() => {
-          if (crewId && onSelectCrew) {
-            onSelectCrew(crewId, false);
-          } else if (isLongSummary) {
-            setExpanded((v) => !v);
-          }
-        }}
-        role={crewId && onSelectCrew ? 'button' : undefined}
-        tabIndex={crewId && onSelectCrew ? 0 : undefined}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && crewId && onSelectCrew) {
-            onSelectCrew(crewId, false);
-          }
-        }}
-      >
-        <span className={`crew-line-dot ${outcomeTone}`} aria-hidden="true" />
-        <span className="crew-line-code">{code}</span>
-        <span className={`crew-line-state ${outcomeTone}`}>{outcomeLabel}</span>
-        <span className="crew-line-text mask-fade-r">
-          {titleText ? `· ${titleText}` : previewText || '船员任务回报'}
-        </span>
-        {filesChanged > 0 && (
-          <span className="crew-line-meta">{filesChanged} 文件</span>
-        )}
-        <div className="crew-line-actions" onClick={(e) => e.stopPropagation()}>
-          {crewId && onSelectCrew && (
-            <>
-              <button
-                type="button"
-                className="crew-line-link"
-                onClick={() => onSelectCrew(crewId, false)}
-              >
-                查看会话 ›
-              </button>
-              {filesChanged > 0 && (
-                <button
-                  type="button"
-                  className="crew-line-link"
-                  onClick={() => onSelectCrew(crewId, true)}
-                >
-                  Diff
-                </button>
-              )}
-            </>
-          )}
-          {isLongSummary && (
-            <button
-              type="button"
-              className="icon-btn sm"
-              title={expanded ? '收起摘要' : '展开完整摘要'}
-              onClick={() => setExpanded((v) => !v)}
-            >
-              {expanded ? <IconChevDown size={11} /> : <IconChevRight size={11} />}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {!expanded && hasDistinctSummary && (
-        <div
-          className="crew-completion-preview"
-          onClick={() => {
-            if (crewId && onSelectCrew) {
-              onSelectCrew(crewId, false);
-            } else if (isLongSummary) {
-              setExpanded(true);
-            }
-          }}
-        >
-          {previewText}
-        </div>
-      )}
-
-      {expanded && summaryText && (
-        <div className="crew-completion-expanded">
-          <Markdown
-            text={summaryText}
-            workspacePath={workspacePath}
-            driveDir={driveDir}
-            onGenUiAction={onGenUiAction}
-            onPreviewImage={onPreviewImage}
-            stateScopeKey={`${anchorId}:completion`}
-          />
-        </div>
+        )
       )}
     </div>
   );
@@ -2256,7 +1541,7 @@ const EventRow: React.FC<{
   workspacePath?: string;
   driveDir?: string;
   onRetryLastPrompt: (prompt: RetryPromptPayload) => void;
-  onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
+  onQuoteReply?: (text: string) => void;
   onOpenSettings?: () => void;
   onGenUiAction?: (action: GenUiHostAction) => void;
   onPreviewImage?: (src: string, alt?: string) => void;
@@ -2268,7 +1553,7 @@ const EventRow: React.FC<{
     workspacePath,
     driveDir,
     onRetryLastPrompt,
-    onSelectCrew,
+    onQuoteReply,
     onOpenSettings,
     onGenUiAction,
     onPreviewImage,
@@ -2279,10 +1564,24 @@ const EventRow: React.FC<{
       const p = event.payload as Partial<MessageEventPayload> | undefined;
       if (!p) return null;
       const actor = p.actor;
+      const formattedTs = formatChatTimestamp(event.ts);
+
       if (actor?.type === 'user') {
+        const userText = p.text ?? '';
         return (
           <div id={anchorId} className="user-row">
-            {p.text && <div className="user-capsule">{p.text}</div>}
+            {userText && (
+              <div className="user-bubble-wrap msg-rail-host">
+                <div className="user-capsule">{userText}</div>
+                <MessageActionRail
+                  timestamp={formattedTs || undefined}
+                  copyText={userText}
+                  copyTitle="复制消息"
+                  onQuote={onQuoteReply ? () => onQuoteReply(userText) : undefined}
+                  meta={formattedTs ? { timestamp: formattedTs } : undefined}
+                />
+              </div>
+            )}
             <MessageAttachmentsRow attachments={p.attachments} onPreviewImage={onPreviewImage} />
             {p.delivery === 'interrupt' && (
               <span className="user-meta">打断发送</span>
@@ -2295,21 +1594,31 @@ const EventRow: React.FC<{
         actor?.type === 'agent'
           ? actor.code || actor.jamId || '船员'
           : actor?.service || '系统';
+      const relText = p.text ?? '';
 
       return (
         <div id={anchorId} className="agent-turn">
           <div className="agent-rel-head">
             <span>↳ {senderLabel}</span>
           </div>
-          {p.text && (
-            <Markdown
-              text={p.text}
-              workspacePath={workspacePath}
-              driveDir={driveDir}
-              onGenUiAction={onGenUiAction}
-              onPreviewImage={onPreviewImage}
-              stateScopeKey={anchorId}
-            />
+          {relText && (
+            <div className="agent-message-wrap msg-rail-host">
+              <Markdown
+                text={relText}
+                workspacePath={workspacePath}
+                driveDir={driveDir}
+                onGenUiAction={onGenUiAction}
+                onPreviewImage={onPreviewImage}
+                stateScopeKey={anchorId}
+              />
+              <MessageActionRail
+                timestamp={formattedTs || undefined}
+                copyText={relText}
+                copyTitle="复制消息"
+                onQuote={onQuoteReply ? () => onQuoteReply(relText) : undefined}
+                meta={formattedTs ? { timestamp: formattedTs } : undefined}
+              />
+            </div>
           )}
           <MessageAttachmentsRow attachments={p.attachments} onPreviewImage={onPreviewImage} />
         </div>
@@ -2317,19 +1626,7 @@ const EventRow: React.FC<{
     }
 
     if (event.type === 'thread_completion') {
-      const p = event.payload as Partial<ThreadCompletionEventPayload> | undefined;
-      if (!p) return null;
-      return (
-        <CrewCompletionCard
-          anchorId={anchorId}
-          payload={p}
-          workspacePath={workspacePath}
-          driveDir={driveDir}
-          onSelectCrew={onSelectCrew}
-          onGenUiAction={onGenUiAction}
-          onPreviewImage={onPreviewImage}
-        />
-      );
+      return null;
     }
 
     if (event.type === 'compact') {
@@ -2367,32 +1664,36 @@ const EventRow: React.FC<{
     if (event.type === 'error') {
       const p = event.payload as Partial<ErrorEventPayload> | undefined;
       return (
-        <div id={anchorId} className="error-card">
-          <div className="error-card-top">
-            <div className="error-card-head">
-              <IconAlertCircle size={14} />
-              <span className="error-card-code">{p?.code || '执行出错'}</span>
-            </div>
-            <div className="error-card-actions">
-              {lastUserPrompt &&
-                (lastUserPrompt.text.trim() || (lastUserPrompt.attachments?.length ?? 0) > 0) && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => onRetryLastPrompt(lastUserPrompt)}
-                >
-                  <IconRefresh size={12} />
-                  <span>重试本轮</span>
-                </button>
-              )}
-              {onOpenSettings && (
-                <button type="button" className="btn sm ghost" onClick={onOpenSettings}>
-                  打开设置
-                </button>
-              )}
-            </div>
+        <div id={anchorId} className="error-card capy-error-card">
+          <div className="capy-error-card-icon" aria-hidden="true">
+            <IconAlertCircle size={16} />
           </div>
-          <div className="error-card-msg">{p?.message || '未知错误'}</div>
+          <div className="capy-error-card-body">
+            {p?.code && <div className="error-card-code">{p.code}</div>}
+            <div className="error-card-msg">{p?.message || '未知错误'}</div>
+            {(onOpenSettings ||
+              (lastUserPrompt &&
+                (lastUserPrompt.text.trim() || (lastUserPrompt.attachments?.length ?? 0) > 0))) && (
+              <div className="error-card-actions">
+                {lastUserPrompt &&
+                  (lastUserPrompt.text.trim() || (lastUserPrompt.attachments?.length ?? 0) > 0) && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => onRetryLastPrompt(lastUserPrompt)}
+                  >
+                    <IconRefresh size={12} />
+                    <span>重试本轮</span>
+                  </button>
+                )}
+                {onOpenSettings && (
+                  <button type="button" className="btn sm ghost" onClick={onOpenSettings}>
+                    打开设置
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       );
     }
@@ -2408,7 +1709,6 @@ const EventRow: React.FC<{
 const LiveStreamingTurn: React.FC<{
   jam: Jam;
   delta?: StreamDelta;
-  crewList?: Jam[];
   isOpen: boolean;
   onToggleOpen: () => void;
   hasSelfLiveAsk?: boolean;
@@ -2416,13 +1716,11 @@ const LiveStreamingTurn: React.FC<{
   fallbackStartedAt?: string | null;
   workspacePath?: string;
   driveDir?: string;
-  onSelectCrew?: (crewJamId: JamId, openDiff?: boolean) => void;
   onGenUiAction?: (action: GenUiHostAction) => void;
   onPreviewImage?: (src: string, alt?: string) => void;
 }> = React.memo(({
   jam,
   delta,
-  crewList,
   isOpen,
   onToggleOpen,
   hasSelfLiveAsk = false,
@@ -2430,7 +1728,6 @@ const LiveStreamingTurn: React.FC<{
   fallbackStartedAt,
   workspacePath,
   driveDir,
-  onSelectCrew,
   onGenUiAction,
   onPreviewImage,
 }) => {
@@ -2439,7 +1736,7 @@ const LiveStreamingTurn: React.FC<{
     setExpandedSteps((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
-  const items: StreamItem[] = useMemo(() => {
+  const items = useMemo<StreamItem[]>(() => {
     if (delta?.streamItems && delta.streamItems.length > 0) {
       return delta.streamItems;
     }
@@ -2462,10 +1759,9 @@ const LiveStreamingTurn: React.FC<{
     return fallback;
   }, [delta]);
 
-  const { steps, liveProse, activeHint, hasActiveTool, hasTailThinking } = useMemo(() => {
+  const { steps, liveProse, hasActiveTool, hasTailThinking } = useMemo(() => {
     const outSteps: TurnStepEntry[] = [];
     const proseSegments: string[] = [];
-    let currentHint = '';
     let activeToolFlag = false;
     let tailThinkingFlag = false;
 
@@ -2481,12 +1777,11 @@ const LiveStreamingTurn: React.FC<{
           status: isTail ? 'running' : 'thinking',
           key: `live-think:${jam.id}:${item.id}`,
           title: '思考',
-          paramSummary: summarizeArgs(undefined, cleanThink.split('\n')[0]),
+          paramSummary: cleanToolSummary(undefined, cleanThink.split('\n')[0]),
           thinkingText: cleanThink,
         });
         if (isTail) {
           tailThinkingFlag = true;
-          currentHint = '深度思考中…';
         }
       } else if (item.kind === 'tool') {
         const step = item.step;
@@ -2500,7 +1795,7 @@ const LiveStreamingTurn: React.FC<{
             key: `live-tool:${jam.id}:${item.id}`,
             toolName: step.toolName,
             title: '思考',
-            paramSummary: summarizeArgs(step.parameters, step.summary),
+            paramSummary: cleanToolSummary(step.parameters, step.summary),
             durationMs: step.durationMs,
             args: step.parameters,
             output: step.output,
@@ -2509,16 +1804,11 @@ const LiveStreamingTurn: React.FC<{
           });
           if (isActive && isTail) {
             tailThinkingFlag = true;
-            currentHint = '深度思考中…';
           }
         } else {
-          const label =
-            TOOL_LABELS[step.toolName ?? ''] ||
-            step.toolName ||
-            TOOL_LABELS[step.stepType] ||
-            step.stepType ||
-            '工具调用';
-          const paramSummary = summarizeArgs(step.parameters, step.summary);
+          const toolOrType = step.toolName || step.stepType;
+          const label = formatToolDisplayName(toolOrType);
+          const paramSummary = cleanToolSummary(step.parameters, step.summary, toolOrType);
           outSteps.push({
             kind: 'tool',
             status: isErr ? 'error' : isActive ? 'running' : 'ok',
@@ -2534,7 +1824,6 @@ const LiveStreamingTurn: React.FC<{
           });
           if (isActive) {
             activeToolFlag = true;
-            currentHint = paramSummary ? `${label} · ${paramSummary}` : label;
           }
         }
       } else if (item.kind === 'text') {
@@ -2542,24 +1831,17 @@ const LiveStreamingTurn: React.FC<{
       }
     }
 
-    if (!currentHint && delta?.tool && outSteps.length === 0) {
+    if (delta?.tool && outSteps.length === 0) {
       activeToolFlag = true;
-      currentHint = delta.tool.trim();
     }
 
     return {
       steps: outSteps,
       liveProse: proseSegments.join('\n\n'),
-      activeHint: currentHint,
       hasActiveTool: activeToolFlag,
       hasTailThinking: tailThinkingFlag,
     };
   }, [items, jam.id, delta?.tool]);
-
-  const hoistedCrews = useMemo(
-    () => (onSelectCrew ? extractHoistedCrews(steps, crewList) : []),
-    [crewList, onSelectCrew, steps],
-  );
 
   const liveStage: RunStageKey = hasSelfLiveAsk || jam.status === 'waiting'
     ? 'waiting_approval'
@@ -2570,15 +1852,6 @@ const LiveStreamingTurn: React.FC<{
         : !liveProse.trim() && steps.length === 0 && !delta?.tool?.trim()
           ? 'waiting_first_token'
           : 'thinking';
-  const liveStageLabel =
-    liveStage === 'thinking' && liveProse.trim() && !hasTailThinking
-      ? '输出回复中'
-      : RUN_STAGE_META[liveStage].label;
-  const resolvedHint =
-    liveStage === 'waiting_approval'
-      ? RUN_STAGE_META.waiting_approval.defaultHint
-      : activeHint ||
-        (liveProse.trim() ? '正在流式输出回复…' : RUN_STAGE_META[liveStage].defaultHint);
 
   const startedAt = jam.activeRunStartedAt || fallbackStartedAt || jam.updatedAt;
   const scopeId = delta?.runId ? `live:${jam.id}:${delta.runId}` : `live:${jam.id}`;
@@ -2588,44 +1861,20 @@ const LiveStreamingTurn: React.FC<{
       <ExecutionStepsSummary
         steps={steps}
         isLive={true}
-        isOpen={isOpen}
+        isOpen={isOpen && steps.length > 0}
         onToggleOpen={onToggleOpen}
         expandedSteps={expandedSteps}
         onToggleStep={onToggleStep}
         startedAt={startedAt}
-        activeHint={resolvedHint}
         liveStage={liveStage}
-        liveStageLabel={liveStageLabel}
         pendingQueueCount={pendingQueueCount}
         workspacePath={workspacePath}
         driveDir={driveDir}
         onPreviewImage={onPreviewImage}
       />
 
-      {hoistedCrews.length > 0 && onSelectCrew && (
-        <div className="capy-hoisted-crew-list">
-          {hoistedCrews.map((crew) => (
-            <button
-              key={crew.id}
-              type="button"
-              className={`capy-hoisted-crew-chip is-${crew.status}`}
-              onClick={() => onSelectCrew(crew.id, false)}
-            >
-              {crew.status === 'working' ? (
-                <DotMatrix3x3 small />
-              ) : (
-                <span className="crew-line-dot" aria-hidden="true" />
-              )}
-              <span className="crew-line-code">{crew.code}</span>
-              <span className="capy-hoisted-crew-title">{crew.title || '船员任务'}</span>
-              <span className="capy-hoisted-crew-action">查看会话 ›</span>
-            </button>
-          ))}
-        </div>
-      )}
-
       {liveProse.trim() && (
-        <div className="live-stream-text">
+        <div className="agent-message-wrap">
           <Markdown
             text={liveProse}
             streaming
@@ -2640,6 +1889,90 @@ const LiveStreamingTurn: React.FC<{
     </div>
   );
 });
+
+const LiveStreamingTurnSlot: React.FC<{
+  jam: Jam;
+  deltaOverride?: StreamDelta;
+  isOpen: boolean;
+  onToggleOpen: () => void;
+  hasSelfLiveAsk?: boolean;
+  pendingQueueCount?: number;
+  fallbackStartedAt?: string;
+  workspacePath?: string;
+  driveDir?: string;
+  onGenUiAction?: (action: GenUiHostAction) => void;
+  onPreviewImage?: (src: string, alt?: string) => void;
+  isNearBottomRef: React.MutableRefObject<boolean>;
+  isProgrammaticScrollRef: React.MutableRefObject<boolean>;
+  onScrollToBottom: (behavior?: ScrollBehavior) => void;
+}> = React.memo(({
+  jam,
+  deltaOverride,
+  isOpen,
+  onToggleOpen,
+  hasSelfLiveAsk = false,
+  pendingQueueCount = 0,
+  fallbackStartedAt,
+  workspacePath,
+  driveDir,
+  onGenUiAction,
+  onPreviewImage,
+  isNearBottomRef,
+  isProgrammaticScrollRef,
+  onScrollToBottom,
+}) => {
+  const subscribedDelta = useJamDelta(deltaOverride !== undefined ? null : jam.id);
+  const activeDelta = deltaOverride ?? subscribedDelta;
+  const scrollRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isNearBottomRef.current || isProgrammaticScrollRef.current) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (!isNearBottomRef.current || isProgrammaticScrollRef.current) return;
+      onScrollToBottom('auto');
+    });
+  }, [
+    jam.id,
+    activeDelta?.streamItems?.length,
+    activeDelta?.text,
+    activeDelta?.thinking,
+    activeDelta?.tool,
+    isNearBottomRef,
+    isProgrammaticScrollRef,
+    onScrollToBottom,
+  ]);
+
+  return (
+    <LiveStreamingTurn
+      jam={jam}
+      delta={activeDelta}
+      isOpen={isOpen}
+      onToggleOpen={onToggleOpen}
+      hasSelfLiveAsk={hasSelfLiveAsk}
+      pendingQueueCount={pendingQueueCount}
+      fallbackStartedAt={fallbackStartedAt}
+      workspacePath={workspacePath}
+      driveDir={driveDir}
+      onGenUiAction={onGenUiAction}
+      onPreviewImage={onPreviewImage}
+    />
+  );
+});
+
+const subscribeBridgeStore = (listener: () => void) => bridge.subscribe(listener);
+const getFalse = () => false;
+const getTrue = () => true;
 
 // ============================================================================
 // Main ChatPane Component
@@ -2677,6 +2010,8 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   delta,
   asks,
   worktree,
+  recentWorkspaces = [],
+  excludeAskJamId = null,
   settings,
   models,
   bridgeStatus: _bridgeStatus,
@@ -2684,7 +2019,6 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   workspaceBranch = null,
   onBindWorkspace,
   onSelectCrew,
-  onBackToCaptain,
   onOpenBridge,
   onOpenNeedsYou,
   onOpenSettings,
@@ -2694,8 +2028,22 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
 }) => {
   const subscribedEvents = useJamEvents(eventsProp === undefined ? jam.id : null);
   const events = eventsProp ?? subscribedEvents;
-  const subscribedDelta = useJamDelta(jam.id);
-  const activeDelta = delta ?? subscribedDelta;
+  const subscribeHydratedEvents = useCallback(
+    (listener: () => void) =>
+      eventsProp !== undefined ? () => undefined : bridge.subscribeEvents(jam.id, listener),
+    [eventsProp, jam.id],
+  );
+  const getHydratedSnapshot = useCallback(
+    () => (eventsProp !== undefined ? true : bridge.isEventsHydrated(jam.id)),
+    [eventsProp, jam.id],
+  );
+  const isEventsHydrated = useSyncExternalStore(
+    subscribeHydratedEvents,
+    getHydratedSnapshot,
+    getTrue,
+  );
+  const hasSubscribedDelta = useHasJamDelta(delta !== undefined ? null : jam.id);
+  const hasAnyDelta = Boolean(delta) || hasSubscribedDelta;
   const { draft, setDraft, restoreDraft, clearPersistedDraft } = useComposerDraft(jam.id);
   const [attachmentsByJam, setAttachmentsByJam] = useState<Record<JamId, ChatAttachment[]>>({});
   const attachments = attachmentsByJam[jam.id] ?? EMPTY_ATTACHMENTS;
@@ -2722,7 +2070,12 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     },
     [jam.id, setAttachmentsForJam],
   );
-  const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(() => bridge.hasMoreEvents(jam.id));
+  const getHasMoreOlderSnapshot = useCallback(() => bridge.hasMoreEvents(jam.id), [jam.id]);
+  const hasMoreOlder = useSyncExternalStore(
+    subscribeBridgeStore,
+    getHasMoreOlderSnapshot,
+    getFalse,
+  );
   const [loadingOlder, setLoadingOlder] = useState(false);
 
   // Popover states
@@ -2743,6 +2096,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState('');
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [mentionTruncated, setMentionTruncated] = useState(false);
   const [mentionDriveFiles, setMentionDriveFiles] = useState<DriveFileInfo[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [activeMentionIdx, setActiveMentionIdx] = useState(0);
@@ -2758,8 +2112,11 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   const [pendingQueueBusyId, setPendingQueueBusyId] = useState<string | null>(null);
   const [resumingCaptain, setResumingCaptain] = useState(false);
   const [releasingPerson, setReleasingPerson] = useState(false);
-  const [isCompacting, setIsCompacting] = useState(false);
   const [bindingWorkspace, setBindingWorkspace] = useState(false);
+  const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false);
+  const [savingOrchestratorConfig, setSavingOrchestratorConfig] = useState(false);
+  const [switchingAskAuto, setSwitchingAskAuto] = useState(false);
+  const [isComposing, setIsComposing] = useState(false);
 
   // Optimistic / UI states
   const [localModelOverride, setLocalModelOverride] = useState<string | null>(null);
@@ -2777,9 +2134,10 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   const [awaitingRunByJam, setAwaitingRunByJam] = useState<Record<string, AwaitingRunMeta>>({});
   const [lastSentPromptByJam, setLastSentPromptByJam] = useState<Record<string, RetryPromptPayload>>({});
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [unreadBelowCount, setUnreadBelowCount] = useState(0);
   const [isDragOver, setIsDragOver] = useState(false);
-  const [liveCapsuleOpen, setLiveCapsuleOpen] = useState(false);
-  const [fallbackLightbox, setFallbackLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  const [liveStepsCollapsed, setLiveStepsCollapsed] = useState(false);
+  const [dismissedWaitingKey, setDismissedWaitingKey] = useState<string | null>(null);
   const [pendingGenUiAction, setPendingGenUiAction] = useState<{
     text: string;
     label?: string;
@@ -2787,9 +2145,12 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
 
   // Refs
   const paneRootRef = useRef<HTMLElement>(null);
+  const paneBodyRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const minimapRailRef = useRef<HTMLDivElement>(null);
   const virtualTranscriptRef = useRef<VirtualTranscriptHandle>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const bottomWorkspaceBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isComposingRef = useRef(false);
   const isNearBottomRef = useRef(true);
@@ -2797,37 +2158,27 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   const smoothScrollTimerRef = useRef<number | null>(null);
   const runStartFallbackRef = useRef<Record<string, string>>({});
   const prevJamStatusRef = useRef<Record<string, string>>({});
+  const prevJamIdForUnreadRef = useRef<JamId>(jam.id);
+  const prevTailTranscriptKeyRef = useRef<string | null>(null);
+  const manualStepsToggleRef = useRef<Record<string, boolean>>({});
 
-  const popoverContainerRef = useRef<HTMLDivElement>(null);
+  const attachPopoverAnchorRef = useRef<HTMLDivElement>(null);
+  const modelPopoverAnchorRef = useRef<HTMLDivElement>(null);
+  const crewCapsuleAnchorRef = useRef<HTMLDivElement>(null);
+  const slashMenuRef = useRef<HTMLDivElement>(null);
+  const mentionMenuRef = useRef<HTMLDivElement>(null);
   const slashItemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const mentionItemRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const minimapCacheRef = useRef(createMinimapIndexCache());
   const minimapEntriesRef = useRef<MinimapEntry[]>([]);
   const minimapSpyRafRef = useRef<number | null>(null);
 
-  const handlePreviewImage = useCallback(
-    (src: string, alt?: string) => {
-      if (onPreviewImage) {
-        onPreviewImage(src, alt);
-        return;
-      }
-      setFallbackLightbox({ src, alt });
-    },
-    [onPreviewImage],
-  );
+  const onPreviewImageRef = useRef(onPreviewImage);
+  onPreviewImageRef.current = onPreviewImage;
 
-  useEffect(() => {
-    if (!fallbackLightbox) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setFallbackLightbox(null);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [fallbackLightbox]);
+  const handlePreviewImage = useCallback((src: string, alt?: string) => {
+    onPreviewImageRef.current?.(src, alt);
+  }, []);
 
   // Listen for global Ctrl+L focus composer CustomEvent
   useEffect(() => {
@@ -2859,18 +2210,10 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     };
   }, [jam.id, isCrewView]);
 
-  // Subscribe pagination hasMore state
+  // Restore per-jam manual collapse preference on switch
   useEffect(() => {
-    setHasMoreOlder(bridge.hasMoreEvents(jam.id));
-    return bridge.subscribe(() => {
-      const st = bridge.getState();
-      setHasMoreOlder(Boolean(st.eventsHasMore[jam.id]));
-    });
-  }, [jam.id]);
-
-  // Reset per-jam transient UI state on switch
-  useEffect(() => {
-    setLiveCapsuleOpen(false);
+    setLiveStepsCollapsed(Boolean(manualStepsToggleRef.current[jam.id]));
+    setUnreadBelowCount(0);
     setPendingGenUiAction(null);
   }, [jam.id]);
 
@@ -2902,10 +2245,16 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     const near = dist < 36;
     isNearBottomRef.current = near;
     setShowScrollBottom(!near);
+    if (near) {
+      setUnreadBelowCount(0);
+    }
   }, []);
 
   const scrollToBottom = useCallback(
     (behavior: ScrollBehavior = 'auto') => {
+      if (behavior === 'smooth') {
+        setUnreadBelowCount(0);
+      }
       if (virtualTranscriptRef.current) {
         virtualTranscriptRef.current.scrollToBottom(behavior);
         return;
@@ -2941,13 +2290,16 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     const near = dist < 36;
     isNearBottomRef.current = near;
     setShowScrollBottom(!near);
+    if (near) {
+      setUnreadBelowCount(0);
+    }
 
     if (minimapSpyRafRef.current !== null) return;
     minimapSpyRafRef.current = window.requestAnimationFrame(() => {
       minimapSpyRafRef.current = null;
       const cur = scrollRef.current;
       const entries = minimapEntriesRef.current;
-      if (!cur || entries.length < 2) return;
+      if (!cur || entries.length < 6) return;
       const curDist = cur.scrollHeight - cur.scrollTop - cur.clientHeight;
       if (curDist < 36) {
         setActiveMinimapId(entries[entries.length - 1].id);
@@ -3007,8 +2359,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     setLoadingOlder(true);
     setSendError(null);
     try {
-      const res = await bridge.loadOlderEvents(jam.id, 300);
-      setHasMoreOlder(res.hasMore);
+      await bridge.loadOlderEvents(jam.id, 300);
       if (el) {
         isProgrammaticScrollRef.current = true;
         isNearBottomRef.current = false;
@@ -3030,19 +2381,33 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     }
   }, [jam.id, loadingOlder, hasMoreOlder]);
 
-  // Auto-resize textarea
-  useLayoutEffect(() => {
+  const adjustTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    if (!draft || (draft.length <= 14 && !draft.includes('\n'))) {
-      if (el.style.height !== '24px') {
-        el.style.height = '24px';
+    if (!el.value) {
+      if (el.style.height !== '') {
+        el.style.height = '';
       }
       return;
     }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  }, [draft]);
+    el.style.height = `${Math.min(el.scrollHeight, 224)}px`;
+  }, []);
+
+  // Auto-resize textarea on draft change and container width resize (e.g. split pane)
+  useLayoutEffect(() => {
+    adjustTextareaHeight();
+  }, [draft, adjustTextareaHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      adjustTextareaHeight();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [adjustTextareaHeight]);
 
   // Reset transient UI state on jam switch
   useEffect(() => {
@@ -3054,6 +2419,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     setModelQuery('');
     setAttachMenuOpen(false);
     setAttachFilePickerMode(false);
+    setWorkspacePopoverOpen(false);
     setCrewCapsuleOpen(false);
     setSlashOpen(false);
     setMentionOpen(false);
@@ -3095,6 +2461,9 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     }
 
     if (jam.status === 'working' || jam.status === 'error' || jam.status === 'waiting') {
+      if (jam.status === 'working' && prevStatus !== 'working' && manualStepsToggleRef.current[jam.id] === undefined) {
+        setLiveStepsCollapsed(false);
+      }
       if (jam.status === 'working' && awaitingMeta && !runStartFallbackRef.current[jam.id]) {
         runStartFallbackRef.current[jam.id] = awaitingMeta.startedAt;
       }
@@ -3155,10 +2524,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     jam.id,
     lastEventSeq,
     currentOptimisticList.length,
-    activeDelta?.streamItems?.length,
-    activeDelta?.text,
-    activeDelta?.thinking,
-    activeDelta?.tool,
+    hasAnyDelta,
     scrollToBottom,
   ]);
 
@@ -3169,16 +2535,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         const trimmed = rawPath.trim();
         if (!trimmed) continue;
         try {
-          const preview = await bridge.readFilePreview(trimmed, 256 * 1024);
-          const att: ChatAttachment = {
-            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            kind: preview.isImage ? 'image' : 'file',
-            name: preview.name || pathBasename(trimmed),
-            path: preview.path || trimmed,
-            mimeType: preview.mimeType,
-            data: preview.isImage ? preview.data : preview.text,
-            size: preview.size,
-          };
+          const att = await loadAttachmentFromPath(trimmed);
           setAttachmentsForJam(targetJamId, (prev) => {
             if (prev.some((p) => p.path && p.path === att.path)) return prev;
             return [...prev, att];
@@ -3194,59 +2551,88 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   );
 
   useEffect(() => {
-    return bridge.onFileDrop((ev) => {
-      if (ev.paths.length === 0) return;
-      const root = paneRootRef.current;
-      const hasCoords = typeof ev.x === 'number' && typeof ev.y === 'number';
-      if (hasCoords) {
-        const target = document.elementFromPoint(ev.x!, ev.y!);
-        if (!root || !target || !root.contains(target)) return;
-      } else {
-        const isFocusedHere = Boolean(root && root.contains(document.activeElement));
-        const crewFocusedElsewhere = Boolean(
-          document.querySelector('[data-jam-role="crew"] textarea:focus'),
-        );
-        if (!isFocusedHere && !(!isCrewView && !crewFocusedElsewhere)) {
-          return;
-        }
-      }
-      void addAttachmentsFromPaths(ev.paths);
+    const pending = bridge.consumePendingDroppedFiles(jam.id);
+    if (pending.length > 0) {
+      void addAttachmentsFromPaths(pending, jam.id);
+    }
+    return bridge.onJamFileDrop(jam.id, (paths) => {
+      if (paths.length === 0) return;
+      void addAttachmentsFromPaths(paths, jam.id);
     });
-  }, [addAttachmentsFromPaths, isCrewView]);
+  }, [addAttachmentsFromPaths, jam.id]);
 
-  // Close popovers on outside click
+  // Close popovers on outside click or Escape via LIFO stack
   const anyPopoverOpen =
     modelPopoverOpen || attachMenuOpen || crewCapsuleOpen || slashOpen || mentionOpen;
+  const hasComposerOverlayOpen = anyPopoverOpen;
+
+  useEffect(() => {
+    if (!hasComposerOverlayOpen) return;
+    return registerEscapeHandler(() => {
+      setModelPopoverOpen(false);
+      setModelQuery('');
+      setAttachMenuOpen(false);
+      setAttachFilePickerMode(false);
+      setCrewCapsuleOpen(false);
+      setSlashOpen(false);
+      setMentionOpen(false);
+      return true;
+    });
+  }, [hasComposerOverlayOpen]);
 
   useEffect(() => {
     if (!anyPopoverOpen) return;
     const handleMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (popoverContainerRef.current && !popoverContainerRef.current.contains(target)) {
+      if (modelPopoverOpen && !modelPopoverAnchorRef.current?.contains(target)) {
         setModelPopoverOpen(false);
         setModelQuery('');
+      }
+      if (attachMenuOpen && !attachPopoverAnchorRef.current?.contains(target)) {
         setAttachMenuOpen(false);
         setAttachFilePickerMode(false);
+      }
+      if (crewCapsuleOpen && !crewCapsuleAnchorRef.current?.contains(target)) {
         setCrewCapsuleOpen(false);
+      }
+      if (
+        slashOpen &&
+        !slashMenuRef.current?.contains(target) &&
+        !textareaRef.current?.contains(target)
+      ) {
         setSlashOpen(false);
+      }
+      if (
+        mentionOpen &&
+        !mentionMenuRef.current?.contains(target) &&
+        !textareaRef.current?.contains(target)
+      ) {
         setMentionOpen(false);
       }
     };
     document.addEventListener('mousedown', handleMouseDown);
     return () => document.removeEventListener('mousedown', handleMouseDown);
-  }, [anyPopoverOpen]);
+  }, [
+    anyPopoverOpen,
+    modelPopoverOpen,
+    attachMenuOpen,
+    crewCapsuleOpen,
+    slashOpen,
+    mentionOpen,
+  ]);
 
   // Role flags: standalone Session vs Captain main vs Crew
   const isSessionView = jam.role === 'session' || !captain;
   const isCaptainMainView = !isSessionView && !isCrewView;
   const allowNativeSwarm = isCrewView || isSessionView;
-  const captainTasks = useCaptainTasks(!isSessionView ? captain?.jamId : null);
+  const captainTasks = useCaptainTasks(mentionOpen && !isSessionView ? captain?.jamId : null);
 
   // Effective workspace path & Drive detection (never leak internal cap_01M8... IDs)
   const effectiveWorkspacePath = jam.workspacePath || captain?.defaultWorkspacePath || '';
   const isUsingDriveOnly = isSessionView
     ? !effectiveWorkspacePath.trim()
     : isCaptainDrivePath(effectiveWorkspacePath, captain?.driveDir);
+  const hasBoundWorkspace = !isUsingDriveOnly && Boolean(effectiveWorkspacePath.trim());
   const workspaceDisplayName = isUsingDriveOnly
     ? ''
     : pathBasename(effectiveWorkspacePath) || effectiveWorkspacePath;
@@ -3285,81 +2671,67 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     settings?.defaultModel ??
     DEFAULT_MODEL;
 
-  const { family: activeFamily, effort: parsedEffort } = useMemo(
-    () => splitModelId(effectiveModelId, modelCatalog.families),
-    [effectiveModelId, modelCatalog.families],
+  const {
+    activeFamily,
+    isActiveCustomModel,
+    customSupportsThinking: customModelSupportsThinking,
+    supportedEfforts,
+    hasDynamicThoughtOptions,
+    canAdjustEffort,
+    currentThoughtValue,
+    activeEffortTier,
+  } = useMemo(
+    () =>
+      deriveModelSelectionMeta({
+        effectiveModelId,
+        families: modelCatalog.families,
+        thoughtOverride: localThoughtOverride ?? jam.acpThoughtLevel,
+        catalogCurrentThought: modelCatalog.currentThoughtValue,
+      }),
+    [
+      effectiveModelId,
+      modelCatalog.families,
+      modelCatalog.currentThoughtValue,
+      localThoughtOverride,
+      jam.acpThoughtLevel,
+    ],
   );
 
-  const isActiveCustomModel = Boolean(activeFamily.isCustom || isCustomModelId(effectiveModelId));
-  const customModelSupportsThinking = isActiveCustomModel
-    ? Boolean(activeFamily.supportsThinking)
-    : true;
-
-  const supportedEfforts = useMemo(() => getSupportedEfforts(activeFamily), [activeFamily]);
-  const hasDynamicThoughtOptions = Boolean(
-    !isActiveCustomModel && activeFamily.thoughtOptions && activeFamily.thoughtOptions.length > 1,
+  const currentModeValue = resolveEffectiveAcpMode(
+    jam.acpMode?.trim() ? jam : modelCatalog.currentModeValue ? { acpMode: modelCatalog.currentModeValue } : jam,
+    settings,
   );
-  const canAdjustEffort = isActiveCustomModel
-    ? customModelSupportsThinking && supportedEfforts.length > 1
-    : hasDynamicThoughtOptions || supportedEfforts.length > 1;
 
-  const currentThoughtValue =
-    localThoughtOverride ??
-    toAcpThoughtLevel(jam.acpThoughtLevel) ??
-    toAcpThoughtLevel(modelCatalog.currentThoughtValue) ??
-    toAcpThoughtLevel(parsedEffort) ??
-    'high';
+  const isOrchestratorModel = !isActiveCustomModel && isOrchestratorModelId(activeFamily.id);
+  const orchestratorShortSummary = useMemo(
+    () =>
+      isOrchestratorModel
+        ? formatOrchestratorShortSummary(settings?.orchestratorConfig, modelCatalog.families)
+        : '',
+    [isOrchestratorModel, settings?.orchestratorConfig, modelCatalog.families],
+  );
+  const orchestratorEffortLabel = useMemo(() => {
+    if (!isOrchestratorModel) return '';
+    const plannerId = settings?.orchestratorConfig?.planner?.trim() || DEFAULT_ORCHESTRATOR_CONFIG.planner;
+    const { effort } = splitModelId(plannerId, modelCatalog.families);
+    return EFFORT_LABELS[effort]?.short || effort;
+  }, [isOrchestratorModel, settings?.orchestratorConfig?.planner, modelCatalog.families]);
 
-  const activeEffortTier: EffortTier = useMemo(() => {
-    return toEffortTier(currentThoughtValue) ?? parsedEffort;
-  }, [currentThoughtValue, parsedEffort]);
-
-  const currentModeValue =
-    (jam.acpMode?.trim() ? jam.acpMode : undefined) ??
-    modelCatalog.currentModeValue ??
-    settings?.defaultMode ??
-    'auto';
-
-  const recommendedThinkingFamily = useMemo<AntigravityModelFamily | null>(() => {
-    return (
-      modelCatalog.families.find((f) => f.id === 'gemini-4-neon' && getSupportedEfforts(f).length > 1) ??
-      modelCatalog.families.find((f) => getSupportedEfforts(f).length > 1) ??
-      null
-    );
-  }, [modelCatalog.families]);
-
-  const filteredModelGroups = useMemo(() => {
-    const q = modelQuery.trim().toLowerCase();
-    const list = q
-      ? modelCatalog.families.filter(
-          (f) =>
-            f.displayName.toLowerCase().includes(q) ||
-            f.id.toLowerCase().includes(q) ||
-            f.group.toLowerCase().includes(q) ||
-            (f.description ?? '').toLowerCase().includes(q),
-        )
-      : modelCatalog.families;
-
-    const grouped: Array<{ group: string; families: AntigravityModelFamily[] }> = [];
-    for (const g of MODEL_GROUP_ORDER) {
-      const fams = list.filter((f) => f.group === g);
-      if (fams.length > 0) grouped.push({ group: g, families: fams });
-    }
-    const knownSet = new Set<string>(MODEL_GROUP_ORDER);
-    const others = list.filter((f) => !knownSet.has(f.group));
-    if (others.length > 0) grouped.push({ group: '其他', families: others });
-    return grouped;
-  }, [modelCatalog.families, modelQuery]);
+  const targetCaptainId = captain?.jamId;
+  const skillLoadedForRef = useRef<string | null>(null);
+  const skillDeferTimerRef = useRef<number | null>(null);
+  const activeSkillsFetchRef = useRef<(() => void) | null>(null);
 
   // Load unified skill catalog (Drive + pstack + global) for 5-group slash menu
   useEffect(() => {
     let cancelled = false;
-    const targetCaptainId = captain?.jamId;
+    const cacheKey = targetCaptainId ?? '';
     const loadSkills = () => {
       void bridge
         .listSkills(targetCaptainId)
         .then((res) => {
           if (!cancelled && Array.isArray(res?.skills)) {
+            skillLoadedForRef.current = cacheKey;
             setSkillCatalog(res.skills);
           }
         })
@@ -3367,7 +2739,20 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
           // Non-fatal: slash menu falls back to DEFAULT_SLASH_COMMANDS + jam.availableCommands
         });
     };
-    loadSkills();
+    activeSkillsFetchRef.current = loadSkills;
+
+    const cached = bridge.getCachedSkills(targetCaptainId);
+    if (cached) {
+      skillLoadedForRef.current = cacheKey;
+      setSkillCatalog(cached);
+    } else {
+      skillLoadedForRef.current = null;
+      skillDeferTimerRef.current = window.setTimeout(() => {
+        skillDeferTimerRef.current = null;
+        loadSkills();
+      }, 150);
+    }
+
     const unsubDrive = bridge.onDriveChanged((info) => {
       if (
         targetCaptainId &&
@@ -3379,9 +2764,33 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     });
     return () => {
       cancelled = true;
+      if (activeSkillsFetchRef.current === loadSkills) {
+        activeSkillsFetchRef.current = null;
+      }
+      if (skillDeferTimerRef.current !== null) {
+        window.clearTimeout(skillDeferTimerRef.current);
+        skillDeferTimerRef.current = null;
+      }
       unsubDrive();
     };
-  }, [captain?.jamId]);
+  }, [targetCaptainId]);
+
+  useEffect(() => {
+    if (!slashOpen) return;
+    const cacheKey = targetCaptainId ?? '';
+    if (skillLoadedForRef.current === cacheKey) return;
+    if (skillDeferTimerRef.current !== null) {
+      window.clearTimeout(skillDeferTimerRef.current);
+      skillDeferTimerRef.current = null;
+    }
+    const cached = bridge.getCachedSkills(targetCaptainId);
+    if (cached) {
+      skillLoadedForRef.current = cacheKey;
+      setSkillCatalog(cached);
+      return;
+    }
+    activeSkillsFetchRef.current?.();
+  }, [slashOpen, targetCaptainId]);
 
   // Listen for external prompt insertion events (e.g. BridgeDriveTab skill catalog "插入到输入框")
   useEffect(() => {
@@ -3606,7 +3015,15 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   // @ Mention search: workspace files (debounced) + captain Drive file listing
   useEffect(() => {
     if (!mentionOpen) return;
+    if (!hasBoundWorkspace) {
+      setMentionFiles([]);
+      setMentionTruncated(false);
+      setMentionLoading(false);
+      setActiveMentionIdx(0);
+      return;
+    }
     let cancelled = false;
+    setMentionTruncated(false);
     setMentionLoading(true);
     const timer = window.setTimeout(() => {
       void bridge
@@ -3619,11 +3036,13 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         .then((res) => {
           if (cancelled) return;
           setMentionFiles(res.files ?? []);
+          setMentionTruncated(Boolean(res.truncated));
           setActiveMentionIdx(0);
         })
         .catch(() => {
           if (cancelled) return;
           setMentionFiles([]);
+          setMentionTruncated(false);
         })
         .finally(() => {
           if (!cancelled) setMentionLoading(false);
@@ -3633,7 +3052,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [mentionOpen, mentionQuery, effectiveWorkspacePath, jam.id]);
+  }, [mentionOpen, hasBoundWorkspace, mentionQuery, effectiveWorkspacePath, jam.id]);
 
   useEffect(() => {
     if (!mentionOpen || isSessionView || !captain?.jamId) {
@@ -3741,20 +3160,6 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     });
   }, [crewList, isCaptainMainView, liveAsksByJamId]);
 
-  const reviewPendingCrews = useMemo(() => {
-    if (!isCaptainMainView) return [];
-    const activeIds = new Set(activeWaitingCrews.map((c) => c.id));
-    return crewList.filter((c) => {
-      if (c.status === 'archived' || activeIds.has(c.id)) return false;
-      return c.finalState === 'ready_for_review' || (c.status === 'done' && c.unread);
-    });
-  }, [activeWaitingCrews, crewList, isCaptainMainView]);
-
-  const capsuleCrewItems = useMemo(
-    () => [...activeWaitingCrews, ...reviewPendingCrews],
-    [activeWaitingCrews, reviewPendingCrews],
-  );
-
   const workingCrewCount = useMemo(
     () => activeWaitingCrews.filter((c) => c.status === 'working').length,
     [activeWaitingCrews],
@@ -3766,6 +3171,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   const liveAsks = useMemo(() => {
     const filtered = asks.filter((a) => {
       if (a.status !== 'live') return false;
+      if (excludeAskJamId && a.jamId === excludeAskJamId) return false;
       if (!isCaptainMainView) return a.jamId === jam.id;
       return a.jamId === jam.id || (captain ? a.captainId === captain.jamId : false);
     });
@@ -3775,7 +3181,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       if (aSelf !== bSelf) return aSelf - bSelf;
       return Date.parse(a.createdAt) - Date.parse(b.createdAt);
     });
-  }, [asks, isCaptainMainView, jam.id, captain]);
+  }, [asks, excludeAskJamId, isCaptainMainView, jam.id, captain]);
 
   // Keep focusedAskIdx clamped when approval queue shrinks
   useEffect(() => {
@@ -3791,10 +3197,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
 
   // Respond / Dismiss Ask
   const handleRespondAsk = useCallback(
-    async (
-      ask: PendingAsk,
-      answer: { optionId?: string; decision?: 'approve' | 'deny'; text?: string },
-    ) => {
+    async (ask: PendingAsk, answer: AskAnswer) => {
       setRespondingAskIds((prev) => ({ ...prev, [ask.id]: true }));
       setSendError(null);
       try {
@@ -3854,57 +3257,31 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
 
   // Global keyboard shortcuts for approval card (Alt+1 approve / Escape deny) with strict overlay & split-pane guard
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isComposingRef.current) return;
-
+    const canHandleFocusedAsk = () => {
+      if (!focusedAsk || focusedAsk.kind === 'clarify' || respondingAskIds[focusedAsk.id]) {
+        return false;
+      }
       const root = paneRootRef.current;
       const activeEl = document.activeElement;
       const isFocusedHere = Boolean(root && root.contains(activeEl));
       const focusedPane = activeEl instanceof Element ? activeEl.closest('.chat-pane') : null;
       const focusedAnotherPane = Boolean(focusedPane && root && focusedPane !== root);
-      const canHandleFocusedAsk = () => {
-        if (!focusedAsk || focusedAsk.kind === 'clarify' || respondingAskIds[focusedAsk.id]) {
-          return false;
-        }
-        if (isFocusedHere) return true;
-        if (focusedAnotherPane) return false;
-        if (
-          isCaptainMainView &&
-          focusedAsk.jamId !== jam.id &&
-          document.querySelector(
-            `.chat-pane[data-jam-role="crew"][data-focused-ask-id="${focusedAsk.id}"]`,
-          )
-        ) {
-          return false;
-        }
-        return true;
-      };
-
-      if (e.key === 'Escape') {
-        if (anyPopoverOpen || slashOpen || mentionOpen) {
-          e.preventDefault();
-          setModelPopoverOpen(false);
-          setModelQuery('');
-          setAttachMenuOpen(false);
-          setAttachFilePickerMode(false);
-          setCrewCapsuleOpen(false);
-          setSlashOpen(false);
-          setMentionOpen(false);
-          return;
-        }
-        // Never deny focusedAsk when any modal, dialog, command palette, or menu overlay is open!
-        if (hasOpenOverlayInDom()) return;
-        // Never silently deny a clarify ask on Escape (clarify has explicit Submit & Skip buttons)
-        if (canHandleFocusedAsk() && focusedAsk) {
-          e.preventDefault();
-          const denyOpt = focusedAsk.options.find((o) => inferAskOptionDecision(o) === 'deny');
-          void handleRespondAsk(focusedAsk, {
-            ...(denyOpt ? { optionId: denyOpt.optionId } : {}),
-            decision: 'deny',
-          });
-        }
-        return;
+      if (isFocusedHere) return true;
+      if (focusedAnotherPane) return false;
+      if (
+        isCaptainMainView &&
+        focusedAsk.jamId !== jam.id &&
+        document.querySelector(
+          `.chat-pane[data-jam-role="crew"][data-focused-ask-id="${focusedAsk.id}"]`,
+        )
+      ) {
+        return false;
       }
+      return true;
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingRef.current) return;
 
       // Never bind Alt+1 to clarify (prevents submitting empty text!) or when an overlay is open
       if (
@@ -3925,12 +3302,28 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         });
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    const unregisterAskEscape = focusedAsk
+      ? registerEscapeHandler((ev) => {
+          if (ev.defaultPrevented || isComposingRef.current) return false;
+          if (hasComposerOverlayOpen || hasOpenOverlayInDom()) {
+            return false;
+          }
+          if (!canHandleFocusedAsk()) return false;
+          const denyOpt = focusedAsk.options.find((o) => inferAskOptionDecision(o) === 'deny');
+          void handleRespondAsk(focusedAsk, {
+            ...(denyOpt ? { optionId: denyOpt.optionId } : {}),
+            decision: 'deny',
+          });
+          return true;
+        })
+      : undefined;
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      unregisterAskEscape?.();
+    };
   }, [
-    anyPopoverOpen,
-    slashOpen,
-    mentionOpen,
+    hasComposerOverlayOpen,
     focusedAsk,
     respondingAskIds,
     handleRespondAsk,
@@ -3941,24 +3334,67 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   // Config change handlers (with strict rollback on RPC failure + exact custom:<id> passthrough)
   const handleSelectModelFamily = useCallback(
     async (family: AntigravityModelFamily) => {
-      const targetModelId =
-        family.isCustom || isCustomModelId(family.id)
-          ? formatCustomModelId(family.id)
-          : modelCatalog.source === 'config_options'
-            ? family.id
-            : resolveModelId(family.id, activeEffortTier, modelCatalog.families);
+      const efforts = getSupportedEfforts(family);
+      const isCustomFam = Boolean(family.isCustom || isCustomModelId(family.id));
+      const customSupportsThinking = isCustomFam ? Boolean(family.supportsThinking) : true;
+      const supportsVariableEffort =
+        customSupportsThinking &&
+        (efforts.length > 1 || Boolean(!isCustomFam && family.thoughtOptions && family.thoughtOptions.length > 1));
+      const currentSupported = supportsVariableEffort && efforts.includes(activeEffortTier);
+      const nextTier: EffortTier = currentSupported
+        ? activeEffortTier
+        : family.defaultEffort ?? efforts[0] ?? 'high';
+      const nextThought = toAcpThoughtLevel(nextTier) ?? 'high';
+      const targetModelId = isCustomFam
+        ? formatCustomModelId(family.id)
+        : resolveModelId(family.id, nextTier, modelCatalog.families);
+      const prevModel = localModelOverride;
+      const prevThought = localThoughtOverride;
       setLocalModelOverride(targetModelId);
+      if (!supportsVariableEffort) {
+        setLocalThoughtOverride(null);
+      } else if (!currentSupported) {
+        setLocalThoughtOverride(nextThought);
+      }
       setModelPopoverOpen(false);
       setModelQuery('');
       setSendError(null);
       try {
         await bridge.setChatConfig(jam.id, 'model', targetModelId);
+        if (supportsVariableEffort && (isCustomFam || targetModelId === family.id)) {
+          await bridge.setChatConfig(jam.id, 'thought_level', nextThought);
+        }
       } catch (err) {
-        setLocalModelOverride(null);
+        setLocalModelOverride(prevModel);
+        setLocalThoughtOverride(prevThought);
         setSendError(`切换模型失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [jam.id, modelCatalog.source, modelCatalog.families, activeEffortTier],
+    [
+      jam.id,
+      modelCatalog.families,
+      activeEffortTier,
+      localModelOverride,
+      localThoughtOverride,
+    ],
+  );
+
+  const handleChangeOrchestratorConfig = useCallback(
+    async (next: OrchestratorConfig) => {
+      if (savingOrchestratorConfig) return;
+      setSavingOrchestratorConfig(true);
+      try {
+        await bridge.updateSettings({ orchestratorConfig: next });
+      } catch (err) {
+        emitCaptainToast(
+          `保存 Orchestrator 组合失败：${err instanceof Error ? err.message : String(err)}`,
+          'error',
+        );
+      } finally {
+        setSavingOrchestratorConfig(false);
+      }
+    },
+    [savingOrchestratorConfig],
   );
 
   const handleSelectThoughtLevel = useCallback(
@@ -3996,6 +3432,33 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     ],
   );
 
+  const handleSelectModelWithThought = useCallback(
+    async (family: AntigravityModelFamily, acpValue: string, tier: EffortTier) => {
+      const isCustomFam = Boolean(family.isCustom || isCustomModelId(family.id));
+      const acpThought = toAcpThoughtLevel(acpValue) ?? toAcpThoughtLevel(tier) ?? 'high';
+      const resolvedTier = toEffortTier(acpThought) ?? tier ?? 'high';
+      const targetModelId = isCustomFam
+        ? formatCustomModelId(family.id)
+        : resolveModelId(family.id, resolvedTier, modelCatalog.families);
+      const prevModel = localModelOverride;
+      const prevThought = localThoughtOverride;
+      setLocalModelOverride(targetModelId);
+      setLocalThoughtOverride(acpThought);
+      setModelPopoverOpen(false);
+      setModelQuery('');
+      setSendError(null);
+      try {
+        await bridge.setChatConfig(jam.id, 'model', targetModelId);
+        await bridge.setChatConfig(jam.id, 'thought_level', acpThought);
+      } catch (err) {
+        setLocalModelOverride(prevModel);
+        setLocalThoughtOverride(prevThought);
+        setSendError(`切换模型失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [jam.id, modelCatalog.families, localModelOverride, localThoughtOverride],
+  );
+
   // Workspace bind helper for empty guidance state & Capy bottom bar
   const handleBindWorkspaceAction = useCallback(async () => {
     if (bindingWorkspace) return;
@@ -4018,8 +3481,11 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       if (!picked) return;
       const targetJamId = isSessionView ? jam.id : captain?.jamId ?? jam.id;
       await bridge.setWorkspace(targetJamId, picked);
+      emitCaptainToast(`已绑定项目目录「${pathBasename(picked) || picked}」`, 'success');
     } catch (err) {
-      setSendError(`绑定项目目录失败：${err instanceof Error ? err.message : String(err)}`);
+      const msg = `绑定项目目录失败：${err instanceof Error ? err.message : String(err)}`;
+      setSendError(msg);
+      emitCaptainToast(msg, 'error');
     } finally {
       setBindingWorkspace(false);
     }
@@ -4032,6 +3498,64 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     jam.id,
     captain?.jamId,
   ]);
+
+  const handleSelectWorkspacePath = useCallback(
+    async (rawPath: string) => {
+      const nextPath = rawPath.trim();
+      if (!nextPath || bindingWorkspace) return;
+      setBindingWorkspace(true);
+      setSendError(null);
+      try {
+        const targetJamId = isSessionView ? jam.id : captain?.jamId ?? jam.id;
+        await bridge.setWorkspace(targetJamId, nextPath);
+        emitCaptainToast(`已绑定项目目录「${pathBasename(nextPath) || nextPath}」`, 'success');
+      } catch (err) {
+        const msg = `绑定项目目录失败：${err instanceof Error ? err.message : String(err)}`;
+        setSendError(msg);
+        emitCaptainToast(msg, 'error');
+      } finally {
+        setBindingWorkspace(false);
+      }
+    },
+    [bindingWorkspace, isSessionView, jam.id, captain?.jamId],
+  );
+
+  const handleClearWorkspace = useCallback(async () => {
+    if (bindingWorkspace) return;
+    setBindingWorkspace(true);
+    setSendError(null);
+    try {
+      const targetJamId = isSessionView ? jam.id : captain?.jamId ?? jam.id;
+      await bridge.clearWorkspace(targetJamId);
+      emitCaptainToast('已解除工作区绑定', 'info');
+    } catch (err) {
+      const msg = `解绑项目目录失败：${err instanceof Error ? err.message : String(err)}`;
+      setSendError(msg);
+      emitCaptainToast(msg, 'error');
+    } finally {
+      setBindingWorkspace(false);
+    }
+  }, [bindingWorkspace, isSessionView, jam.id, captain?.jamId]);
+
+  const handleSwitchAskToAuto = useCallback(
+    async (ask: PendingAsk) => {
+      if (switchingAskAuto) return;
+      setSwitchingAskAuto(true);
+      setSendError(null);
+      try {
+        const targetJamId = ask.captainId || ask.jamId;
+        await bridge.setChatConfig(targetJamId, 'mode', 'auto');
+        emitCaptainToast('已切换为全自动模式并自动放行', 'success');
+      } catch (err) {
+        const msg = `切换全自动失败：${err instanceof Error ? err.message : String(err)}`;
+        setSendError(msg);
+        emitCaptainToast(msg, 'error');
+      } finally {
+        setSwitchingAskAuto(false);
+      }
+    },
+    [switchingAskAuto],
+  );
 
   const handleResumeCaptain = useCallback(async () => {
     if (resumingCaptain || !captain) return;
@@ -4059,19 +3583,6 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     }
   }, [jam.id, releasingPerson]);
 
-  const handleTriggerCompact = useCallback(async () => {
-    if (isCompacting) return;
-    setIsCompacting(true);
-    setSendError(null);
-    try {
-      await bridge.compactChat(jam.id);
-    } catch (err) {
-      setSendError(`执行上下文压缩失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsCompacting(false);
-    }
-  }, [jam.id, isCompacting]);
-
   // Pending Queue Bar Actions
   const handlePromoteQueueItem = useCallback(
     async (item: PendingQueueItem) => {
@@ -4098,6 +3609,9 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         await bridge.cancelPendingQueueItem(jam.id, item.id);
         resetHistoryBrowsing();
         setDraft((prev) => (prev.trim() ? `${item.text}\n${prev}` : item.text));
+        if (item.attachments && item.attachments.length > 0) {
+          setAttachmentsForJam(jam.id, (prev) => [...prev, ...item.attachments!]);
+        }
         requestAnimationFrame(() => {
           const el = textareaRef.current;
           if (el) {
@@ -4111,7 +3625,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         setPendingQueueBusyId(null);
       }
     },
-    [jam.id, pendingQueueBusyId, resetHistoryBrowsing, setDraft],
+    [jam.id, pendingQueueBusyId, resetHistoryBrowsing, setAttachmentsForJam, setDraft],
   );
 
   const handleCancelQueueItem = useCallback(
@@ -4136,10 +3650,10 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       overrideText?: string,
       overrideDelivery?: ChatDelivery,
       overrideAttachments?: ChatAttachment[],
-    ) => {
+    ): Promise<boolean> => {
       if (isCaptainPaused) {
         setSendError('船长当前已暂停，请先点击「恢复船长」后再发送消息。');
-        return;
+        return false;
       }
       const targetJamId = jam.id;
       const isOverride = overrideText !== undefined || overrideAttachments !== undefined;
@@ -4149,7 +3663,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         : overrideText !== undefined
           ? []
           : [...attachments];
-      if ((!text && outgoingAttachments.length === 0) || isSubmitting) return;
+      if ((!text && outgoingAttachments.length === 0) || isSubmitting) return false;
 
       // Block `/swarm` on Captain so native swarm never bypasses Crew orchestration
       // Standalone sessions and Crew views allow `/swarm` natively.
@@ -4158,7 +3672,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         setSendError(
           '船长工作台已内置可视化船员编排体系，请直接向船长描述并行拆单目标，无需调用原生 /swarm 命令。',
         );
-        return;
+        return false;
       }
 
       const isWorkingNow = jam.status === 'working';
@@ -4170,8 +3684,8 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       setSlashOpen(false);
       setMentionOpen(false);
       resetHistoryBrowsing();
-      if (!isWorkingNow) {
-        setLiveCapsuleOpen(false);
+      if (!isWorkingNow && manualStepsToggleRef.current[targetJamId] === undefined) {
+        setLiveStepsCollapsed(false);
       }
 
       if (!isOverride) {
@@ -4228,7 +3742,26 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         });
         if (res && res.accepted === false) {
           clearAwaitingRun(targetJamId);
+          if (shouldShowOptimistic) {
+            setOptimisticMsgs((prev) => ({
+              ...prev,
+              [targetJamId]: (prev[targetJamId] ?? []).filter((m) => m.id !== optId),
+            }));
+          }
+          if (!isOverride) {
+            restoreDraft(targetJamId, text);
+            setAttachmentsForJam(targetJamId, outgoingAttachments);
+          }
+          setSendError('消息未受理，请检查当前会话状态后重试');
+          return false;
+        } else if (res?.queued && chosenDelivery !== 'interrupt' && shouldShowOptimistic) {
+          clearAwaitingRun(targetJamId);
+          setOptimisticMsgs((prev) => ({
+            ...prev,
+            [targetJamId]: (prev[targetJamId] ?? []).filter((m) => m.id !== optId),
+          }));
         }
+        return true;
       } catch (err) {
         clearAwaitingRun(targetJamId);
         if (shouldShowOptimistic) {
@@ -4242,6 +3775,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
           setAttachmentsForJam(targetJamId, outgoingAttachments);
         }
         setSendError(err instanceof Error ? err.message : '发送消息失败');
+        return false;
       } finally {
         setIsSubmitting(false);
       }
@@ -4281,12 +3815,28 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     }
   }, [jam.id, isStopping, clearAwaitingRun]);
 
-  const handleRetryLastPrompt = useCallback(
-    (prompt: RetryPromptPayload) => {
-      void handleSend(prompt.text, 'queue', prompt.attachments);
-    },
-    [handleSend],
-  );
+  const jamIdRef = useRef(jam.id);
+  jamIdRef.current = jam.id;
+
+  const handleSendRef = useRef(handleSend);
+  handleSendRef.current = handleSend;
+
+  const handleRetryLastPrompt = useCallback((prompt: RetryPromptPayload) => {
+    void handleSendRef.current(prompt.text, 'queue', prompt.attachments);
+  }, []);
+
+  const handleRegenerateTurn = useCallback((prompt: RetryPromptPayload) => {
+    setLiveStepsCollapsed(false);
+    void handleSendRef.current(prompt.text, 'queue', prompt.attachments);
+  }, []);
+
+  const handleToggleLiveSteps = useCallback(() => {
+    setLiveStepsCollapsed((v) => {
+      const next = !v;
+      manualStepsToggleRef.current[jamIdRef.current] = next;
+      return next;
+    });
+  }, []);
 
   const fillDraftAndFocus = useCallback((text: string) => {
     resetHistoryBrowsing();
@@ -4303,6 +3853,9 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     });
   }, [resetHistoryBrowsing, setDraft]);
 
+  const quoteDepsRef = useRef({ resetHistoryBrowsing, setDraft });
+  quoteDepsRef.current = { resetHistoryBrowsing, setDraft };
+
   const handleQuoteReply = useCallback((replyText: string) => {
     const cleaned = replyText
       .replace(/```(?:openui|openui-lang|ui|genui|widget|html-widget|ui-html|mermaid)[\s\S]*?```/gi, '[交互视图]')
@@ -4318,8 +3871,8 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       .map((line) => `> ${line}`)
       .join('\n');
     const addition = `${quoted}\n\n`;
-    resetHistoryBrowsing();
-    setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${addition}` : addition));
+    quoteDepsRef.current.resetHistoryBrowsing();
+    quoteDepsRef.current.setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${addition}` : addition));
     setSlashOpen(false);
     setMentionOpen(false);
     setSendError(null);
@@ -4330,158 +3883,130 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         el.setSelectionRange(el.value.length, el.value.length);
       }
     });
-  }, [resetHistoryBrowsing, setDraft]);
+  }, []);
 
-  const handleExcerptToNotes = useCallback(
-    async (replyText: string): Promise<boolean> => {
-      const targetCaptainId = captain?.jamId;
-      if (!targetCaptainId || !replyText.trim()) return false;
+  const excerptDepsRef = useRef({ captainJamId: captain?.jamId, jamCode: jam.code });
+  excerptDepsRef.current = { captainJamId: captain?.jamId, jamCode: jam.code };
+
+  const handleExcerptToNotes = useCallback(async (replyText: string): Promise<boolean> => {
+    const { captainJamId: targetCaptainId, jamCode } = excerptDepsRef.current;
+    if (!targetCaptainId || !replyText.trim()) return false;
+    try {
+      let existing = '';
       try {
-        let existing = '';
-        try {
-          const res = await bridge.readDriveFile(targetCaptainId, 'NOTES.md');
-          existing = res.content || '';
-        } catch {
-          existing = '';
-        }
-        const now = new Date();
-        const pad = (n: number) => String(n).padStart(2, '0');
-        const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-        const sourceLabel = jam.code || '对话摘录';
-        const header = `## 摘录 · ${stamp}（${sourceLabel}）`;
-        const entry = `${header}\n\n${replyText.trim()}\n`;
-        const prefix = existing.trim() ? `${existing.trimEnd()}\n\n---\n\n` : '# 航行笔记 (NOTES)\n\n';
-        await bridge.writeDriveFile(targetCaptainId, 'NOTES.md', `${prefix}${entry}`);
-        return true;
-      } catch (err) {
-        setSendError(`摘录到 NOTES.md 失败：${err instanceof Error ? err.message : String(err)}`);
-        return false;
+        const res = await bridge.readDriveFile(targetCaptainId, 'NOTES.md');
+        existing = res.content || '';
+      } catch {
+        existing = '';
       }
-    },
-    [captain?.jamId, jam.code],
-  );
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+      const sourceLabel = jamCode || '对话摘录';
+      const header = `## 摘录 · ${stamp}（${sourceLabel}）`;
+      const entry = `${header}\n\n${replyText.trim()}\n`;
+      const prefix = existing.trim() ? `${existing.trimEnd()}\n\n---\n\n` : '# 航行笔记 (NOTES)\n\n';
+      await bridge.writeDriveFile(targetCaptainId, 'NOTES.md', `${prefix}${entry}`);
+      return true;
+    } catch (err) {
+      setSendError(`摘录到 NOTES.md 失败：${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }, []);
 
-  const handleGenUiAction = useCallback(
-    async (action: GenUiHostAction) => {
-      onGenUiAction?.(action);
-      if (action.type === 'fill_prompt') {
-        if (isCaptainPaused) {
-          setSendError('船长当前已暂停，请先点击「恢复船长」。');
-          return;
-        }
-        setPendingGenUiAction(null);
-        fillDraftAndFocus(action.text);
+  const genUiDepsRef = useRef({
+    onGenUiAction,
+    isCaptainPaused,
+    fillDraftAndFocus,
+    effectiveWorkspacePath,
+    driveDir: captain?.driveDir,
+    onSelectCrew,
+    crewList,
+    onOpenBridge,
+  });
+  genUiDepsRef.current = {
+    onGenUiAction,
+    isCaptainPaused,
+    fillDraftAndFocus,
+    effectiveWorkspacePath,
+    driveDir: captain?.driveDir,
+    onSelectCrew,
+    crewList,
+    onOpenBridge,
+  };
+
+  const handleGenUiAction = useCallback(async (action: GenUiHostAction) => {
+    const deps = genUiDepsRef.current;
+    if (action.type === 'fill_prompt') {
+      if (deps.isCaptainPaused) {
+        setSendError('船长当前已暂停，请先点击「恢复船长」。');
         return;
       }
-      if (action.type === 'send_prompt') {
-        if (isCaptainPaused) {
-          setSendError('船长当前已暂停，请先点击「恢复船长」。');
-          return;
-        }
-        setPendingGenUiAction({
-          text: action.text,
-          label: action.source ? `来自 ${action.source} 的发送请求` : '由交互视图发起的消息发送请求',
-        });
+      setPendingGenUiAction(null);
+      deps.fillDraftAndFocus(action.text);
+      deps.onGenUiAction?.(action);
+      return;
+    }
+    if (action.type === 'send_prompt') {
+      if (deps.isCaptainPaused) {
+        setSendError('船长当前已暂停，请先点击「恢复船长」。');
         return;
       }
-      if (action.type === 'open_file') {
-        const resolved =
-          resolvePathAgainstBase(action.path, effectiveWorkspacePath) ??
-          resolvePathAgainstBase(action.path, captain?.driveDir) ??
-          action.path;
-        try {
-          await bridge.openFileInHost(resolved);
-        } catch (err) {
-          setSendError(`打开文件失败：${err instanceof Error ? err.message : String(err)}`);
-        }
-        return;
+      setPendingGenUiAction({
+        text: action.text,
+        label: action.source ? `来自 ${action.source} 的发送请求` : '由交互视图发起的消息发送请求',
+      });
+      return;
+    }
+    if (action.type === 'open_file') {
+      try {
+        await openGenUiFilePath(action.path, deps.effectiveWorkspacePath, deps.driveDir);
+      } catch (err) {
+        const msg = `打开文件失败：${err instanceof Error ? err.message : String(err)}`;
+        setSendError(msg);
+        emitCaptainToast(msg, 'error');
       }
-      if (action.type === 'focus_crew') {
-        if (!onSelectCrew) return;
-        let targetId = action.crewId?.trim() || '';
-        if (!targetId && action.crewCode) {
-          const codeUpper = action.crewCode.trim().toUpperCase();
-          const matched = crewList.find((c) => c.code.toUpperCase() === codeUpper);
-          if (matched) targetId = matched.id;
-        }
-        if (targetId) {
-          onSelectCrew(targetId, Boolean(action.openDiff));
-        }
-        return;
+      return;
+    }
+    if (action.type === 'focus_crew') {
+      if (!deps.onSelectCrew) return;
+      const targetId = resolveGenUiCrewTarget(deps.crewList, action.crewId, action.crewCode);
+      if (targetId) {
+        deps.onSelectCrew(targetId, Boolean(action.openDiff));
       }
-      if (action.type === 'open_bridge_tab') {
-        onOpenBridge?.(action.tab);
-        return;
-      }
-      if (action.type === 'copy') {
-        await copyTextToClipboard(action.text);
-      }
-    },
-    [
-      onGenUiAction,
-      isCaptainPaused,
-      fillDraftAndFocus,
-      effectiveWorkspacePath,
-      captain?.driveDir,
-      onSelectCrew,
-      crewList,
-      onOpenBridge,
-    ],
-  );
+      return;
+    }
+    if (action.type === 'open_bridge_tab') {
+      deps.onOpenBridge?.(action.tab);
+      return;
+    }
+    if (action.type === 'copy') {
+      await copyTextSafe(action.text);
+    }
+  }, []);
 
   // Receive forwarded GenUI actions from sibling BridgePanel / Artifacts tab
   useEffect(() => {
     const onExternalGenUiAction = (ev: Event) => {
-      if (isCrewView) return;
-      const detail = (ev as CustomEvent<GenUiHostAction | undefined>).detail;
+      const detail = (
+        ev as CustomEvent<(GenUiHostAction & { targetJamId?: string }) | undefined>
+      ).detail;
       if (!detail || typeof detail !== 'object' || !('type' in detail)) return;
+      if (detail.targetJamId) {
+        if (detail.targetJamId !== jam.id) return;
+      } else if (isCrewView) {
+        return;
+      }
       void handleGenUiAction(detail);
     };
     window.addEventListener('captain-genui-action', onExternalGenUiAction as EventListener);
     return () => {
       window.removeEventListener('captain-genui-action', onExternalGenUiAction as EventListener);
     };
-  }, [isCrewView, handleGenUiAction]);
+  }, [jam.id, isCrewView, handleGenUiAction]);
 
-  const handleWorkflowChipClick = useCallback(
-    (chip: WorkflowStarterChip) => {
-      if (isCaptainPaused) {
-        setSendError('船长当前已暂停，请先点击「恢复船长」。');
-        return;
-      }
-      fillDraftAndFocus(chip.prompt);
-    },
-    [isCaptainPaused, fillDraftAndFocus],
-  );
-
-  // Starter chip click behavior (honest: never blindly send literal `/plan` or repo-scan without workspace)
-  const handleStarterChipClick = useCallback(
-    (chip: string) => {
-      if (isCaptainPaused) {
-        setSendError('船长当前已暂停，请先点击「恢复船长」。');
-        return;
-      }
-      if (chip.includes('/plan')) {
-        fillDraftAndFocus('/plan ');
-        return;
-      }
-      if (chip === '先看下仓库现状并拆单' && isUsingDriveOnly) {
-        void handleBindWorkspaceAction();
-        return;
-      }
-      void handleSend(chip, 'queue');
-    },
-    [isCaptainPaused, isUsingDriveOnly, handleBindWorkspaceAction, handleSend, fillDraftAndFocus],
-  );
-
-  // Draft input change -> update / and @ overlays
-  const handleDraftChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const val = e.target.value;
-    const cursor = e.target.selectionStart ?? val.length;
-    resetHistoryBrowsing();
-    setDraft(val);
-
-    const slashMatch = findSlashCommandAtStart(val);
+  const syncDraftMenus = useCallback((val: string, cursor: number) => {
+    const slashMatch = findSlashCommandAtCursor(val, cursor);
     if (slashMatch) {
       setSlashOpen(true);
       setSlashQuery(slashMatch.query);
@@ -4497,18 +4022,40 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     } else {
       setMentionOpen(false);
     }
+  }, []);
+
+  // Draft input change -> update / and @ overlays (skip menu parsing mid-IME composition)
+  const handleDraftChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    const cursor = e.target.selectionStart ?? val.length;
+    resetHistoryBrowsing();
+    setDraft(val);
+    if (isComposingRef.current) return;
+    syncDraftMenus(val, cursor);
   };
 
   const applySlashCommand = (entry: SlashEntry) => {
     const lower = entry.name.toLowerCase();
-    if (isCaptainMainView && entry.group !== 'official' && entry.group !== 'custom') {
-      const guided =
-        CAPTAIN_POTETO_TEMPLATES[lower] ??
-        `/${entry.name} 请按船长编排规则统筹并按需派发船员执行：`;
-      fillDraftAndFocus(guided);
-      return;
-    }
-    fillDraftAndFocus(`/${entry.name} `);
+    const insertText =
+      isCaptainMainView && entry.group !== 'official' && entry.group !== 'custom'
+        ? CAPTAIN_POTETO_TEMPLATES[lower] ??
+          `/${entry.name} 请按船长编排规则统筹并按需派发船员执行：`
+        : `/${entry.name} `;
+    const el = textareaRef.current;
+    const cursor = el?.selectionStart ?? draft.length;
+    const { nextValue, nextCursor } = applySlashInsertion(draft, cursor, insertText);
+    resetHistoryBrowsing();
+    setDraft(nextValue);
+    setSlashOpen(false);
+    setSlashQuery('');
+    setSendError(null);
+    requestAnimationFrame(() => {
+      const target = textareaRef.current;
+      if (target) {
+        target.focus();
+        target.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
   };
 
   const applyMentionOption = (option: MentionOption, opts?: { attachContent?: boolean }) => {
@@ -4643,7 +4190,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
         e.preventDefault();
         const item = mentionOptions[safeMentionIdx];
         if (item) {
-          const wantsAttach = (e.shiftKey || e.altKey) && item.canAttach;
+          const wantsAttach = e.key !== 'Tab' && (e.shiftKey || e.altKey) && item.canAttach;
           applyMentionOption(item, { attachContent: wantsAttach });
         }
         return;
@@ -4719,9 +4266,70 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     [transcriptItems],
   );
 
-  const minimapEntries = useMemo(
-    () => buildIncrementalMinimapEntries(transcriptItems, jam.id, minimapCacheRef.current),
+  const rowRhythm = useMemo(() => {
+    const inputs: TranscriptRowSpacingInput[] = virtualTranscriptItems.map((item) => {
+      if (item.kind === 'assistant_turn') {
+        const info = inspectAssistantTurnForRhythm(item.events);
+        return {
+          kind: info.isQuietOps ? 'quiet_ops' : 'assistant',
+          ts: item.ts,
+          hasActivityLine: info.hasActivityLine,
+        };
+      }
+      const ev = item.event;
+      if (ev.type === 'message') {
+        const mp = ev.payload as Partial<MessageEventPayload> | undefined;
+        return {
+          kind: mp?.actor?.type === 'user' ? 'user' : 'assistant',
+          ts: item.ts,
+          hasActivityLine: false,
+        };
+      }
+      if (ev.type === 'thread_completion' || ev.type === 'error') {
+        return { kind: 'report', ts: item.ts };
+      }
+      return { kind: 'marker', ts: item.ts };
+    });
+    return computeTranscriptRowRhythm(inputs);
+  }, [virtualTranscriptItems]);
+
+  useEffect(() => {
+    const len = virtualTranscriptItems.length;
+    const lastKey = len > 0 ? virtualTranscriptItems[len - 1].key : null;
+    if (prevJamIdForUnreadRef.current !== jam.id) {
+      prevJamIdForUnreadRef.current = jam.id;
+      prevTailTranscriptKeyRef.current = lastKey;
+      setUnreadBelowCount(0);
+      return;
+    }
+    const prevTailKey = prevTailTranscriptKeyRef.current;
+    if (lastKey && lastKey !== prevTailKey && !isNearBottomRef.current) {
+      if (prevTailKey) {
+        const prevIdx = virtualTranscriptItems.findIndex((it) => it.key === prevTailKey);
+        const appended = prevIdx >= 0 ? Math.max(0, len - 1 - prevIdx) : 1;
+        if (appended > 0) {
+          setUnreadBelowCount((c) => c + appended);
+        }
+      } else if (len > 0) {
+        setUnreadBelowCount((c) => c + len);
+      }
+    }
+    prevTailTranscriptKeyRef.current = lastKey;
+  }, [jam.id, virtualTranscriptItems]);
+
+  const minimapInput = useMemo(
+    () => ({ items: transcriptItems, jamId: jam.id }),
     [transcriptItems, jam.id],
+  );
+  const deferredMinimapInput = useDeferredValue(minimapInput);
+  const minimapEntries = useMemo(
+    () =>
+      buildIncrementalMinimapEntries(
+        deferredMinimapInput.items,
+        deferredMinimapInput.jamId,
+        minimapCacheRef.current,
+      ),
+    [deferredMinimapInput],
   );
 
   const minimapEntryById = useMemo(() => {
@@ -4735,7 +4343,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   // Keep minimap entries synced for scroll-spy highlighting
   useEffect(() => {
     minimapEntriesRef.current = minimapEntries;
-    if (minimapEntries.length >= 2 && isNearBottomRef.current) {
+    if (minimapEntries.length > 0 && isNearBottomRef.current) {
       setActiveMinimapId(minimapEntries[minimapEntries.length - 1].id);
     }
   }, [minimapEntries]);
@@ -4787,19 +4395,6 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
     });
   }, [currentOptimisticList, events, pendingQueue]);
 
-  const crewSnapshotRef = useRef<{ sig: string; list: Jam[] }>({ sig: '', list: [] });
-  const stableCrewList = useMemo(() => {
-    if (!isCaptainMainView) return undefined;
-    const sig = crewList
-      .map((c) => `${c.id}\0${c.code}\0${c.title}\0${c.status}`)
-      .join('\n');
-    if (sig === crewSnapshotRef.current.sig) {
-      return crewSnapshotRef.current.list;
-    }
-    crewSnapshotRef.current = { sig, list: crewList };
-    return crewList;
-  }, [isCaptainMainView, crewList]);
-
   const hasConversationContent = transcriptItems.length > 0;
   const isWorking = jam.status === 'working';
   const selfLiveAsks = useMemo(
@@ -4818,17 +4413,14 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       return {
         stage: 'waiting_approval',
         startedAt: firstAsk?.createdAt || jam.activeRunStartedAt || awaitingMeta?.startedAt || jam.updatedAt,
-        hint: firstAsk?.title ? `待处理：${firstAsk.title}` : RUN_STAGE_META.waiting_approval.defaultHint,
+        hint: firstAsk?.title?.trim() ?? '',
       };
     }
     if (awaitingMeta || pendingQueue.length > 0) {
       return {
         stage: 'queued',
         startedAt: awaitingMeta?.startedAt || pendingQueue[0]?.createdAt || jam.updatedAt,
-        hint:
-          pendingQueue.length > 0
-            ? `队列中已有 ${pendingQueue.length} 条消息，等待执行…`
-            : RUN_STAGE_META.queued.defaultHint,
+        hint: pendingQueue.length > 0 ? `${pendingQueue.length} 条排队中` : '',
       };
     }
     return null;
@@ -4844,25 +4436,19 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   const showAwaitingShimmer = nonWorkingStageInfo !== null;
   const canSend =
     !isCaptainPaused && Boolean(draft.trim() || attachments.length > 0) && !isSubmitting;
-
-  // Context utilization & autoCompactAt threshold linkage
-  const ledger = jam.contextLedger;
-  const compactThresholdTokens = settings?.autoCompactAt || ledger?.compactAtTokens || 400000;
-  const totalContextTokens = ledger?.totalTokens ?? 0;
-  const contextUtilRatio =
-    ledger && ledger.utilization > 0
-      ? ledger.utilization
-      : compactThresholdTokens > 0 && totalContextTokens > 0
-        ? totalContextTokens / compactThresholdTokens
-        : 0;
-  const contextUtilPct =
-    contextUtilRatio > 0 ? Math.min(100, Math.round(contextUtilRatio * 100)) : null;
-  const showCompactHintBar =
-    !isWorking &&
-    !isCaptainPaused &&
-    contextUtilPct !== null &&
-    (contextUtilPct >= 75 ||
-      (compactThresholdTokens > 0 && totalContextTokens >= compactThresholdTokens * 0.75));
+  const showLiveTurn = isWorking || (hasAnyDelta && !nonWorkingStageInfo);
+  const isHydratingTranscript =
+    !isEventsHydrated &&
+    events.length === 0 &&
+    unmatchedOptimistic.length === 0 &&
+    !showLiveTurn &&
+    !showAwaitingShimmer;
+  const isEmptySession =
+    !isHydratingTranscript &&
+    !hasConversationContent &&
+    unmatchedOptimistic.length === 0 &&
+    !showLiveTurn &&
+    !showAwaitingShimmer;
 
   // ==========================================================================
   // Render
@@ -4871,7 +4457,8 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
   return (
     <section
       ref={paneRootRef}
-      className="chat-pane"
+      className={`chat-pane ${isEmptySession ? 'is-empty-session' : ''}`}
+      data-drop-jam-id={jam.id}
       data-jam-role={isCrewView ? 'crew' : isSessionView ? 'session' : 'captain'}
       data-focused-ask-id={focusedAsk?.id ?? ''}
       onDragOver={(e) => {
@@ -4931,54 +4518,123 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
       )}
 
       {/* Main Transcript Scroll Body */}
-      <div className="pane-body">
-        {minimapEntries.length >= 2 && (
+      <div ref={paneBodyRef} className="pane-body">
+        {minimapEntries.length > 0 && !isEmptySession && (
           <nav
             className="transcript-minimap chat-minimap"
             aria-label="对话进度刻度"
             onMouseLeave={() => setHoveredMinimap(null)}
           >
-            {minimapEntries.map((entry) => (
-              <button
-                key={entry.id}
-                type="button"
-                className={`minimap-tick capy-minimap-tick is-${entry.kind} ${activeMinimapId === entry.id ? 'active' : ''}`}
-                title={entry.label}
-                aria-label={entry.label}
-                onMouseEnter={(e) => {
-                  const navRect = e.currentTarget.parentElement?.getBoundingClientRect();
-                  const btnRect = e.currentTarget.getBoundingClientRect();
-                  const top = navRect ? btnRect.top - navRect.top : 0;
-                  setHoveredMinimap({ id: entry.id, label: entry.label, top });
-                }}
-                onFocus={(e) => {
-                  const navRect = e.currentTarget.parentElement?.getBoundingClientRect();
-                  const btnRect = e.currentTarget.getBoundingClientRect();
-                  const top = navRect ? btnRect.top - navRect.top : 0;
-                  setHoveredMinimap({ id: entry.id, label: entry.label, top });
-                }}
-                onBlur={() => setHoveredMinimap(null)}
-                onClick={() => jumpToAnchor(entry.id)}
-              />
-            ))}
+            <div
+              ref={minimapRailRef}
+              className="chat-minimap-rail"
+              onPointerDown={(e) => {
+                if (e.button !== 0 || minimapEntries.length === 0) return;
+                e.preventDefault();
+                const updateFromClientY = (clientY: number) => {
+                  const rail = minimapRailRef.current;
+                  if (!rail || minimapEntries.length === 0) return;
+                  const rect = rail.getBoundingClientRect();
+                  const ratio =
+                    rect.height > 0
+                      ? Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+                      : 0;
+                  const idx =
+                    minimapEntries.length <= 1
+                      ? 0
+                      : Math.round(ratio * (minimapEntries.length - 1));
+                  const target = minimapEntries[idx];
+                  if (!target) return;
+                  const bodyRect = paneBodyRef.current?.getBoundingClientRect();
+                  const rawTop = bodyRect ? clientY - bodyRect.top : 0;
+                  const maxTop = Math.max(8, (bodyRect?.height ?? 400) - 36);
+                  setHoveredMinimap({
+                    id: target.id,
+                    label: target.label,
+                    top: Math.max(8, Math.min(maxTop, rawTop)),
+                  });
+                  jumpToAnchor(target.id);
+                };
+                updateFromClientY(e.clientY);
+                const onMove = (ev: PointerEvent) => updateFromClientY(ev.clientY);
+                const onUp = () => {
+                  window.removeEventListener('pointermove', onMove);
+                  window.removeEventListener('pointerup', onUp);
+                  window.removeEventListener('pointercancel', onUp);
+                };
+                window.addEventListener('pointermove', onMove);
+                window.addEventListener('pointerup', onUp);
+                window.addEventListener('pointercancel', onUp);
+              }}
+            >
+              {minimapEntries.map((entry, idx) => {
+                const topPct =
+                  minimapEntries.length <= 1
+                    ? 50
+                    : (idx / (minimapEntries.length - 1)) * 100;
+                const isInView = activeMinimapId === entry.id;
+                const isHinted = hoveredMinimap?.id === entry.id;
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    style={{ top: `${topPct}%` }}
+                    className={`minimap-tick capy-minimap-tick is-${entry.kind} ${isInView ? 'active' : ''}`}
+                    data-in-view={isInView ? 'true' : undefined}
+                    data-hinted={isHinted ? 'true' : undefined}
+                    title={entry.label}
+                    aria-label={entry.label}
+                    onMouseEnter={(e) => {
+                      const bodyRect = paneBodyRef.current?.getBoundingClientRect();
+                      const btnRect = e.currentTarget.getBoundingClientRect();
+                      const rawTop = bodyRect ? btnRect.top - bodyRect.top : 0;
+                      const maxTop = Math.max(8, (bodyRect?.height ?? 400) - 36);
+                      setHoveredMinimap({
+                        id: entry.id,
+                        label: entry.label,
+                        top: Math.max(8, Math.min(maxTop, rawTop)),
+                      });
+                    }}
+                    onFocus={(e) => {
+                      const bodyRect = paneBodyRef.current?.getBoundingClientRect();
+                      const btnRect = e.currentTarget.getBoundingClientRect();
+                      const rawTop = bodyRect ? btnRect.top - bodyRect.top : 0;
+                      const maxTop = Math.max(8, (bodyRect?.height ?? 400) - 36);
+                      setHoveredMinimap({
+                        id: entry.id,
+                        label: entry.label,
+                        top: Math.max(8, Math.min(maxTop, rawTop)),
+                      });
+                    }}
+                    onBlur={() => setHoveredMinimap(null)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      jumpToAnchor(entry.id);
+                    }}
+                  >
+                    <span className="capy-minimap-tick-bar" aria-hidden="true" />
+                  </button>
+                );
+              })}
+            </div>
           </nav>
         )}
-        {hoveredMinimap && minimapEntries.length >= 2 && (
+        {hoveredMinimap && minimapEntries.length > 0 && !isEmptySession && (
           <div
             className="capy-minimap-tooltip"
             style={{
               position: 'absolute',
-              left: 26,
-              top: Math.max(8, hoveredMinimap.top + 6),
+              left: 42,
+              top: hoveredMinimap.top,
               maxWidth: 220,
               padding: '4px 8px',
               borderRadius: 6,
-              background: 'var(--card-bg)',
-              border: '1px solid var(--border-secondary)',
-              boxShadow: 'var(--sh-popover)',
+              background: 'var(--popover)',
+              border: '0.5px solid var(--border-2)',
+              boxShadow: 'var(--sh-overlay)',
               fontSize: 11.5,
               lineHeight: 1.35,
-              color: 'var(--fg-primary)',
+              color: 'var(--fg)',
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
@@ -4997,6 +4653,37 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
           onWheel={handleTranscriptWheel}
         >
           <div className="transcript-col">
+            {isHydratingTranscript ? (
+              <div
+                className="capy-transcript-skeleton"
+                aria-busy="true"
+                aria-label="正在加载会话记录"
+              >
+                <div className="capy-skel-group">
+                  <div className="capy-skel-bar" style={{ width: '92%' }} />
+                  <div className="capy-skel-bar" style={{ width: '48%' }} />
+                </div>
+                <div className="capy-skel-user">
+                  <div className="capy-skel-bubble" style={{ width: '32%' }} />
+                </div>
+                <div className="capy-skel-group">
+                  <div className="capy-skel-bar" style={{ width: '56%' }} />
+                </div>
+                <div className="capy-skel-group">
+                  <div className="capy-skel-bar" style={{ width: '96%' }} />
+                  <div className="capy-skel-bar" style={{ width: '74%' }} />
+                  <div className="capy-skel-bar" style={{ width: '38%' }} />
+                </div>
+                <div className="capy-skel-user">
+                  <div className="capy-skel-bubble" style={{ width: '24%' }} />
+                </div>
+                <div className="capy-skel-group">
+                  <div className="capy-skel-bar" style={{ width: '88%' }} />
+                  <div className="capy-skel-bar" style={{ width: '44%' }} />
+                </div>
+              </div>
+            ) : (
+              <>
             {/* History Pagination Bar (>300 events) */}
             {hasMoreOlder && (
               <div className="capy-load-older-bar">
@@ -5019,46 +4706,34 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
               scrollContainerRef={scrollRef}
               isNearBottomRef={isNearBottomRef}
               isProgrammaticScrollRef={isProgrammaticScrollRef}
+              itemGap={0}
               onScrollSettlement={syncScrollBottomIndicator}
               renderItem={(item, idx) => {
-                const prevItem = idx > 0 ? virtualTranscriptItems[idx - 1] : null;
-                const showTimeDivider =
-                  !prevItem ||
-                  Math.abs(Date.parse(item.ts) - Date.parse(prevItem.ts)) > 10 * 60 * 1000;
-                const isLastTurn = idx === virtualTranscriptItems.length - 1;
+                const rhythm = rowRhythm[idx];
+                const gap = rhythm?.gap ?? (idx === 0 ? 'first' : 'turn');
+                const showTimeDivider = rhythm?.showTimeDivider ?? false;
+                const dividerLabel = rhythm?.formattedDividerTime ?? '';
 
                 return (
-                  <React.Fragment key={item.key}>
-                    {showTimeDivider && item.ts && (
-                      <div className="time-divider">
-                        {new Date(item.ts).toLocaleTimeString('zh-CN', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </div>
+                  <div key={item.key} className="transcript-row" data-row-gap={gap}>
+                    {showTimeDivider && dividerLabel && (
+                      <div className="time-divider">{dividerLabel}</div>
                     )}
                     {item.kind === 'assistant_turn' ? (
                       <AssistantTurnGroupRow
                         jamId={jam.id}
                         jamCode={jam.code}
                         group={item}
-                        isLastTurn={isLastTurn}
-                        defaultStepsOpen={isLastTurn ? liveCapsuleOpen : false}
                         toolResultsByCallId={toolResultsByCallId}
                         modelDisplayById={modelDisplayById}
-                        crewList={stableCrewList}
                         canRegenerate={!isCaptainPaused && !isSubmitting}
                         canExcerptToNotes={Boolean(captain?.jamId)}
                         workspacePath={effectiveWorkspacePath || undefined}
                         driveDir={captain?.driveDir}
-                        onSelectCrew={isCaptainMainView ? onSelectCrew : undefined}
                         onGenUiAction={handleGenUiAction}
                         onPreviewImage={handlePreviewImage}
                         onQuoteReply={handleQuoteReply}
-                        onRegenerateTurn={(prompt) => {
-                          setLiveCapsuleOpen(false);
-                          void handleSend(prompt.text, 'queue', prompt.attachments);
-                        }}
+                        onRegenerateTurn={handleRegenerateTurn}
                         onExcerptToNotes={handleExcerptToNotes}
                       />
                     ) : (
@@ -5069,437 +4744,261 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                         workspacePath={effectiveWorkspacePath || undefined}
                         driveDir={captain?.driveDir}
                         onRetryLastPrompt={handleRetryLastPrompt}
-                        onSelectCrew={onSelectCrew}
+                        onQuoteReply={handleQuoteReply}
                         onOpenSettings={onOpenSettings}
                         onGenUiAction={handleGenUiAction}
                         onPreviewImage={handlePreviewImage}
                       />
                     )}
-                  </React.Fragment>
+                  </div>
                 );
               }}
             />
 
-            {/* Honest Empty Guidance State */}
-            {!hasConversationContent &&
-              unmatchedOptimistic.length === 0 &&
-              !isWorking &&
-              !showAwaitingShimmer &&
-              (isSessionView ? (
-                <div className="captain-empty-hero">
-                  <IconBrandBadge size={42} />
-                  <div className="captain-empty-title">新会话已就绪</div>
-                  <div className="captain-empty-sub">
-                    {workspaceDisplayName
-                      ? `已关联工作区「${workspaceDisplayName}」${workspaceBranch ? `（${workspaceBranch}）` : ''}，支持官方 ACP 与 Pi 自定义模型，直接开聊或使用 /boost、/swarm 与全部 Poteto 技能。`
-                      : '自由独立对话，支持官方 ACP 与 Pi 自定义模型、/boost、/swarm 与全部 Poteto 技能；也可随时绑定本地工作区目录。'}
-                  </div>
-
-                  {!workspaceDisplayName && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={bindingWorkspace}
-                      onClick={() => void handleBindWorkspaceAction()}
-                      style={{ marginTop: 4 }}
-                    >
-                      <IconFolder size={13} />
-                      <span>{bindingWorkspace ? '正在绑定工作区…' : '选择工作区目录…'}</span>
-                    </button>
-                  )}
-
-                  <div
-                    className="captain-starter-chips capy-workflow-chips"
-                    aria-label="新会话快捷指令"
-                  >
-                    {SESSION_QUICK_LAUNCHERS.map((chip) => (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        className="starter-chip"
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                        title={chip.hint}
-                        disabled={isSubmitting}
-                        onClick={() => handleWorkflowChipClick(chip)}
-                      >
-                        <IconSparkles size={11.5} />
-                        <span>{chip.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : isCaptainMainView && captain ? (
-                <div className="captain-empty-hero">
-                  <CaptainAvatar
-                    avatar={captain.avatar}
-                    name={captain.alias || jam.title || '船长'}
-                    size={46}
-                  />
-                  <div className="captain-empty-title">
-                    {captain.alias || jam.title || '船长'} 已就位
-                  </div>
-                  <div className="captain-empty-sub">
-                    {captain.description?.trim() ||
-                      '直接下达目标或拆解任务，船长会统筹仓库上下文并按需派发后台船员并行推进。'}
-                  </div>
-
-                  {isUsingDriveOnly && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={bindingWorkspace}
-                      onClick={() => void handleBindWorkspaceAction()}
-                      style={{ marginTop: 4 }}
-                    >
-                      <IconFolder size={13} />
-                      <span>{bindingWorkspace ? '正在绑定项目目录…' : '绑定本地项目目录…'}</span>
-                    </button>
-                  )}
-
-                  <div className="captain-starter-chips">
-                    {CAPTAIN_STARTER_PROMPTS.map((chip) => {
-                      const label =
-                        chip === '先看下仓库现状并拆单' && isUsingDriveOnly
-                          ? '先绑定项目目录再看仓库现状'
-                          : chip;
-                      return (
-                        <button
-                          key={chip}
-                          type="button"
-                          className="starter-chip"
-                          disabled={isSubmitting || isCaptainPaused || bindingWorkspace}
-                          onClick={() => handleStarterChipClick(chip)}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div
-                    className="captain-starter-chips capy-workflow-chips"
-                    aria-label="Poteto 快捷工作流"
-                  >
-                    {CAPTAIN_POTETO_LAUNCHERS.map((chip) => (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        className="starter-chip"
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                        title={chip.hint}
-                        disabled={isSubmitting || isCaptainPaused}
-                        onClick={() => handleWorkflowChipClick(chip)}
-                      >
-                        <IconSparkles size={11.5} />
-                        <span>{chip.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="captain-empty-hero">
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
-                    <div className="crew-empty-code">{jam.code}</div>
-                    {jam.crewRole && CREW_ROLE_META[jam.crewRole] && (
-                      <span
-                        className={`badge ${jam.crewRole === 'reviewer' ? 'warning' : 'primary'}`}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
-                        title={CREW_ROLE_META[jam.crewRole].title}
-                      >
-                        {jam.crewRole === 'reviewer' && <IconShield size={11} />}
-                        <span>{CREW_ROLE_META[jam.crewRole].label}</span>
-                      </span>
-                    )}
-                    {jam.crewTier && CREW_TIER_META[jam.crewTier] && (
-                      <span
-                        className={`badge ${jam.crewTier === 'complex' ? 'warning' : ''}`}
-                        title={
-                          jam.crewTierReason
-                            ? `${CREW_TIER_META[jam.crewTier].desc} · ${jam.crewTierReason}`
-                            : CREW_TIER_META[jam.crewTier].desc
-                        }
-                      >
-                        {CREW_TIER_META[jam.crewTier].label}
-                      </span>
-                    )}
-                    {jam.executionTarget &&
-                      jam.executionTarget !== 'local' &&
-                      CREW_EXECUTION_TARGET_META[jam.executionTarget] && (
-                        <span
-                          className={`badge ${jam.executionTarget === 'remote_ssh' ? 'primary' : ''}`}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
-                          title={CREW_EXECUTION_TARGET_META[jam.executionTarget].title}
-                        >
-                          {CREW_EXECUTION_TARGET_META[jam.executionTarget].isCloud && (
-                            <IconCloud size={11} />
-                          )}
-                          <span>{CREW_EXECUTION_TARGET_META[jam.executionTarget].label}</span>
-                        </span>
-                      )}
-                  </div>
-                  <div className="captain-empty-title">{jam.title || '船员已就绪'}</div>
-                  <div className="captain-empty-sub">
-                    {worktree
-                      ? `独立分支 ${worktree.branch} 已就绪，支持 /boost /swarm 等反重力指令与 Poteto 技能。`
-                      : '当前船员会话已就绪，支持 /boost /swarm 等反重力指令与 Poteto 技能。'}
-                  </div>
-                  <div
-                    className="captain-starter-chips capy-workflow-chips"
-                    aria-label="船员快捷指令"
-                  >
-                    {CREW_QUICK_LAUNCHERS.map((chip) => (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        className="starter-chip"
-                        title={chip.hint}
-                        disabled={isSubmitting}
-                        onClick={() => handleWorkflowChipClick(chip)}
-                      >
-                        {chip.label}
-                      </button>
-                    ))}
-                  </div>
-                  {onBackToCaptain && (
-                    <button type="button" className="btn sm" onClick={onBackToCaptain} style={{ marginTop: 4 }}>
-                      返回船长主对话
-                    </button>
-                  )}
-                </div>
-              ))}
-
             {/* Optimistic User Messages */}
             {unmatchedOptimistic.map((opt) => (
-              <div key={opt.id} className="user-row msg-enter">
-                {opt.text && <div className="user-capsule">{opt.text}</div>}
-                <MessageAttachmentsRow
-                  attachments={opt.attachments}
-                  onPreviewImage={handlePreviewImage}
-                />
-                {opt.delivery === 'interrupt' && (
-                  <span className="user-meta">打断发送</span>
-                )}
+              <div key={opt.id} className="transcript-row" data-row-gap="turn">
+                <div className="user-row msg-enter">
+                  {opt.text && (
+                    <div className="user-bubble-wrap">
+                      <div className="user-capsule">{opt.text}</div>
+                    </div>
+                  )}
+                  <MessageAttachmentsRow
+                    attachments={opt.attachments}
+                    onPreviewImage={handlePreviewImage}
+                  />
+                  {opt.delivery === 'interrupt' && (
+                    <span className="user-meta">打断发送</span>
+                  )}
+                </div>
               </div>
             ))}
 
-            {/* Persistent Stage Status Badge when queued or waiting approval (zero arbitrary timeout hiding) */}
+            {/* Unified Centered ActivityLine when queued or waiting approval */}
             {nonWorkingStageInfo && (
-              <div className="agent-turn live-turn msg-enter">
-                <div className="live-working-header" style={{ gap: 8, flexWrap: 'wrap' }}>
-                  {nonWorkingStageInfo.stage === 'waiting_approval' ? (
-                    <IconShield size={13} />
-                  ) : (
-                    <DotMatrix3x3 small />
-                  )}
-                  <span
-                    className={RUN_STAGE_META[nonWorkingStageInfo.stage].badgeClass}
-                    data-run-stage={nonWorkingStageInfo.stage}
-                  >
-                    {RUN_STAGE_META[nonWorkingStageInfo.stage].label}
-                  </span>
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      fontSize: 12,
-                      color: 'var(--fg-tertiary)',
+              <div className="transcript-row" data-row-gap="tight">
+                <div className="agent-turn live-turn msg-enter">
+                  <ActivityLine
+                    state={{
+                      kind: 'working',
+                      stage: nonWorkingStageInfo.stage,
+                      startedAt: nonWorkingStageInfo.startedAt,
+                      pendingQueueCount: pendingQueue.length,
+                      approvalHint:
+                        nonWorkingStageInfo.stage === 'waiting_approval'
+                          ? nonWorkingStageInfo.hint || undefined
+                          : undefined,
                     }}
-                  >
-                    <IconClock size={11.5} />
-                    <span>已等待</span>
-                    <LiveTimer startedAt={nonWorkingStageInfo.startedAt} />
-                  </span>
-                </div>
-                <div className="capy-step-stream live">
-                  <div className="capy-step-entry">
-                    <div className="capy-step-row static">
-                      <span className="capy-thinking-pulse" style={{ fontSize: 12.5 }}>
-                        {nonWorkingStageInfo.hint}
-                      </span>
-                    </div>
-                  </div>
+                    isOpen={false}
+                    canExpand={false}
+                    onToggleOpen={() => {}}
+                  />
                 </div>
               </div>
             )}
 
             {/* Chronological Interleaved Live Streaming Turn */}
-            {isWorking && (
-              <LiveStreamingTurn
-                jam={jam}
-                delta={activeDelta}
-                crewList={stableCrewList}
-                isOpen={liveCapsuleOpen}
-                onToggleOpen={() => setLiveCapsuleOpen((v) => !v)}
-                hasSelfLiveAsk={selfLiveAsks.length > 0}
-                pendingQueueCount={pendingQueue.length}
-                fallbackStartedAt={runStartFallbackRef.current[jam.id] ?? awaitingMeta?.startedAt}
-                workspacePath={effectiveWorkspacePath || undefined}
-                driveDir={captain?.driveDir}
-                onSelectCrew={isCaptainMainView ? onSelectCrew : undefined}
-                onGenUiAction={handleGenUiAction}
-                onPreviewImage={handlePreviewImage}
-              />
+            {showLiveTurn && (
+              <div className="transcript-row" data-row-gap="tight">
+                <LiveStreamingTurnSlot
+                  jam={jam}
+                  deltaOverride={delta}
+                  isOpen={!liveStepsCollapsed}
+                  onToggleOpen={handleToggleLiveSteps}
+                  hasSelfLiveAsk={selfLiveAsks.length > 0}
+                  pendingQueueCount={pendingQueue.length}
+                  fallbackStartedAt={runStartFallbackRef.current[jam.id] ?? awaitingMeta?.startedAt}
+                  workspacePath={effectiveWorkspacePath || undefined}
+                  driveDir={captain?.driveDir}
+                  onGenUiAction={handleGenUiAction}
+                  onPreviewImage={handlePreviewImage}
+                  isNearBottomRef={isNearBottomRef}
+                  isProgrammaticScrollRef={isProgrammaticScrollRef}
+                  onScrollToBottom={scrollToBottom}
+                />
+              </div>
             )}
 
             {/* Centered Waiting Banner in Pure Chinese ONLY while Crew is working or awaiting approval */}
-            {isCaptainMainView && activeWaitingCrews.length > 0 && (
-              <div className="waiting-on-banner">
-                <DotMatrix3x3 small />
-                <span>等待船员</span>
-                {activeWaitingCrews.slice(0, 3).map((crew, idx) => (
-                  <React.Fragment key={crew.id}>
-                    {idx > 0 && <span className="waiting-on-sep">、</span>}
+            {isCaptainMainView && activeWaitingCrews.length > 0 && (() => {
+              const waitingKey = `${jam.id}:${activeWaitingCrews.map((c) => c.id).join(',')}`;
+              if (dismissedWaitingKey === waitingKey) return null;
+              const askCrew = activeWaitingCrews.find(
+                (c) => (liveAsksByJamId.get(c.id)?.length ?? 0) > 0 || c.finalState === 'pending_user',
+              );
+              const firstCrewAsk = askCrew ? liveAsksByJamId.get(askCrew.id)?.[0] : undefined;
+              const waitingHasNeedsYou = Boolean(askCrew);
+              return (
+                <div className="transcript-row" data-row-gap="tight">
+                  <div className={`waiting-on-banner ${waitingHasNeedsYou ? 'is-needs-you' : ''}`}>
+                    <DotMatrix3x3
+                      state={waitingHasNeedsYou ? 'needs_you' : workingCrewCount > 0 ? 'working' : 'waiting'}
+                      tone={waitingHasNeedsYou ? 'primary' : 'muted'}
+                    />
+                    <span>等待</span>
+                    {waitingHasNeedsYou && askCrew ? (
+                      <button
+                        type="button"
+                        className="waiting-on-link is-text-link focus-gutter"
+                        onClick={() => onSelectCrew?.(askCrew.id, false)}
+                        title={firstCrewAsk?.title || `处理 ${askCrew.code} 审批`}
+                      >
+                        {`你确认 ${firstCrewAsk?.title?.trim() || askCrew.code}`}
+                      </button>
+                    ) : (
+                      <>
+                        {activeWaitingCrews.slice(0, 3).map((crew, idx) => (
+                          <React.Fragment key={crew.id}>
+                            {idx > 0 && <span className="waiting-on-sep">、</span>}
+                            <button
+                              type="button"
+                              className="waiting-on-link"
+                              onClick={() => onSelectCrew?.(crew.id, false)}
+                              title={`围观 ${crew.code}${crew.title ? ` · ${crew.title}` : ''}`}
+                            >
+                              {crew.code}
+                              {crew.title ? ` · ${crew.title}` : ''}
+                            </button>
+                          </React.Fragment>
+                        ))}
+                        {activeWaitingCrews.length > 3 && (
+                          <span className="waiting-on-sep">等 {activeWaitingCrews.length} 项</span>
+                        )}
+                      </>
+                    )}
                     <button
                       type="button"
-                      className="waiting-on-link"
-                      onClick={() => onSelectCrew?.(crew.id, false)}
-                      title={`围观 ${crew.code}${crew.title ? ` · ${crew.title}` : ''}`}
+                      className="waiting-on-dismiss"
+                      onClick={() => setDismissedWaitingKey(waitingKey)}
                     >
-                      {crew.code}
-                      {crew.title ? ` · ${crew.title}` : ''}
+                      忽略
                     </button>
-                  </React.Fragment>
-                ))}
-                {activeWaitingCrews.length > 3 && (
-                  <span className="waiting-on-sep">等 {activeWaitingCrews.length} 项</span>
-                )}
-              </div>
+                  </div>
+                </div>
+              );
+            })()}
+              </>
             )}
           </div>
         </div>
       </div>
 
-      {/* Bottom Interactive Dock: Floating Mini Capsule + Focused Approval Queue + Status/Queue Bars + Composer */}
+      {/* Bottom Interactive Dock: Scroll Pill + Grounded Composer Shell + External Bottom Bar */}
       <div className="composer-area">
-        <div className="composer-inner" ref={popoverContainerRef}>
-          {/* Centered Floating Dock directly above Composer: [↓] + [::: N ^] */}
-          {(showScrollBottom || capsuleCrewItems.length > 0) && (
-            <div className="composer-float-dock">
-              {showScrollBottom && (
-                <button
-                  type="button"
-                  className="float-pill-btn scroll-pill"
-                  onClick={() => scrollToBottom('smooth')}
-                  title="回到底部"
-                  aria-label="回到底部"
-                >
-                  <IconArrowDown size={13.5} />
-                </button>
-              )}
-
-              {capsuleCrewItems.length > 0 && (
-                <div className={`crew-mini-capsule-wrap ${crewCapsuleOpen ? 'open' : ''}`}>
-                  <button
-                    type="button"
-                    className={`float-pill-btn crew-mini-capsule-btn ${crewCapsuleOpen ? 'open' : ''}`}
-                    onClick={() => {
-                      setCrewCapsuleOpen((v) => !v);
-                      setModelPopoverOpen(false);
-                      setAttachMenuOpen(false);
-                    }}
-                    title={
-                      workingCrewCount > 0
-                        ? `${workingCrewCount} 个船员执行中，点击展开列表`
-                        : activeWaitingCrews.length > 0
-                          ? `${activeWaitingCrews.length} 个船员待处理，点击展开列表`
-                          : `${reviewPendingCrews.length} 个船员已完成待查看，点击展开列表`
-                    }
-                  >
-                    {activeWaitingCrews.length > 0 ? (
-                      <DotMatrix3x3 small />
-                    ) : (
-                      <span className="waiting-crew-dot ok" />
-                    )}
-                    <span className="crew-mini-count">{capsuleCrewItems.length}</span>
-                    <IconChevUp size={12} className={`crew-mini-chev ${crewCapsuleOpen ? 'open' : ''}`} />
-                  </button>
-
-                  {crewCapsuleOpen && (
-                    <div className="crew-mini-popover" role="dialog" aria-label="活跃船员列表">
-                      <div className="crew-mini-popover-list">
-                        {capsuleCrewItems.map((crew) => {
-                          const crewWorking = crew.status === 'working';
-                          const crewAskCount = liveAsksByJamId.get(crew.id)?.length ?? 0;
-                          return (
-                            <div
-                              key={crew.id}
-                              className="crew-mini-row"
-                              onClick={() => {
-                                setCrewCapsuleOpen(false);
-                                onSelectCrew?.(crew.id, false);
-                              }}
-                              role="button"
-                              tabIndex={0}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  setCrewCapsuleOpen(false);
-                                  onSelectCrew?.(crew.id, false);
-                                }
-                              }}
-                            >
-                              <span className="crew-mini-row-status">
-                                {crewWorking ? (
-                                  <DotMatrix3x3 small />
-                                ) : (
-                                  <span
-                                    className={`waiting-crew-dot ${crewAskCount > 0 ? 'warn' : 'ok'}`}
-                                  />
-                                )}
-                              </span>
-                              <span className="crew-mini-row-code">{crew.code}</span>
-                              <span className="crew-mini-row-title mask-fade-r">
-                                {crew.title || '执行任务中'}
-                              </span>
-                              {crewAskCount > 0 ? (
-                                <span className="crew-mini-tag warn">待审批</span>
-                              ) : crewWorking ? (
-                                <LiveTimer startedAt={crew.activeRunStartedAt || crew.updatedAt} />
-                              ) : (
-                                <span className="crew-mini-tag ok">待查看</span>
-                              )}
-                              {crew.worktreeId && onSelectCrew && (
-                                <button
-                                  type="button"
-                                  className="crew-mini-diff-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setCrewCapsuleOpen(false);
-                                    onSelectCrew(crew.id, true);
-                                  }}
-                                >
-                                  Diff
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                      {reviewPendingCrews.length > 0 && (
-                        <div className="crew-mini-popover-footer">
-                          <button
-                            type="button"
-                            className="crew-mini-mark-read-btn"
-                            onClick={() => {
-                              const targets = reviewPendingCrews.filter((c) => c.unread);
-                              setCrewCapsuleOpen(false);
-                              for (const c of targets) {
-                                void bridge.markRead(c.id).catch(() => undefined);
-                              }
-                            }}
-                          >
-                            全部标为已读
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+        <div className="composer-inner">
+          {showScrollBottom && !isEmptySession && (
+            <div className="capy-scroll-bottom-float">
+              <button
+                type="button"
+                className={`float-pill-btn scroll-pill ${unreadBelowCount > 0 ? 'has-count' : ''}`}
+                onClick={() => {
+                  setUnreadBelowCount(0);
+                  scrollToBottom('smooth');
+                }}
+                title={
+                  unreadBelowCount > 0
+                    ? `${unreadBelowCount} 条新消息，点击回到底部`
+                    : '回到底部'
+                }
+                aria-label="回到底部"
+              >
+                <IconArrowDown size={14} />
+                <span className="scroll-pill-count">
+                  {unreadBelowCount > 0 ? `${unreadBelowCount} 条消息` : '滚动到底部'}
+                </span>
+              </button>
             </div>
           )}
 
-          {/* Focused Single-Card Approval Queue */}
+          {/* Capy-Style Grounded Composer Shell */}
+          <div
+            className={`composer-shell ${
+              pendingQueue.length > 0 ||
+              attachments.length > 0 ||
+              Boolean(focusedAsk) ||
+              activeWaitingCrews.length > 0 ||
+              isCaptainPaused ||
+              (isCrewView && jam.personActive === true) ||
+              Boolean(pendingGenUiAction)
+                ? 'is-grounded'
+                : ''
+            }`}
+          >
+            {/* Active Subagent Collapsible Ground Tray (Capy 1:1) */}
+            {activeWaitingCrews.length > 0 && (
+              <div
+                ref={crewCapsuleAnchorRef}
+                className={`capy-subagent-tray-wrap ${crewCapsuleOpen ? 'is-open' : ''}`}
+              >
+                {!crewCapsuleOpen ? (
+                  <div className="capy-subagent-tray-bar">
+                    <button
+                      type="button"
+                      className="capy-subagent-tray-toggle"
+                      onClick={() => {
+                        setCrewCapsuleOpen(true);
+                        setModelPopoverOpen(false);
+                        setAttachMenuOpen(false);
+                      }}
+                      title={`${activeWaitingCrews.length} 个活跃船员，点击展开`}
+                      aria-expanded={false}
+                    >
+                      <DotMatrix3x3
+                        small
+                        state={workingCrewCount > 0 ? 'working' : 'waiting'}
+                        tone={
+                          activeWaitingCrews.some((c) => (liveAsksByJamId.get(c.id)?.length ?? 0) > 0)
+                            ? 'primary'
+                            : 'muted'
+                        }
+                      />
+                      <span className="capy-subagent-count">{activeWaitingCrews.length}</span>
+                      <IconChevUp size={12} />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="capy-subagent-tray" role="region" aria-label="活跃船员列表">
+                    {activeWaitingCrews.map((crew) => {
+                      const crewWorking = crew.status === 'working';
+                      const crewNeedsYou = (liveAsksByJamId.get(crew.id)?.length ?? 0) > 0;
+                      return (
+                        <button
+                          key={crew.id}
+                          type="button"
+                          className="capy-subagent-row"
+                          onClick={() => {
+                            setCrewCapsuleOpen(false);
+                            onSelectCrew?.(crew.id, false);
+                          }}
+                        >
+                          <DotMatrix3x3
+                            small
+                            state={crewNeedsYou ? 'needs_you' : crewWorking ? 'working' : 'waiting'}
+                            tone={crewNeedsYou ? 'primary' : 'muted'}
+                          />
+                          <OverflowFadeText className="capy-subagent-title">
+                            {crew.title || '执行任务中'}
+                          </OverflowFadeText>
+                          <span className="capy-subagent-code">{crew.code}</span>
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="capy-subagent-collapse-bar"
+                      onClick={() => setCrewCapsuleOpen(false)}
+                      title="收起活跃船员"
+                      aria-label="收起活跃船员"
+                    >
+                      <IconChevDown size={14} />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Focused Single-Card Approval Queue */}
           {focusedAsk && (() => {
             const busy = Boolean(respondingAskIds[focusedAsk.id]);
             const sourceCrew = focusedAsk.jamId !== jam.id ? crewById.get(focusedAsk.jamId) : null;
@@ -5565,7 +5064,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                       {focusedAsk.title}
                     </span>
                     {focusedAsk.toolName && (
-                      <span className="badge">{TOOL_LABELS[focusedAsk.toolName] || focusedAsk.toolName}</span>
+                      <span className="badge">{formatToolDisplayName(focusedAsk.toolName)}</span>
                     )}
                   </div>
 
@@ -5639,9 +5138,9 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                           <div
                             role="radiogroup"
                             aria-label="澄清选项"
-                            style={{ display: 'flex', flexDirection: 'column', gap: 5 }}
+                            style={{ display: 'flex', flexDirection: 'column', gap: 2 }}
                           >
-                            {focusedAsk.options.map((opt) => {
+                            {focusedAsk.options.map((opt, idx) => {
                               const checked = selectedClarifyOptId === opt.optionId;
                               return (
                                 <button
@@ -5650,14 +5149,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                                   role="radio"
                                   aria-checked={checked}
                                   disabled={busy}
-                                  className={`acp-permission-btn ${checked ? 'allow' : ''}`}
-                                  style={{
-                                    justifyContent: 'flex-start',
-                                    textAlign: 'left',
-                                    width: '100%',
-                                    height: 'auto',
-                                    padding: '7px 10px',
-                                  }}
+                                  className={`ask-clarify-option-btn ${checked ? 'selected' : ''}`}
                                   onClick={() =>
                                     setSelectedClarifyOptionByAskId((prev) => ({
                                       ...prev,
@@ -5665,35 +5157,18 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                                     }))
                                   }
                                 >
-                                  <span
-                                    style={{
-                                      width: 14,
-                                      height: 14,
-                                      borderRadius: '50%',
-                                      border: '1.5px solid currentColor',
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                      flexShrink: 0,
-                                    }}
-                                  >
-                                    {checked && (
-                                      <span
-                                        style={{
-                                          width: 7,
-                                          height: 7,
-                                          borderRadius: '50%',
-                                          background: 'currentColor',
-                                        }}
-                                      />
-                                    )}
-                                  </span>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                                    <span style={{ fontWeight: 550 }}>{opt.name}</span>
+                                  <span className="ask-clarify-option-keycap">{idx + 1}</span>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 }}>
+                                    <span style={{ fontWeight: 450, color: checked ? 'var(--fg)' : undefined }}>
+                                      {opt.name}
+                                    </span>
                                     {opt.description && (
-                                      <span style={{ fontSize: 11.5, opacity: 0.8 }}>{opt.description}</span>
+                                      <span style={{ fontSize: 12, color: 'var(--muted-foreground-2)' }}>
+                                        {opt.description}
+                                      </span>
                                     )}
                                   </div>
+                                  {checked && <IconCheck size={14} />}
                                 </button>
                               );
                             })}
@@ -5761,75 +5236,16 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                     </div>
                   ) : focusedAsk.kind === 'permission' ? (
                     <div className="acp-permission-actions">
-                      {focusedAsk.options.length > 0 ? (
-                        (() => {
-                          const primaryApprove =
-                            focusedAsk.options.find(
-                              (o) =>
-                                inferAskOptionDecision(o) === 'approve' &&
-                                !o.kind.toLowerCase().includes('always'),
-                            ) ?? focusedAsk.options.find((o) => inferAskOptionDecision(o) === 'approve');
-                          const primaryDeny = focusedAsk.options.find(
-                            (o) => inferAskOptionDecision(o) === 'deny',
-                          );
-                          return focusedAsk.options.map((opt) => {
-                            const meta = getPermissionOptionMeta(opt);
-                            const isPrimaryApprove = opt === primaryApprove;
-                            const isPrimaryDeny = opt === primaryDeny;
-                            const btnClass =
-                              meta.tone === 'deny'
-                                ? 'acp-permission-btn deny'
-                                : meta.tone === 'allow-always'
-                                  ? 'acp-permission-btn allow'
-                                  : isPrimaryApprove
-                                    ? 'acp-permission-btn allow'
-                                    : 'acp-permission-btn';
-                            return (
-                              <button
-                                key={opt.optionId}
-                                type="button"
-                                className={btnClass}
-                                disabled={busy}
-                                title={opt.description || meta.scopeHint}
-                                onClick={() =>
-                                  void handleRespondAsk(focusedAsk, {
-                                    optionId: opt.optionId,
-                                    decision: meta.decision,
-                                  })
-                                }
-                              >
-                                <span>{opt.name}</span>
-                                {meta.tone === 'allow-always' && (
-                                  <span style={{ fontSize: 10.5, opacity: 0.8 }}>（本次会话）</span>
-                                )}
-                                {isPrimaryApprove && <kbd className="ask-kbd">{formatAltShortcut('1')}</kbd>}
-                                {isPrimaryDeny && <kbd className="ask-kbd">Esc</kbd>}
-                              </button>
-                            );
-                          });
-                        })()
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="acp-permission-btn allow"
-                            disabled={busy}
-                            onClick={() => void handleRespondAsk(focusedAsk, { decision: 'approve' })}
-                          >
-                            <span>允许</span>
-                            <kbd className="ask-kbd">{formatAltShortcut('1')}</kbd>
-                          </button>
-                          <button
-                            type="button"
-                            className="acp-permission-btn deny"
-                            disabled={busy}
-                            onClick={() => void handleRespondAsk(focusedAsk, { decision: 'deny' })}
-                          >
-                            <span>拒绝</span>
-                            <kbd className="ask-kbd">Esc</kbd>
-                          </button>
-                        </>
-                      )}
+                      <PermissionActionButtons
+                        ask={focusedAsk}
+                        variant="chat"
+                        busy={busy}
+                        showShortcuts
+                        currentMode={currentModeValue}
+                        switchingToAuto={switchingAskAuto}
+                        onRespond={(answer) => handleRespondAsk(focusedAsk, answer)}
+                        onSwitchToAuto={() => handleSwitchAskToAuto(focusedAsk)}
+                      />
                     </div>
                   ) : (
                     /* dispatch_confirm */
@@ -5878,145 +5294,146 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
             </div>
           )}
 
-          {/* Crew Person-Active Takeover Banner */}
-          {isCrewView && jam.personActive === true && (
-            <div className="capy-person-active-banner" role="status">
-              <span>你正在人工接管此船员，完工后不会自动打断船长</span>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={releasingPerson}
-                onClick={() => void handleReleaseCrewPerson()}
-              >
-                <IconUndo size={12} />
-                <span>{releasingPerson ? '交还中…' : '交还船长'}</span>
-              </button>
-            </div>
-          )}
-
-          {/* Context Auto-Compact Hint Bar */}
-          {showCompactHintBar && contextUtilPct !== null && (
-            <div className="capy-compact-hint-bar" role="status">
-              <span>
-                上下文已达 {contextUtilPct}%
-                {totalContextTokens > 0 ? `（${formatTokens(totalContextTokens)} tokens）` : ''}
-                ，点击执行官方 /compact 压缩
-              </span>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={isCompacting}
-                onClick={() => void handleTriggerCompact()}
-              >
-                <span>{isCompacting ? '正在压缩…' : '执行 /compact 压缩'}</span>
-              </button>
-            </div>
-          )}
-
-          {/* Capy-Style Pending Queue Bar directly above Composer */}
-          {pendingQueue.length > 0 && (
-            <div className="capy-pending-queue-bar" role="region" aria-label="待发消息队列">
-              {pendingQueue.map((item, idx) => {
-                const busy = pendingQueueBusyId === item.id;
-                return (
-                  <div key={item.id} className="capy-pending-queue-item">
-                    <span className="badge" style={{ flexShrink: 0 }}>
-                      待发 #{idx + 1}
-                    </span>
-                    <span
-                      className="mask-fade-r"
-                      style={{ flex: 1, minWidth: 0, fontSize: 12.5 }}
-                      title={item.text}
-                    >
-                      {item.text}
-                    </span>
-                    <div className="capy-pending-queue-actions">
-                      <button
-                        type="button"
-                        className="btn sm primary"
-                        disabled={Boolean(pendingQueueBusyId)}
-                        title="中止当前回合并立即发送此条消息"
-                        onClick={() => void handlePromoteQueueItem(item)}
-                      >
-                        {busy ? '处理中…' : '立即打断发送'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn sm"
-                        disabled={Boolean(pendingQueueBusyId)}
-                        title="从待发队列撤回并放回输入框编辑"
-                        onClick={() => void handleEditQueueItem(item)}
-                      >
-                        <IconEdit size={11} />
-                        <span>撤回编辑</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn sm ghost"
-                        disabled={Boolean(pendingQueueBusyId)}
-                        title="取消此条排队消息"
-                        onClick={() => void handleCancelQueueItem(item)}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {/* GenUI / OpenUI Host Confirmation Bar for send_prompt actions */}
-          {pendingGenUiAction && (
-            <div className="capy-genui-confirm-bar" role="alert">
-              <div className="capy-genui-confirm-main">
-                <span className="badge primary">交互视图请求发送</span>
-                <span className="capy-genui-confirm-desc">
-                  {pendingGenUiAction.label}：<code>{pendingGenUiAction.text}</code>
-                </span>
-              </div>
-              <div className="capy-genui-confirm-actions">
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  disabled={isCaptainPaused || isSubmitting}
-                  onClick={() => {
-                    const textToSend = pendingGenUiAction.text;
-                    setPendingGenUiAction(null);
-                    setLiveCapsuleOpen(false);
-                    void handleSend(textToSend, 'queue');
-                  }}
-                >
-                  <IconSend size={11} />
-                  <span>确认发送</span>
-                </button>
+            {/* Crew Person-Active Takeover Banner */}
+            {isCrewView && jam.personActive === true && (
+              <div className="capy-person-active-banner" role="status">
+                <span>你正在人工接管此船员，完工后不会自动打断船长</span>
                 <button
                   type="button"
                   className="btn sm"
-                  onClick={() => {
-                    const textToFill = pendingGenUiAction.text;
-                    setPendingGenUiAction(null);
-                    fillDraftAndFocus(textToFill);
-                  }}
+                  disabled={releasingPerson}
+                  onClick={() => void handleReleaseCrewPerson()}
                 >
-                  <span>填回编辑框</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn sm ghost"
-                  onClick={() => setPendingGenUiAction(null)}
-                >
-                  <span>取消</span>
+                  <IconUndo size={12} />
+                  <span>{releasingPerson ? '交还中…' : '交还船长'}</span>
                 </button>
               </div>
-            </div>
-          )}
+            )}
 
-          {/* Single-Layer Capy-Style Floating Composer */}
-          <div className="composer-shell">
+            {/* Capy-Style Pending Queue Bar directly above Composer */}
+            {pendingQueue.length > 0 && (
+              <div className="capy-pending-queue-bar" role="region" aria-label="待发消息队列">
+                {pendingQueue.map((item, idx) => {
+                  const busy = pendingQueueBusyId === item.id;
+                  const attCount = item.attachments?.length ?? 0;
+                  const displayText =
+                    item.text?.trim() || (attCount > 0 ? `已附带 ${attCount} 个附件` : '');
+                  return (
+                    <div key={item.id} className="capy-pending-queue-item">
+                      <span className="badge" style={{ flexShrink: 0 }}>
+                        待发 #{idx + 1}
+                      </span>
+                      <OverflowFadeText
+                        className="capy-pending-queue-text"
+                        title={item.text || displayText}
+                      >
+                        {displayText}
+                      </OverflowFadeText>
+                      {item.text?.trim() && attCount > 0 && (
+                        <span className="badge" style={{ flexShrink: 0, fontSize: 10.5 }}>
+                          +{attCount} 附件
+                        </span>
+                      )}
+                      <div className="capy-pending-queue-actions">
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          disabled={Boolean(pendingQueueBusyId)}
+                          title="中止当前回合并立即发送此条消息"
+                          onClick={() => void handlePromoteQueueItem(item)}
+                        >
+                          {busy ? '处理中…' : '立即打断发送'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={Boolean(pendingQueueBusyId)}
+                          title="从待发队列撤回并放回输入框编辑"
+                          onClick={() => void handleEditQueueItem(item)}
+                        >
+                          <IconUndo size={11} />
+                          <span>撤回编辑</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm ghost"
+                          disabled={Boolean(pendingQueueBusyId)}
+                          title="取消此条排队消息"
+                          onClick={() => void handleCancelQueueItem(item)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* GenUI / OpenUI Host Confirmation Bar for send_prompt actions */}
+            {pendingGenUiAction && (
+              <div className="capy-genui-confirm-bar" role="alert">
+                <div className="capy-genui-confirm-main">
+                  <span className="badge primary">交互视图请求发送</span>
+                  <span className="capy-genui-confirm-desc">
+                    {pendingGenUiAction.label}：<code>{pendingGenUiAction.text}</code>
+                  </span>
+                </div>
+                <div className="capy-genui-confirm-actions">
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={isCaptainPaused || isSubmitting}
+                    onClick={() => {
+                      const textToSend = pendingGenUiAction.text;
+                      setPendingGenUiAction(null);
+                      setLiveStepsCollapsed(false);
+                      void handleSend(textToSend, 'queue').then((ok) => {
+                        if (ok) {
+                          onGenUiAction?.({ type: 'send_prompt', text: textToSend });
+                        }
+                      });
+                    }}
+                  >
+                    <IconArrowUp size={12} />
+                    <span>确认发送</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={isCaptainPaused}
+                    onClick={() => {
+                      if (isCaptainPaused) {
+                        setSendError('船长当前已暂停，请先点击「恢复船长」。');
+                        return;
+                      }
+                      const textToFill = pendingGenUiAction.text;
+                      setPendingGenUiAction(null);
+                      fillDraftAndFocus(textToFill);
+                      onGenUiAction?.({ type: 'fill_prompt', text: textToFill });
+                    }}
+                  >
+                    <span>填回编辑框</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    onClick={() => setPendingGenUiAction(null)}
+                  >
+                    <span>取消</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Floating Overlays: 5-Group Slash Command Menu */}
             {slashOpen && (
-              <div className="slash-menu" role="listbox" aria-label="斜杠命令">
+              <div
+                ref={slashMenuRef}
+                className={`slash-menu ${isEmptySession ? 'is-drop-down' : ''}`}
+                role="listbox"
+                aria-label="斜杠命令"
+              >
                 <div className="slash-menu-scroll">
                   {slashEntries.length === 0 ? (
                     <div className="model-popover-empty">未找到匹配的斜杠命令</div>
@@ -6033,6 +5450,8 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                               slashItemRefs.current[idx] = el;
                             }}
                             type="button"
+                            role="option"
+                            aria-selected={idx === activeSlashIdx}
                             className={`slash-menu-item ${idx === activeSlashIdx ? 'active' : ''}`}
                             onMouseEnter={() => setActiveSlashIdx(idx)}
                             onClick={() => applySlashCommand(entry)}
@@ -6046,9 +5465,9 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                   )}
                 </div>
                 <div className="slash-menu-footer">
-                  <span>↑↓ 选择</span>
-                  <span>Enter / Tab 插入</span>
-                  <span>Esc 关闭</span>
+                  <span className="capy-kbd-hint"><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+                  <span className="capy-kbd-hint"><kbd>↵</kbd> 插入</span>
+                  <span className="capy-kbd-hint"><kbd>Esc</kbd> 关闭</span>
                   {!slashQuery.trim() && (
                     <span style={{ marginLeft: 'auto', opacity: 0.78 }}>输入 prin 检索原则</span>
                   )}
@@ -6056,20 +5475,25 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
               </div>
             )}
 
-            {/* Floating Overlays: 4-Group @ Mention Menu (Crew / Task / Drive / Workspace Files) */}
+            {/* Floating Overlays: 4-Group @ Mention Menu */}
             {mentionOpen && (
               <div
-                className="mention-popup"
+                ref={mentionMenuRef}
+                className={`mention-popup ${isEmptySession ? 'is-drop-down' : ''}`}
                 role="listbox"
                 aria-label="提及船员、任务、Drive 文档或工作区文件"
-                style={{ width: 'min(440px, calc(100vw - 48px))' }}
               >
+                {!hasBoundWorkspace && (
+                  <div className="capy-mention-unbound-hint">
+                    未绑定代码目录 · 仅展示 Drive 文档与船员/任务
+                  </div>
+                )}
                 {mentionSections.length === 0 ? (
                   <div className="model-popover-empty">
                     {mentionLoading ? '检索中…' : '未找到匹配的船员、任务、文档或文件'}
                   </div>
                 ) : (
-                  <div className="mention-popup-list" style={{ maxHeight: 280 }}>
+                  <div className="mention-popup-list">
                     {mentionSections.map((section) => (
                       <React.Fragment key={section.key}>
                         <div className="popover-section-label capy-slash-group-label">
@@ -6078,18 +5502,17 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                         </div>
                         {section.items.map(({ item, idx }) => {
                           const isActive = idx === safeMentionIdx;
-                          const canAttachContent = item.canAttach;
                           const icon =
                             item.group === 'crew' ? (
-                              <IconUsers size={13} />
+                              <IconUsers size={14} />
                             ) : item.group === 'task' ? (
-                              <IconCheckSquare size={13} />
+                              <IconCheckSquare size={14} />
                             ) : item.group === 'drive' ? (
-                              <IconDrive size={13} />
+                              <IconDrive size={14} />
                             ) : item.file.isDir ? (
-                              <IconFolder size={13} />
+                              <IconFolder size={14} />
                             ) : (
-                              <IconFile size={13} />
+                              <IconFile size={14} />
                             );
                           return (
                             <div
@@ -6101,99 +5524,34 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                               aria-selected={isActive}
                               tabIndex={-1}
                               className={`mention-item ${isActive ? 'active' : ''}`}
-                              style={{ cursor: 'pointer', gap: 6 }}
                               onMouseEnter={() => setActiveMentionIdx(idx)}
                               onClick={() => applyMentionOption(item, { attachContent: false })}
                             >
-                              <span style={{ display: 'inline-flex', flexShrink: 0, opacity: 0.85 }}>
+                              <span className="capy-mention-item-icon" aria-hidden="true">
                                 {icon}
                               </span>
-                              <span
-                                className="mention-item-path mask-fade-r"
-                                style={{
-                                  flex: item.group === 'file' ? 1 : '0 0 auto',
-                                  maxWidth: item.group === 'file' ? undefined : '44%',
-                                  fontWeight: item.group === 'crew' || item.group === 'task' ? 600 : 500,
-                                }}
+                              <OverflowFadeText
+                                className="mention-item-path"
                                 title={item.label}
                               >
                                 {item.label}
-                              </span>
+                              </OverflowFadeText>
                               {item.group !== 'file' && item.description && (
-                                <span
-                                  className="mask-fade-r"
-                                  style={{
-                                    flex: 1,
-                                    minWidth: 0,
-                                    fontSize: 11.5,
-                                    color: 'var(--fg-tertiary)',
-                                  }}
+                                <OverflowFadeText
+                                  className="capy-mention-item-desc"
                                   title={item.description}
                                 >
                                   {item.description}
-                                </span>
+                                </OverflowFadeText>
                               )}
                               {'badge' in item && item.badge && (
-                                <span
-                                  className="badge"
-                                  style={{ height: 17, fontSize: 10.5, flexShrink: 0 }}
-                                >
-                                  {item.badge}
-                                </span>
+                                <span className="capy-mention-badge">{item.badge}</span>
                               )}
                               {item.group === 'file' && item.file.size ? (
                                 <span className="mention-item-size">
                                   {formatBytes(item.file.size)}
                                 </span>
                               ) : null}
-                              {canAttachContent && (
-                                <div
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    flexShrink: 0,
-                                  }}
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  <button
-                                    type="button"
-                                    className="step-mini-btn"
-                                    title="仅插入路径引用 (Enter)"
-                                    onClick={() =>
-                                      applyMentionOption(item, { attachContent: false })
-                                    }
-                                    style={{
-                                      fontSize: 10.5,
-                                      padding: '1px 5px',
-                                      borderRadius: 4,
-                                      border: '1px solid var(--border-secondary)',
-                                      background: 'var(--bg-secondary)',
-                                      color: 'var(--fg-secondary)',
-                                    }}
-                                  >
-                                    仅引用
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="step-mini-btn"
-                                    title={`插入引用并读取文件内容作为附件 (Shift+Enter / ${formatAltShortcut('Enter')})`}
-                                    onClick={() =>
-                                      applyMentionOption(item, { attachContent: true })
-                                    }
-                                    style={{
-                                      fontSize: 10.5,
-                                      padding: '1px 5px',
-                                      borderRadius: 4,
-                                      border: '1px solid var(--primary-border-subtle)',
-                                      background: 'var(--primary-soft)',
-                                      color: 'var(--primary)',
-                                    }}
-                                  >
-                                    + 附带
-                                  </button>
-                                </div>
-                              )}
                             </div>
                           );
                         })}
@@ -6202,10 +5560,10 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                   </div>
                 )}
                 <div className="slash-menu-footer">
-                  <span>↑↓ 选择</span>
-                  <span>Enter 仅引用路径</span>
-                  <span>Shift+Enter 附带文件内容</span>
-                  <span>Esc 关闭</span>
+                  <span className="capy-kbd-hint"><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+                  <span className="capy-kbd-hint"><kbd>↵</kbd> 插入</span>
+                  {mentionTruncated && <span className="text-warning">结果已截断</span>}
+                  <span className="capy-kbd-hint"><kbd>Esc</kbd> 关闭</span>
                 </div>
               </div>
             )}
@@ -6222,89 +5580,58 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                 onChange={(e) => void handleImageFileSelect(e)}
               />
 
-              {/* Multimodal Attachment Preview Chips */}
-              {attachments.length > 0 && (
-                <div className="composer-attachments">
-                  {attachments.map((att, idx) => {
-                    const key = att.id || `${att.name}-${idx}`;
-                    const imgSrc =
-                      att.kind === 'image' && att.data
-                        ? att.data.startsWith('data:')
-                          ? att.data
-                          : `data:${att.mimeType || 'image/png'};base64,${att.data}`
-                        : null;
-                    return (
-                      <div key={key} className="composer-attach-chip">
-                        {imgSrc ? (
-                          <button
-                            type="button"
-                            title={`预览大图：${att.name}`}
-                            aria-label={`预览图片 ${att.name}`}
-                            style={{
-                              display: 'inline-flex',
-                              padding: 0,
-                              borderRadius: 4,
-                              cursor: 'zoom-in',
-                              flexShrink: 0,
-                            }}
-                            onClick={() => handlePreviewImage(imgSrc, att.name)}
-                          >
-                            <img src={imgSrc} alt={att.name} className="composer-attach-thumb" />
-                          </button>
-                        ) : (
-                          <IconFile size={12.5} />
-                        )}
-                        <span className="composer-attach-name mask-fade-r" title={att.path || att.name}>
-                          {att.name}
-                        </span>
-                        <button
-                          type="button"
-                          className="composer-attach-remove"
-                          title="移除附件"
-                          onClick={() =>
-                            setAttachments((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                        >
-                          <IconClose size={10} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              <textarea
-                ref={textareaRef}
-                className="composer-textarea"
-                rows={1}
-                disabled={isCaptainPaused}
-                placeholder={
-                  isCaptainPaused
-                    ? '船长已暂停，恢复后可继续对话…'
-                    : isWorking
-                      ? `运行中… 按 Enter 加入待发队列，${formatAltShortcut('Enter')} / ${formatShortcut('Enter')} 打断并发送`
-                      : isSessionView
-                        ? `输入消息开始对话（支持 /boost /swarm 与 Poteto 技能，@ 引用文件，${formatShortcut('V')} 贴图）…`
-                        : isCrewView
-                          ? `向 ${jam.code} 补充指令（支持 /boost /swarm 与 Poteto 技能，@ 引用文件）…`
-                          : `向 ${captain?.alias || '船长'} 下达目标（/ 命令，@ 引用文件，${formatShortcut('V')} 贴图）…`
-                }
-                value={draft}
-                onChange={handleDraftChange}
-                onKeyDown={handleTextareaKeyDown}
-                onPaste={(e) => void handlePaste(e)}
-                onCompositionStart={() => {
-                  isComposingRef.current = true;
-                }}
-                onCompositionEnd={() => {
-                  isComposingRef.current = false;
-                }}
+              <ComposerAttachmentChips
+                attachments={attachments}
+                onRemove={(idx) => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                onPreviewImage={handlePreviewImage}
               />
+
+              <div className="composer-input-wrap">
+                <textarea
+                  ref={textareaRef}
+                  className="composer-textarea"
+                  rows={1}
+                  disabled={isCaptainPaused}
+                  aria-label={isCaptainPaused ? '船长已暂停，恢复后可继续对话' : '问点什么'}
+                  value={draft}
+                  onChange={handleDraftChange}
+                  onKeyDown={handleTextareaKeyDown}
+                  onPaste={(e) => void handlePaste(e)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                    setIsComposing(true);
+                  }}
+                  onCompositionEnd={(e) => {
+                    isComposingRef.current = false;
+                    setIsComposing(false);
+                    const el = e.currentTarget;
+                    syncDraftMenus(el.value, el.selectionStart ?? el.value.length);
+                  }}
+                  onBlur={() => {
+                    isComposingRef.current = false;
+                    setIsComposing(false);
+                  }}
+                />
+                {!draft && !isComposing && (
+                  <div className="composer-placeholder" aria-hidden="true">
+                    {isCaptainPaused ? (
+                      '船长已暂停，恢复后可继续对话…'
+                    ) : (
+                      <>
+                        问点什么
+                        <span className="composer-placeholder-suffix">
+                          ，输入 / 使用命令，@ 引用上下文
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* Bottom Composer Toolbar */}
               <div className="composer-toolbar">
                 {/* + Attachment Trigger & Anchored Popover */}
-                <div className="composer-picker-anchor">
+                <div className="composer-picker-anchor" ref={attachPopoverAnchorRef}>
                   <button
                     type="button"
                     className={`icon-btn sm composer-plus-btn ${attachMenuOpen ? 'active' : ''}`}
@@ -6395,7 +5722,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                                   }}
                                 >
                                   <IconFile size={13} />
-                                  <span className="mention-item-path mask-fade-r">{f.path}</span>
+                                  <OverflowFadeText className="mention-item-path">{f.path}</OverflowFadeText>
                                 </button>
                               ))
                             )}
@@ -6407,7 +5734,7 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                 </div>
 
                 {/* Unified Model & Thought Effort Trigger + Anchored Popover */}
-                <div className="composer-picker-anchor is-model">
+                <div className="composer-picker-anchor is-model" ref={modelPopoverAnchorRef}>
                   <button
                     type="button"
                     className={`composer-picker-btn composer-model-unified-btn ${modelPopoverOpen ? 'open' : ''}`}
@@ -6416,192 +5743,78 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                       setAttachMenuOpen(false);
                       setCrewCapsuleOpen(false);
                     }}
-                    title={`模型与思考强度：${activeFamily.displayName}${isActiveCustomModel ? ' (Pi 自定义模型)' : ''}${canAdjustEffort ? ` · ${EFFORT_LABELS[activeEffortTier]?.zh || activeEffortTier}` : ''}`}
+                    title={
+                      isOrchestratorModel
+                        ? `Orchestrator 组合：${orchestratorShortSummary}（点击配置规划与执行模型）`
+                        : `模型与思考强度：${activeFamily.displayName}${isActiveCustomModel ? ' (Pi 自定义模型)' : ''}${canAdjustEffort ? ` · ${EFFORT_LABELS[activeEffortTier]?.zh || activeEffortTier}` : ''}`
+                    }
                   >
-                    <IconModel size={13} />
-                    <span className="composer-picker-label mask-fade-r">
+                    <IconProviderLogo provider={resolveModelProvider(activeFamily).provider} size={14} />
+                    <OverflowFadeText className="composer-picker-label">
                       {activeFamily.displayName}
-                    </span>
-                    {isActiveCustomModel && (
-                      <span
-                        className="composer-effort-inline"
-                        style={{
-                          background: 'var(--primary-soft)',
-                          color: 'var(--primary)',
-                          fontWeight: 600,
-                        }}
-                      >
-                        Pi
-                      </span>
+                    </OverflowFadeText>
+                    {isOrchestratorModel ? (
+                      orchestratorEffortLabel && (
+                        <span className="composer-effort-inline">{orchestratorEffortLabel}</span>
+                      )
+                    ) : (
+                      canAdjustEffort && (
+                        <span className="composer-effort-inline">
+                          {EFFORT_LABELS[activeEffortTier]?.short || activeEffortTier}
+                        </span>
+                      )
                     )}
-                    {canAdjustEffort && (
-                      <span className="composer-effort-inline">
-                        {EFFORT_LABELS[activeEffortTier]?.short || activeEffortTier}
-                      </span>
-                    )}
-                    <IconChevDown size={11} className="composer-picker-chev" />
+                    <IconChevDown size={14} className="composer-picker-chev" />
                   </button>
 
                   {modelPopoverOpen && (
-                    <div className="model-popover">
-                      {/* Integrated Thought Effort Switcher (gracefully hidden when custom model does not support thinking) */}
-                      {(!isActiveCustomModel || customModelSupportsThinking) && (
-                        <div className="model-popover-effort-bar">
-                          <div className="model-popover-effort-head">
-                            <span className="popover-section-label">思考强度</span>
-                            {!canAdjustEffort && (
-                              <span className="model-effort-fixed-tag">固定推理</span>
-                            )}
-                          </div>
-                          {canAdjustEffort ? (
-                            <div className="model-effort-pills">
-                              {hasDynamicThoughtOptions && activeFamily.thoughtOptions
-                                ? activeFamily.thoughtOptions.map((opt) => {
-                                    const normalizedOpt =
-                                      toAcpThoughtLevel(opt.value) ?? opt.value.toLowerCase();
-                                    const active =
-                                      normalizedOpt ===
-                                      (toAcpThoughtLevel(currentThoughtValue) ??
-                                        String(currentThoughtValue).toLowerCase());
-                                    const mappedTier = toEffortTier(opt.value) ?? 'high';
-                                    const meta = EFFORT_LABELS[mappedTier];
-                                    return (
-                                      <button
-                                        key={opt.value}
-                                        type="button"
-                                        className={`model-effort-pill ${active ? 'active' : ''}`}
-                                        title={opt.description || meta?.desc}
-                                        onClick={() =>
-                                          void handleSelectThoughtLevel(normalizedOpt, mappedTier)
-                                        }
-                                      >
-                                        {meta?.short || opt.name}
-                                      </button>
-                                    );
-                                  })
-                                : supportedEfforts.map((tier) => {
-                                    const active = tier === activeEffortTier;
-                                    const meta = EFFORT_LABELS[tier];
-                                    const acpValue = toAcpThoughtLevel(tier) ?? 'high';
-                                    return (
-                                      <button
-                                        key={tier}
-                                        type="button"
-                                        className={`model-effort-pill ${active ? 'active' : ''}`}
-                                        title={meta.desc}
-                                        onClick={() => void handleSelectThoughtLevel(acpValue, tier)}
-                                      >
-                                        {meta.short}
-                                      </button>
-                                    );
-                                  })}
-                            </div>
-                          ) : (
-                            recommendedThinkingFamily && (
-                              <button
-                                type="button"
-                                className="model-effort-switch-hint"
-                                onClick={() =>
-                                  void handleSelectModelFamily(recommendedThinkingFamily)
-                                }
-                              >
-                                切换至 {recommendedThinkingFamily.displayName} 以调节思考强度
-                              </button>
-                            )
-                          )}
-                        </div>
-                      )}
-
-                      <div className="model-popover-search">
-                        <IconSearch size={13} />
-                        <input
-                          type="text"
-                          className="model-search-input"
-                          placeholder="搜索模型…"
-                          value={modelQuery}
-                          autoFocus
-                          onChange={(e) => setModelQuery(e.target.value)}
-                        />
-                      </div>
-                      <div className="model-popover-scroll">
-                        {filteredModelGroups.length === 0 ? (
-                          <div className="model-popover-empty">未找到匹配模型</div>
-                        ) : (
-                          filteredModelGroups.map(({ group, families }) => (
-                            <div key={group}>
-                              <div className="popover-section-label">{group}</div>
-                              <div className="model-list">
-                                {families.map((fam) => {
-                                  const active = fam.id === activeFamily.id;
-                                  const efforts = getSupportedEfforts(fam);
-                                  const isCustomFam = Boolean(fam.isCustom || isCustomModelId(fam.id));
-                                  return (
-                                    <button
-                                      key={fam.id}
-                                      type="button"
-                                      className={`model-item ${active ? 'active' : ''}`}
-                                      title={fam.description || fam.id}
-                                      onClick={() => void handleSelectModelFamily(fam)}
-                                    >
-                                      <span style={{ flex: 1, minWidth: 0 }} className="mask-fade-r">
-                                        {fam.displayName}
-                                      </span>
-                                      {isCustomFam ? (
-                                        <span
-                                          className="model-item-tag"
-                                          style={{
-                                            background: 'var(--primary-soft)',
-                                            color: 'var(--primary)',
-                                          }}
-                                        >
-                                          Pi
-                                        </span>
-                                      ) : (
-                                        efforts.length <= 1 &&
-                                        !fam.thoughtOptions?.length && (
-                                          <span className="model-item-tag">固定</span>
-                                        )
-                                      )}
-                                      {active && <IconCheck size={12} />}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
+                    <ModelEffortPopover
+                      families={modelCatalog.families}
+                      activeFamily={activeFamily}
+                      isActiveCustomModel={isActiveCustomModel}
+                      customSupportsThinking={customModelSupportsThinking}
+                      supportedEfforts={supportedEfforts}
+                      hasDynamicThoughtOptions={hasDynamicThoughtOptions}
+                      canAdjustEffort={canAdjustEffort}
+                      currentThoughtValue={currentThoughtValue}
+                      activeEffortTier={activeEffortTier}
+                      orchestratorConfig={settings?.orchestratorConfig}
+                      savingOrchestratorConfig={savingOrchestratorConfig}
+                      modelQuery={modelQuery}
+                      onModelQueryChange={setModelQuery}
+                      defaultGroupLabel="其他"
+                      onSelectModelFamily={(fam) => void handleSelectModelFamily(fam)}
+                      onSelectThoughtLevel={(acpValue, tier) =>
+                        void handleSelectThoughtLevel(acpValue, tier)
+                      }
+                      onSelectModelWithThought={(fam, acpValue, tier) =>
+                        void handleSelectModelWithThought(fam, acpValue, tier)
+                      }
+                      onChangeOrchestratorConfig={(next) =>
+                        void handleChangeOrchestratorConfig(next)
+                      }
+                      onClose={() => setModelPopoverOpen(false)}
+                    />
                   )}
                 </div>
 
                 <div style={{ flex: 1, minWidth: 4 }} />
 
-                {/* Honest Queue / Interrupt / Stop Action Buttons */}
+                {/* Send / Stop Primary Action Button */}
                 <div className="composer-send-group">
                   {isWorking ? (
                     <>
                       {canSend && (
-                        <div className="composer-steer-split">
-                          <button
-                            type="button"
-                            className="steer-main-btn"
-                            disabled={isSubmitting}
-                            onClick={() => void handleSend(undefined, 'queue')}
-                            title="加入待发队列，待本轮完成后自动发送 (Enter)"
-                          >
-                            排队待发
-                          </button>
-                          <button
-                            type="button"
-                            className="steer-interrupt-btn"
-                            disabled={isSubmitting}
-                            onClick={() => void handleSend(undefined, 'interrupt')}
-                            title={`中止当前回合并立即发送 (${formatAltShortcut('Enter')} / ${formatShortcut('Enter')})`}
-                          >
-                            打断发送
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          className="send-btn"
+                          disabled={isSubmitting}
+                          onClick={() => void handleSend(undefined, 'queue')}
+                          title="加入待发队列 (Enter)"
+                          aria-label="排队发送"
+                        >
+                          <IconArrowUp size={14} />
+                        </button>
                       )}
                       <button
                         type="button"
@@ -6611,200 +5824,128 @@ const ChatPaneInner: React.FC<ChatPaneProps> = ({
                         title="停止当前对话（不影响后台船员）"
                         aria-label="停止当前对话"
                       >
-                        <IconStop size={11} />
+                        <IconStop size={14} />
                       </button>
                     </>
                   ) : (
                     <button
                       type="button"
-                      className="send-btn"
-                      disabled={!canSend}
-                      onClick={() => void handleSend(undefined, 'queue')}
+                      className={`send-btn ${!canSend ? 'is-idle-empty' : ''}`}
+                      disabled={isCaptainPaused || isSubmitting}
+                      aria-disabled={!canSend}
+                      onClick={() => {
+                        if (!canSend) {
+                          textareaRef.current?.focus();
+                          return;
+                        }
+                        void handleSend(undefined, 'queue');
+                      }}
                       title={isCaptainPaused ? '船长已暂停' : '发送 (Enter)'}
                       aria-label="发送"
                     >
-                      <IconSend size={14} />
+                      <IconArrowUp size={14} />
                     </button>
                   )}
                 </div>
               </div>
             </div>
+          </div>
 
-            {/* Capy-Style Minimal Single-Line Bottom Status Bar */}
-            <div className="composer-meta-footer capy-composer-bottom-bar">
-              {isCrewView && jam.crewRole && CREW_ROLE_META[jam.crewRole] && (
-                <span
-                  className={`badge ${jam.crewRole === 'reviewer' ? 'warning' : 'primary'}`}
-                  title={CREW_ROLE_META[jam.crewRole].title}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 }}
-                >
-                  {jam.crewRole === 'reviewer' && <IconShield size={10.5} />}
-                  <span>{CREW_ROLE_META[jam.crewRole].label}</span>
-                </span>
-              )}
-
-              {isCrewView && jam.crewTier && CREW_TIER_META[jam.crewTier] && (
-                <span
-                  className={`badge ${jam.crewTier === 'complex' ? 'warning' : ''}`}
-                  title={
-                    jam.crewTierReason
-                      ? `${CREW_TIER_META[jam.crewTier].desc} · ${jam.crewTierReason}`
-                      : CREW_TIER_META[jam.crewTier].desc
-                  }
-                  style={{ flexShrink: 0 }}
-                >
-                  {CREW_TIER_META[jam.crewTier].label}
-                </span>
-              )}
-
-              {isCrewView &&
-                jam.executionTarget &&
-                jam.executionTarget !== 'local' &&
-                CREW_EXECUTION_TARGET_META[jam.executionTarget] && (
-                  <span
-                    className={`badge ${jam.executionTarget === 'remote_ssh' ? 'primary' : ''}`}
-                    title={CREW_EXECUTION_TARGET_META[jam.executionTarget].title}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 }}
-                  >
-                    {CREW_EXECUTION_TARGET_META[jam.executionTarget].isCloud && (
-                      <IconCloud size={10.5} />
-                    )}
-                    <span>{CREW_EXECUTION_TARGET_META[jam.executionTarget].label}</span>
-                  </span>
-                )}
-
-              {worktree ? (
-                <button
-                  type="button"
-                  className="composer-env-link"
-                  onClick={() => onSelectCrew?.(jam.id, true)}
-                  title={`Worktree 分支：${worktree.branch}（点击查看 Diff）`}
-                >
-                  <IconBranch size={11.5} />
-                  <span className="composer-env-text">
-                    {workspaceDisplayName ? `${workspaceDisplayName} · ` : 'Worktree · '}
-                    {worktree.branch}
-                  </span>
-                  <span className="composer-env-dot" aria-hidden="true" />
-                </button>
-              ) : isSessionView || isCaptainMainView ? (
-                <button
-                  type="button"
-                  className="composer-env-link"
-                  disabled={bindingWorkspace}
-                  onClick={() => void handleBindWorkspaceAction()}
-                  title={
-                    workspaceDisplayName
-                      ? `${effectiveWorkspacePath}${workspaceBranch ? ` (${workspaceBranch})` : ''}（点击更换工作区目录）`
-                      : '点击绑定本地项目目录'
-                  }
-                >
-                  {workspaceBranch ? <IconBranch size={11.5} /> : <IconFolder size={11.5} />}
-                  <span className="composer-env-text">
-                    {workspaceDisplayName
-                      ? `${workspaceDisplayName}${workspaceBranch ? ` · ${workspaceBranch}` : ''}`
-                      : bindingWorkspace
-                        ? '正在选择目录…'
-                        : '未绑定工作区 · 点击选择'}
-                  </span>
-                  {workspaceDisplayName && <span className="composer-env-dot" aria-hidden="true" />}
-                </button>
-              ) : (
-                workspaceDisplayName && (
-                  <span
-                    className="composer-env-link"
-                    style={{ cursor: 'default' }}
-                    title={effectiveWorkspacePath}
-                  >
-                    {workspaceBranch ? <IconBranch size={11.5} /> : <IconFolder size={11.5} />}
-                    <span className="composer-env-text">
-                      {workspaceDisplayName}
-                      {workspaceBranch ? ` · ${workspaceBranch}` : ''}
-                    </span>
-                    <span className="composer-env-dot" aria-hidden="true" />
-                  </span>
-                )
-              )}
-
-              <div
-                style={{
-                  marginLeft: 'auto',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  flexShrink: 0,
-                }}
+          {/* Capy-Style Minimal Single-Line Bottom Status Bar (outside composer-shell) */}
+          <div className="composer-meta-footer capy-composer-bottom-bar">
+            {worktree ? (
+              <button
+                type="button"
+                className="composer-env-link"
+                onClick={() => onSelectCrew?.(jam.id, true)}
+                title={`Worktree 分支：${worktree.branch}（点击查看 Diff）`}
               >
-                {contextUtilPct !== null && contextUtilPct >= 65 && (
-                  <span
-                    className={`composer-ctx-text ${contextUtilPct >= 85 ? 'warn' : ''}`}
-                    style={{ marginLeft: 0 }}
-                    title={`上下文占用 ${contextUtilPct}%（${formatTokens(totalContextTokens)} tokens）`}
-                  >
-                    上下文 {contextUtilPct}%
-                  </span>
+                <IconBranch size={12} />
+                <span className="composer-env-text">
+                  {workspaceDisplayName ? `${workspaceDisplayName} · ` : 'Worktree · '}
+                  {worktree.branch}
+                </span>
+                <span className="composer-env-dot" aria-hidden="true" />
+                <IconChevUp size={12} className="composer-picker-chev" />
+              </button>
+            ) : isSessionView || isCaptainMainView ? (
+              <button
+                ref={bottomWorkspaceBtnRef}
+                type="button"
+                className={`composer-env-link ${!workspaceDisplayName && isCaptainMainView ? 'is-global-runtime' : ''}`}
+                disabled={bindingWorkspace}
+                onClick={() => {
+                  setWorkspacePopoverOpen((v) => !v);
+                }}
+                title={
+                  workspaceDisplayName
+                    ? `${effectiveWorkspacePath}${workspaceBranch ? ` (${workspaceBranch})` : ''}（点击管理或更换默认工作目录）`
+                    : 'Local（点击绑定本地项目工作区）'
+                }
+              >
+                {workspaceDisplayName ? (
+                  workspaceBranch ? (
+                    <IconBranch size={12} />
+                  ) : (
+                    <IconFolder size={12} />
+                  )
+                ) : (
+                  <IconMonitor size={12} />
                 )}
-
-                {isActiveCustomModel ? (
-                  <span
-                    className="composer-ctx-text"
-                    style={{
-                      marginLeft: 0,
-                      color: 'var(--primary)',
-                      fontWeight: 550,
-                    }}
-                    title={activeFamily.description || '内置 Pi 自定义模型引擎'}
-                  >
-                    Pi 引擎
-                  </span>
-                ) : isCrewView && (contextUtilPct === null || contextUtilPct < 65) ? (
-                  <span
-                    className="composer-ctx-text"
-                    style={{ marginLeft: 0 }}
-                    title="船员原生支持 /boost /swarm 等反重力官方指令与全部 Poteto 技能"
-                  >
-                    支持 /boost /swarm
-                  </span>
-                ) : null}
-              </div>
-            </div>
+                <span className="composer-env-text">
+                  {bindingWorkspace
+                    ? '正在选择目录…'
+                    : workspaceDisplayName
+                      ? `${workspaceDisplayName}${workspaceBranch ? ` · ${workspaceBranch}` : ''}`
+                      : 'Local'}
+                </span>
+                <span className="composer-env-dot" aria-hidden="true" />
+                <IconChevUp size={12} className="composer-picker-chev" />
+              </button>
+            ) : (
+              <span
+                className="composer-env-link"
+                style={{ cursor: 'default' }}
+                title={effectiveWorkspacePath || 'Local'}
+              >
+                {workspaceDisplayName ? (
+                  workspaceBranch ? (
+                    <IconBranch size={12} />
+                  ) : (
+                    <IconFolder size={12} />
+                  )
+                ) : (
+                  <IconMonitor size={12} />
+                )}
+                <span className="composer-env-text">
+                  {workspaceDisplayName
+                    ? workspaceBranch
+                      ? `${workspaceDisplayName} · ${workspaceBranch}`
+                      : workspaceDisplayName
+                    : 'Local'}
+                </span>
+                <span className="composer-env-dot" aria-hidden="true" />
+              </span>
+            )}
           </div>
         </div>
       </div>
 
-      {fallbackLightbox &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="capy-genui-modal-overlay"
-            role="dialog"
-            aria-modal="true"
-            aria-label={fallbackLightbox.alt || '图片预览'}
-            onClick={() => setFallbackLightbox(null)}
-          >
-            <div className="capy-image-lightbox" onClick={(e) => e.stopPropagation()}>
-              <div className="capy-genui-modal-head">
-                <span className="genui-card-title">{fallbackLightbox.alt || '图片预览'}</span>
-                <button
-                  type="button"
-                  className="genui-action-btn"
-                  onClick={() => setFallbackLightbox(null)}
-                >
-                  <IconClose size={13} />
-                  <span>关闭</span>
-                </button>
-              </div>
-              <div className="capy-image-lightbox-body">
-                <img
-                  src={fallbackLightbox.src}
-                  alt={fallbackLightbox.alt || '预览图片'}
-                  className="capy-image-lightbox-img"
-                />
-              </div>
-            </div>
-          </div>,
-          document.body,
-        )}
+      <WorkspacePickerPopover
+        open={workspacePopoverOpen}
+        anchorRef={bottomWorkspaceBtnRef}
+        workspacePath={isUsingDriveOnly ? '' : effectiveWorkspacePath}
+        recentWorkspaces={recentWorkspaces}
+        busy={bindingWorkspace}
+        onClose={() => setWorkspacePopoverOpen(false)}
+        onBindPath={handleSelectWorkspacePath}
+        onPickNativeFolder={handleBindWorkspaceAction}
+        onClearWorkspace={
+          !isUsingDriveOnly && !worktree && (isSessionView || isCaptainMainView)
+            ? handleClearWorkspace
+            : undefined
+        }
+      />
     </section>
   );
 };

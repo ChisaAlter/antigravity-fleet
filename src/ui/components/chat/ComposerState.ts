@@ -27,13 +27,34 @@ export interface SavedDraftEntry {
 
 type DraftStoreMap = Record<string, SavedDraftEntry>;
 
+let cachedDraftStore: DraftStoreMap | null = null;
+let draftStorageListenerBound = false;
+
+function ensureDraftStorageListener(): void {
+  if (draftStorageListenerBound || typeof window === 'undefined') return;
+  draftStorageListenerBound = true;
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === DRAFTS_STORAGE_KEY || ev.key === null) {
+      cachedDraftStore = null;
+    }
+  });
+}
+
 function readDraftStore(): DraftStoreMap {
   if (typeof window === 'undefined') return {};
+  ensureDraftStorageListener();
+  if (cachedDraftStore !== null) return cachedDraftStore;
   try {
     const raw = window.localStorage.getItem(DRAFTS_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) {
+      cachedDraftStore = {};
+      return cachedDraftStore;
+    }
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      cachedDraftStore = {};
+      return cachedDraftStore;
+    }
     const out: DraftStoreMap = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (!k || !v || typeof v !== 'object') continue;
@@ -45,9 +66,11 @@ function readDraftStore(): DraftStoreMap {
         };
       }
     }
-    return out;
+    cachedDraftStore = out;
+    return cachedDraftStore;
   } catch {
-    return {};
+    cachedDraftStore = {};
+    return cachedDraftStore;
   }
 }
 
@@ -61,8 +84,9 @@ function pruneDraftStore(map: DraftStoreMap, limit: number): DraftStoreMap {
 }
 
 function writeDraftStore(map: DraftStoreMap): void {
-  if (typeof window === 'undefined') return;
   const pruned = pruneDraftStore(map, MAX_SAVED_DRAFTS);
+  cachedDraftStore = pruned;
+  if (typeof window === 'undefined') return;
   const keys = Object.keys(pruned);
   try {
     if (keys.length === 0) {
@@ -74,6 +98,7 @@ function writeDraftStore(map: DraftStoreMap): void {
     // Retry once with half capacity on QuotaExceededError
     try {
       const compact = pruneDraftStore(pruned, Math.max(8, Math.floor(MAX_SAVED_DRAFTS / 2)));
+      cachedDraftStore = compact;
       window.localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(compact));
     } catch {
       // Storage unavailable or strictly blocked; ignore gracefully
@@ -386,13 +411,6 @@ export function usePromptHistory(opts: {
 
 export type MentionGroupKey = 'crew' | 'task' | 'drive' | 'file';
 
-export const MENTION_GROUP_META: Array<{ key: MentionGroupKey; label: string }> = [
-  { key: 'crew', label: '船员' },
-  { key: 'task', label: '任务' },
-  { key: 'drive', label: 'Drive 文档' },
-  { key: 'file', label: '工作区文件' },
-];
-
 export interface CoreDriveDocDef {
   path: string;
   roleTag: string;
@@ -461,24 +479,53 @@ export interface MentionCatalog {
 
 const EMPTY_TASKS: CaptainTask[] = [];
 
-function subscribeBridge(listener: () => void): () => void {
-  return bridge.subscribe(listener);
+function noopSubscribe(): () => void {
+  return () => undefined;
 }
 
-function getAllSnapshotTasks(): CaptainTask[] {
-  return bridge.getState().snapshot?.tasks ?? EMPTY_TASKS;
+function getEmptyTasks(): CaptainTask[] {
+  return EMPTY_TASKS;
 }
 
 /**
  * Subscribe to the live BridgeStore task list for a given captain without altering parent props.
  */
 export function useCaptainTasks(captainId?: CaptainId | null): CaptainTask[] {
-  const allTasks = useSyncExternalStore(subscribeBridge, getAllSnapshotTasks, getAllSnapshotTasks);
-  return useMemo(() => {
+  const cacheRef = useRef<{
+    captainId: string | null;
+    source: CaptainTask[] | undefined;
+    result: CaptainTask[];
+  }>({ captainId: null, source: undefined, result: EMPTY_TASKS });
+
+  const subscribe = useCallback(
+    (listener: () => void) => (captainId ? bridge.subscribe(listener) : noopSubscribe()),
+    [captainId],
+  );
+
+  const getSnapshot = useCallback((): CaptainTask[] => {
     if (!captainId) return EMPTY_TASKS;
-    const filtered = allTasks.filter((t) => t.captainId === captainId);
-    return filtered.length > 0 ? filtered : EMPTY_TASKS;
-  }, [allTasks, captainId]);
+    const allTasks = bridge.getState().snapshot?.tasks;
+    const cache = cacheRef.current;
+    if (cache.captainId === captainId && cache.source === allTasks) {
+      return cache.result;
+    }
+    const nextFiltered = allTasks ? allTasks.filter((t) => t.captainId === captainId) : EMPTY_TASKS;
+    const nextResult = nextFiltered.length > 0 ? nextFiltered : EMPTY_TASKS;
+    if (
+      cache.captainId === captainId &&
+      cache.result.length === nextResult.length &&
+      cache.result.every((t, idx) => t === nextResult[idx])
+    ) {
+      cache.source = allTasks;
+      return cache.result;
+    }
+    cache.captainId = captainId;
+    cache.source = allTasks;
+    cache.result = nextResult;
+    return nextResult;
+  }, [captainId]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getEmptyTasks);
 }
 
 const CREW_STATUS_LABEL: Record<string, string> = {

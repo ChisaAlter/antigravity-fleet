@@ -19,6 +19,16 @@ func requireLocalSession(ctx context.Context, action string) *RPCError {
 	return nil
 }
 
+func (s *Server) requireLocalRemoteMgr(ctx context.Context, action string) *RPCError {
+	if err := requireLocalSession(ctx, action); err != nil {
+		return err
+	}
+	if s.remoteMgr == nil {
+		return &RPCError{Code: "INTERNAL_ERROR", Message: "远程管理器未初始化"}
+	}
+	return nil
+}
+
 func (s *Server) rpcRemoteStatus(ctx context.Context) (any, *RPCError) {
 	status := s.RemoteStatus()
 	if isRemoteSession(ctx) {
@@ -28,11 +38,8 @@ func (s *Server) rpcRemoteStatus(ctx context.Context) (any, *RPCError) {
 }
 
 func (s *Server) rpcRemoteUpdateConfig(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
-	if err := requireLocalSession(ctx, "修改远程中继配置"); err != nil {
+	if err := s.requireLocalRemoteMgr(ctx, "修改远程中继配置"); err != nil {
 		return nil, err
-	}
-	if s.remoteMgr == nil {
-		return nil, &RPCError{Code: "INTERNAL_ERROR", Message: "远程管理器未初始化"}
 	}
 	var p struct {
 		Enabled              *bool   `json:"enabled"`
@@ -71,11 +78,8 @@ func (s *Server) rpcRemoteUpdateConfig(ctx context.Context, rawParams json.RawMe
 }
 
 func (s *Server) rpcRemoteStartPairing(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
-	if err := requireLocalSession(ctx, "发起扫码配对"); err != nil {
+	if err := s.requireLocalRemoteMgr(ctx, "发起扫码配对"); err != nil {
 		return nil, err
-	}
-	if s.remoteMgr == nil {
-		return nil, &RPCError{Code: "INTERNAL_ERROR", Message: "远程管理器未初始化"}
 	}
 	var p struct {
 		TTLSeconds int `json:"ttlSeconds"`
@@ -105,11 +109,8 @@ func (s *Server) rpcRemoteCancelPairing(ctx context.Context) (any, *RPCError) {
 }
 
 func (s *Server) rpcRemoteApprovePairing(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
-	if err := requireLocalSession(ctx, "确认配对设备"); err != nil {
+	if err := s.requireLocalRemoteMgr(ctx, "确认配对设备"); err != nil {
 		return nil, err
-	}
-	if s.remoteMgr == nil {
-		return nil, &RPCError{Code: "INTERNAL_ERROR", Message: "远程管理器未初始化"}
 	}
 	var p struct {
 		PairID     string `json:"pairId"`
@@ -126,11 +127,8 @@ func (s *Server) rpcRemoteApprovePairing(ctx context.Context, rawParams json.Raw
 }
 
 func (s *Server) rpcRemoteRejectPairing(ctx context.Context, rawParams json.RawMessage) (any, *RPCError) {
-	if err := requireLocalSession(ctx, "拒绝配对设备"); err != nil {
+	if err := s.requireLocalRemoteMgr(ctx, "拒绝配对设备"); err != nil {
 		return nil, err
-	}
-	if s.remoteMgr == nil {
-		return nil, &RPCError{Code: "INTERNAL_ERROR", Message: "远程管理器未初始化"}
 	}
 	var p struct {
 		PairID string `json:"pairId"`

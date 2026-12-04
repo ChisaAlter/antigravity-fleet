@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -205,7 +206,80 @@ func collectAntigravityCandidates() []string {
 	return candidates
 }
 
+type cachedBinaryVersion struct {
+	size        int64
+	modTimeNano int64
+	version     string
+}
+
+type binaryVersionFlight struct {
+	done    chan struct{}
+	version string
+	err     error
+}
+
+var (
+	versionCacheMu sync.Mutex
+	versionCache   = make(map[string]cachedBinaryVersion)
+	versionFlights = make(map[string]*binaryVersionFlight)
+)
+
+func binaryCacheKey(binPath string) string {
+	key := filepath.Clean(binPath)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = filepath.Clean(abs)
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
 func probeBinaryVersion(binPath string) (string, error) {
+	key := binaryCacheKey(binPath)
+	for {
+		if info, statErr := os.Stat(binPath); statErr == nil {
+			versionCacheMu.Lock()
+			if entry, ok := versionCache[key]; ok &&
+				entry.size == info.Size() &&
+				entry.modTimeNano == info.ModTime().UnixNano() {
+				versionCacheMu.Unlock()
+				return entry.version, nil
+			}
+			if flight, ok := versionFlights[key]; ok {
+				versionCacheMu.Unlock()
+				<-flight.done
+				return flight.version, flight.err
+			}
+			flight := &binaryVersionFlight{done: make(chan struct{})}
+			versionFlights[key] = flight
+			versionCacheMu.Unlock()
+
+			ver, err := runBinaryVersionProbe(binPath)
+
+			versionCacheMu.Lock()
+			delete(versionFlights, key)
+			if err == nil {
+				if postInfo, postErr := os.Stat(binPath); postErr == nil {
+					versionCache[key] = cachedBinaryVersion{
+						size:        postInfo.Size(),
+						modTimeNano: postInfo.ModTime().UnixNano(),
+						version:     ver,
+					}
+				}
+			}
+			flight.version = ver
+			flight.err = err
+			close(flight.done)
+			versionCacheMu.Unlock()
+			return ver, err
+		}
+
+		return runBinaryVersionProbe(binPath)
+	}
+}
+
+func runBinaryVersionProbe(binPath string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
 	defer cancel()
 

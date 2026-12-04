@@ -39,6 +39,8 @@ const (
 	defaultRPCInitTimeout    = 20 * time.Second
 )
 
+var piCreateRequestSeq atomic.Uint64
+
 type queuedUpdate struct {
 	sessionID string
 	update    acp.SessionUpdate
@@ -112,10 +114,11 @@ type Client struct {
 	stderr       io.ReadCloser
 	procDoneCh   chan struct{}
 	procWG       sync.WaitGroup
-	started      bool
-	closed       bool
-	sessionID    string
-	sessionFile  string
+	started         bool
+	closed          bool
+	sessionID       string
+	hostCreateReqID string
+	sessionFile     string
 	cwd          string
 	mode         string
 	thoughtLevel string
@@ -482,13 +485,14 @@ func (c *Client) launchSession(ctx context.Context, sessionID string, opts acp.S
 func (c *Client) launchHostSession(ctx context.Context, trimmedID, sessionFile, sessionsDir string, opts acp.SessionOptions, mustExist bool) (*acp.SessionNewResult, error) {
 	c.mu.Lock()
 	prevSID := c.sessionID
+	prevCreateReqID := c.hostCreateReqID
 	host := c.host
 	currentMode := c.mode
 	currentThinking := c.thoughtLevel
 	c.mu.Unlock()
 
 	if prevSID != "" {
-		c.disposeHostSession(prevSID)
+		c.disposeHostSessionWithCreateID(prevSID, prevCreateReqID)
 	}
 
 	initCtx := ctx
@@ -523,12 +527,32 @@ func (c *Client) launchHostSession(ctx context.Context, trimmedID, sessionFile, 
 		ctxWindow = defaultContextWindow
 	}
 
+	additionalDirs := make([]string, 0, len(opts.AdditionalDirectories))
+	for _, d := range opts.AdditionalDirectories {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			additionalDirs = append(additionalDirs, trimmed)
+		}
+	}
+
+	createReqID := fmt.Sprintf("cr_%d", piCreateRequestSeq.Add(1))
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		host.UnregisterSession(trimmedID, c)
+		return nil, errors.New("piagent client already closed")
+	}
+	c.sessionID = trimmedID
+	c.hostCreateReqID = createReqID
+	c.mu.Unlock()
+
 	cmdPayload := map[string]any{
 		"type":               "create_session",
+		"createRequestId":    createReqID,
 		"sessionId":          trimmedID,
 		"sessionFile":        sessionFile,
 		"sessionsDir":        sessionsDir,
 		"cwd":                strings.TrimSpace(opts.Cwd),
+		"additionalDirs":     additionalDirs,
 		"mustExist":          mustExist,
 		"thinkingLevel":      currentThinking,
 		"permissionMode":     currentMode,
@@ -548,14 +572,25 @@ func (c *Client) launchHostSession(ctx context.Context, trimmedID, sessionFile, 
 
 	resp, err := host.SendCommand(initCtx, cmdPayload)
 	if err != nil {
+		c.mu.Lock()
+		if c.hostCreateReqID == createReqID {
+			c.hostCreateReqID = ""
+			if c.sessionID == trimmedID {
+				c.sessionID = ""
+			}
+		}
+		c.mu.Unlock()
 		host.UnregisterSession(trimmedID, c)
+		if initCtx.Err() != nil {
+			go c.disposeHostSessionWithCreateID(trimmedID, createReqID)
+		}
 		return nil, fmt.Errorf("Pi RPC 初始化握手失败：%w", err)
 	}
 
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		c.disposeHostSession(trimmedID)
+		c.disposeHostSessionWithCreateID(trimmedID, createReqID)
 		return nil, errors.New("piagent client already closed")
 	}
 	c.sessionID = trimmedID
@@ -656,6 +691,17 @@ func (c *Client) launchSubprocessSession(ctx context.Context, trimmedID, session
 		apiKeyVal = "dummy-key"
 	}
 
+	addDirs := make([]string, 0, len(opts.AdditionalDirectories))
+	for _, d := range opts.AdditionalDirectories {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			addDirs = append(addDirs, trimmed)
+		}
+	}
+	addDirsJSON, err := json.Marshal(addDirs)
+	if err != nil {
+		return nil, fmt.Errorf("序列化附加目录配置失败：%w", err)
+	}
+
 	cmd.Env = mergeEnv(os.Environ(), map[string]string{
 		"PI_CODING_AGENT_DIR":         tempDir,
 		"PI_CODING_AGENT_SESSION_DIR": sessionsDir,
@@ -663,6 +709,7 @@ func (c *Client) launchSubprocessSession(ctx context.Context, trimmedID, session
 		"PI_SKIP_VERSION_CHECK":       "1",
 		customAPIKeyEnvVar:            apiKeyVal,
 		"AGY_MCP_SERVERS_JSON":        string(mcpJSON),
+		"AGY_ADDITIONAL_DIRS_JSON":    string(addDirsJSON),
 		"AGY_PERMISSION_MODE":         currentMode,
 		"AGY_PERMISSION_MODE_FILE":    permModeFile,
 	})
@@ -760,14 +807,32 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	c.mu.Lock()
 	useHost := c.useHost && c.host != nil
 	activeSID := c.sessionID
+	activeCreateReqID := c.hostCreateReqID
 	c.mu.Unlock()
 
 	if useHost {
 		sid := strings.TrimSpace(sessionID)
+		reqID := ""
 		if sid == "" {
-			sid = activeSID
+			sid = strings.TrimSpace(activeSID)
+			reqID = strings.TrimSpace(activeCreateReqID)
+		} else if sid == strings.TrimSpace(activeSID) {
+			reqID = strings.TrimSpace(activeCreateReqID)
+		} else {
+			if ctx != nil {
+				_ = c.FlushUpdates(ctx)
+			}
+			return nil
 		}
-		c.disposeHostSession(sid)
+		if sid != "" && reqID == "" {
+			if ctx != nil {
+				_ = c.FlushUpdates(ctx)
+			}
+			return nil
+		}
+		if sid != "" || reqID != "" {
+			c.disposeHostSessionWithCreateID(sid, reqID)
+		}
 		if ctx != nil {
 			_ = c.FlushUpdates(ctx)
 		}
@@ -892,13 +957,20 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*acp.Promp
 }
 
 // PromptBlocks sends text and base64 image blocks to Pi via the `prompt` RPC command and
+// PromptBlocks sends a prompt (with optional inline image attachments) to the active Pi session and
 // streams updates until `agent_end` completes or the turn is cancelled.
 func (c *Client) PromptBlocks(ctx context.Context, sessionID string, blocks []acp.ContentBlock) (*acp.PromptResult, error) {
+	return c.PromptBlocksWithDispatchHook(ctx, sessionID, blocks, nil)
+}
+
+// PromptBlocksWithDispatchHook sends a Pi prompt and invokes onDispatched right after the prompt
+// command bytes have been written onto the Host or direct Pi stdin (after releasing writeMu).
+func (c *Client) PromptBlocksWithDispatchHook(ctx context.Context, sessionID string, blocks []acp.ContentBlock, onDispatched func()) (*acp.PromptResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", acp.ErrPromptNotDispatched, err)
 	}
 
 	c.mu.Lock()
@@ -952,9 +1024,18 @@ func (c *Client) PromptBlocks(ctx context.Context, sessionID string, blocks []ac
 	if len(images) > 0 {
 		cmdPayload["images"] = images
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", acp.ErrPromptNotDispatched, err)
+	}
 
-	if _, err := c.sendSessionCommand(ctx, cmdPayload); err != nil {
+	if _, err := c.sendSessionCommandWithDispatchHook(ctx, cmdPayload, onDispatched); err != nil {
 		turn.finish("cancelled", err.Error(), nil)
+		if errors.Is(err, acp.ErrPromptNotDispatched) {
+			return nil, err
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			_ = c.Cancel(activeSessionID)
+		}
 		return nil, err
 	}
 
@@ -986,10 +1067,7 @@ func (c *Client) PromptBlocks(ctx context.Context, sessionID string, blocks []ac
 	turn.mu.Unlock()
 
 	if wasCancelled || stopReason == "cancelled" {
-		return &acp.PromptResult{
-			StopReason: "cancelled",
-			Usage:      usage,
-		}, nil
+		return nil, context.Canceled
 	}
 	if errMsg != "" {
 		return nil, errors.New(errMsg)
@@ -1142,6 +1220,7 @@ func (c *Client) Close() error {
 	c.closed = true
 	useHost := c.useHost && c.host != nil
 	sid := c.sessionID
+	createReqID := c.hostCreateReqID
 	tempDir := c.tempAgentDir
 	sessionsDir := c.sessionsDir
 	ownSessions := c.ownSessions
@@ -1152,7 +1231,9 @@ func (c *Client) Close() error {
 		c.cancelAllPendingPermissions()
 		c.failAllPending(errors.New("piagent client closed"))
 		c.failActiveTurn(errors.New("piagent client closed"))
-		c.disposeHostSession(sid)
+		if sid != "" || createReqID != "" {
+			c.disposeHostSessionWithCreateID(sid, createReqID)
+		}
 	} else {
 		c.stopProcess(true)
 	}
@@ -1175,14 +1256,18 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) sendSessionCommand(ctx context.Context, cmd map[string]any) (piRPCResponse, error) {
+	return c.sendSessionCommandWithDispatchHook(ctx, cmd, nil)
+}
+
+func (c *Client) sendSessionCommandWithDispatchHook(ctx context.Context, cmd map[string]any, onDispatched func()) (piRPCResponse, error) {
 	c.mu.Lock()
 	useHost := c.useHost && c.host != nil
 	host := c.host
 	c.mu.Unlock()
 	if useHost {
-		return host.SendCommand(ctx, cmd)
+		return host.SendCommandWithDispatchHook(ctx, cmd, onDispatched)
 	}
-	return c.sendCommand(ctx, cmd)
+	return c.sendCommandWithDispatchHook(ctx, cmd, onDispatched)
 }
 
 func (c *Client) writeSessionJSONLine(v any) error {
@@ -1197,26 +1282,44 @@ func (c *Client) writeSessionJSONLine(v any) error {
 }
 
 func (c *Client) disposeHostSession(sessionID string) {
+	c.disposeHostSessionWithCreateID(sessionID, "")
+}
+
+func (c *Client) disposeHostSessionWithCreateID(sessionID, createReqID string) {
+	sid := strings.TrimSpace(sessionID)
+	reqID := strings.TrimSpace(createReqID)
+
 	c.mu.Lock()
 	host := c.host
-	if sessionID == "" {
-		sessionID = c.sessionID
+	if sid == "" && reqID == "" {
+		sid = strings.TrimSpace(c.sessionID)
+		reqID = strings.TrimSpace(c.hostCreateReqID)
 	}
-	if sessionID != "" && c.sessionID == sessionID {
+	if (sid != "" && c.sessionID == sid && (reqID == "" || c.hostCreateReqID == reqID)) ||
+		(sid == "" && reqID != "" && c.hostCreateReqID == reqID) {
 		c.sessionID = ""
+		c.hostCreateReqID = ""
 	}
 	c.mu.Unlock()
 
-	if host == nil || sessionID == "" {
+	if host == nil || (sid == "" && reqID == "") {
 		return
 	}
+	cmd := map[string]any{
+		"type": "dispose_session",
+	}
+	if sid != "" {
+		cmd["sessionId"] = sid
+	}
+	if reqID != "" {
+		cmd["createRequestId"] = reqID
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCloseGraceTimeout)
-	_, _ = host.SendCommand(ctx, map[string]any{
-		"type":      "dispose_session",
-		"sessionId": sessionID,
-	})
+	_, _ = host.SendCommand(ctx, cmd)
 	cancel()
-	host.UnregisterSession(sessionID, c)
+	if sid != "" {
+		host.UnregisterSession(sid, c)
+	}
 }
 
 func (c *Client) handleHostCrash(err error) {
@@ -1743,17 +1846,50 @@ func (c *Client) handleExtensionUIRequest(line []byte) {
 	permReq := acp.PermissionRequest{
 		SessionID: c.currentSessionID(),
 		ToolCall:  toolCall,
-		Options: []acp.PermissionOption{
-			{OptionID: "allow_once", Name: "允许本次", Kind: "allow_once"},
-			{OptionID: "allow_always", Name: "本会话始终允许", Kind: "allow_always"},
-			{OptionID: "reject_once", Name: "拒绝", Kind: "reject_once"},
-		},
+		Options:   buildPiPermissionOptions(req.Options),
 	}
 
 	go c.opts.OnPermissionRequest(rawID, permReq)
 }
 
+func buildPiPermissionOptions(raw []string) []acp.PermissionOption {
+	if len(raw) == 0 {
+		return []acp.PermissionOption{
+			{OptionID: "allow_once", Name: "允许本次", Kind: "allow_once"},
+			{OptionID: "reject_once", Name: "拒绝", Kind: "reject_once"},
+		}
+	}
+	out := make([]acp.PermissionOption, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, opt := range raw {
+		k := strings.ToLower(strings.TrimSpace(opt))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		switch k {
+		case "allow_once":
+			out = append(out, acp.PermissionOption{OptionID: "allow_once", Name: "允许本次", Kind: "allow_once"})
+		case "allow_always":
+			out = append(out, acp.PermissionOption{OptionID: "allow_always", Name: "本会话始终允许", Kind: "allow_always"})
+		case "reject_once", "deny", "reject":
+			out = append(out, acp.PermissionOption{OptionID: "reject_once", Name: "拒绝", Kind: "reject_once"})
+		}
+	}
+	if len(out) == 0 {
+		return []acp.PermissionOption{
+			{OptionID: "allow_once", Name: "允许本次", Kind: "allow_once"},
+			{OptionID: "reject_once", Name: "拒绝", Kind: "reject_once"},
+		}
+	}
+	return out
+}
+
 func (c *Client) sendCommand(ctx context.Context, cmd map[string]any) (piRPCResponse, error) {
+	return c.sendCommandWithDispatchHook(ctx, cmd, nil)
+}
+
+func (c *Client) sendCommandWithDispatchHook(ctx context.Context, cmd map[string]any, onDispatched func()) (piRPCResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1765,11 +1901,14 @@ func (c *Client) sendCommand(ctx context.Context, cmd map[string]any) (piRPCResp
 	c.pending[reqID] = respCh
 	c.pendingMu.Unlock()
 
-	if err := c.writeJSONLine(cmd); err != nil {
+	if err := c.writeJSONLineContext(ctx, cmd); err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, reqID)
 		c.pendingMu.Unlock()
 		return piRPCResponse{}, err
+	}
+	if onDispatched != nil {
+		onDispatched()
 	}
 
 	select {
@@ -1794,6 +1933,10 @@ func (c *Client) sendCommand(ctx context.Context, cmd map[string]any) (piRPCResp
 }
 
 func (c *Client) writeJSONLine(v any) error {
+	return c.writeJSONLineContext(nil, v)
+}
+
+func (c *Client) writeJSONLineContext(ctx context.Context, v any) error {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal pi rpc command: %w", err)
@@ -1802,6 +1945,12 @@ func (c *Client) writeJSONLine(v any) error {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %w", acp.ErrPromptNotDispatched, err)
+		}
+	}
 
 	c.mu.Lock()
 	stdin := c.stdin

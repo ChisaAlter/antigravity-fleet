@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,12 @@ var (
 
 	// diskFreeSpaceFn is overridable in tests to verify the 50 GiB system-drive guard.
 	diskFreeSpaceFn = getDiskFreeSpaceBytes
+
+	// ErrNothingToMerge indicates the worktree branch has neither uncommitted edits nor ahead commits.
+	ErrNothingToMerge = errors.New("当前隔离分支相比主分支没有新增代码变更，无需合并，可直接放弃并回收工作树")
+
+	// ErrWorktreeNotClean indicates a clean-only discard was aborted because new edits or commits appeared.
+	ErrWorktreeNotClean = errors.New("worktree 存在新增改动或未合并提交，已中止无变更回收")
 )
 
 // RepoInfo summarizes Git metadata for a local directory.
@@ -55,12 +62,15 @@ type RepoInfo struct {
 	DirtyCount int    `json:"dirtyCount"`
 }
 
-// DirtyStatus reports uncommitted changes and untracked files in a worktree or repository.
+// DirtyStatus reports uncommitted changes, untracked files, and optional unmerged commits.
 type DirtyStatus struct {
-	Modified  int      `json:"modified"`
-	Untracked int      `json:"untracked"`
-	Total     int      `json:"total"`
-	Files     []string `json:"files"`
+	Modified               int      `json:"modified"`
+	Untracked              int      `json:"untracked"`
+	Total                  int      `json:"total"`
+	Files                  []string `json:"files"`
+	UnmergedCommits        int      `json:"unmergedCommits,omitempty"`
+	UnmergedCommitsUnknown bool     `json:"unmergedCommitsUnknown,omitempty"`
+	UnmergedCommitsError   string   `json:"unmergedCommitsError,omitempty"`
 }
 
 // RepoDiff describes uncommitted changes (staged + unstaged + untracked) in any local Git repo,
@@ -79,8 +89,9 @@ type RepoDiff struct {
 
 // MergeOptions configures worktree merge execution.
 type MergeOptions struct {
-	Strategy      string // "merge" (git merge --no-ff, default) or "squash" (git merge --squash)
-	CommitMessage string
+	Strategy       string // "merge" (git merge --no-ff, default) or "squash" (git merge --squash)
+	CommitMessage  string
+	OnMergedCommit func(commitSHA, mergedBranchSHA string) error
 }
 
 // MergeResult summarizes a completed worktree merge.
@@ -143,9 +154,10 @@ func lockRepo(repoRoot string) func() {
 }
 
 type gitResult struct {
-	code   int
-	stdout string
-	stderr string
+	code      int
+	stdout    string
+	stderr    string
+	rawStderr string
 }
 
 func runGit(dir string, args ...string) gitResult {
@@ -179,20 +191,23 @@ func runGitWithEnvCtx(ctx context.Context, dir string, extraEnv []string, args .
 		if errors.As(err, &exitErr) {
 			code = exitErr.ExitCode()
 		}
-		errStr := strings.TrimSpace(stderr.String())
+		rawStderr := stderr.String()
+		errStr := strings.TrimSpace(rawStderr)
 		if errStr == "" {
 			errStr = err.Error()
 		}
 		return gitResult{
-			code:   code,
-			stdout: stdout.String(),
-			stderr: errStr,
+			code:      code,
+			stdout:    stdout.String(),
+			stderr:    errStr,
+			rawStderr: rawStderr,
 		}
 	}
 	return gitResult{
-		code:   0,
-		stdout: stdout.String(),
-		stderr: stderr.String(),
+		code:      0,
+		stdout:    stdout.String(),
+		stderr:    stderr.String(),
+		rawStderr: stderr.String(),
 	}
 }
 
@@ -379,6 +394,66 @@ func CheckDirty(ctx context.Context, wtPath string) (*DirtyStatus, error) {
 	return status, nil
 }
 
+// CountUnmergedCommits counts commits on wt.Branch or actual worktree HEAD that are not yet reachable from RepoRoot HEAD.
+func CountUnmergedCommits(ctx context.Context, wt *store.WorktreeRecord) (int, error) {
+	if wt == nil || strings.TrimSpace(wt.RepoRoot) == "" {
+		return 0, nil
+	}
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+	if _, err := os.Stat(wt.RepoRoot); err != nil {
+		return 0, err
+	}
+
+	maxAhead := 0
+	br := strings.TrimSpace(wt.Branch)
+	if br != "" {
+		brExists, err := branchRefExists(ctx, wt.RepoRoot, br)
+		if err != nil {
+			return 0, err
+		}
+		if brExists {
+			res := runGitCtx(ctx, wt.RepoRoot, "rev-list", "--count", "HEAD..refs/heads/"+br)
+			if res.code != 0 {
+				return 0, fmt.Errorf("统计分支 %s 未合入提交失败: %s", br, firstNonEmpty(res.stderr, res.stdout))
+			}
+			n, convErr := strconv.Atoi(strings.TrimSpace(res.stdout))
+			if convErr != nil {
+				return 0, fmt.Errorf("解析未合入提交数失败: %w", convErr)
+			}
+			if n > maxAhead {
+				maxAhead = n
+			}
+		}
+	}
+
+	if wtPath := strings.TrimSpace(wt.WtPath); wtPath != "" {
+		if info, statErr := os.Stat(wtPath); statErr == nil && info.IsDir() {
+			headRes := runGitCtx(ctx, wtPath, "rev-parse", "--verify", "HEAD")
+			if headRes.code != 0 {
+				return 0, fmt.Errorf("解析 worktree HEAD 失败: %s", firstNonEmpty(headRes.stderr, headRes.stdout))
+			}
+			headSHA := strings.TrimSpace(headRes.stdout)
+			if headSHA != "" {
+				aheadRes := runGitCtx(ctx, wt.RepoRoot, "rev-list", "--count", "HEAD.."+headSHA)
+				if aheadRes.code != 0 {
+					return 0, fmt.Errorf("统计 worktree HEAD (%s) 未合入提交失败: %s", headSHA, firstNonEmpty(aheadRes.stderr, aheadRes.stdout))
+				}
+				nHead, convErr := strconv.Atoi(strings.TrimSpace(aheadRes.stdout))
+				if convErr != nil {
+					return 0, fmt.Errorf("解析 worktree HEAD 未合入提交数失败: %w", convErr)
+				}
+				if nHead > maxAhead {
+					maxAhead = nHead
+				}
+			}
+		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return 0, statErr
+		}
+	}
+	return maxAhead, nil
+}
+
 // GetRepoDiff computes live uncommitted changes (staged + unstaged + untracked)
 // for any local Git repository, without requiring an isolated worktree.
 func GetRepoDiff(ctx context.Context, repoPath string, ignoreWhitespace bool) (*RepoDiff, error) {
@@ -525,6 +600,16 @@ func Create(repoRoot, jamID, baseDir string) (*store.WorktreeRecord, error) {
 	sid := deriveShortID(jamID, 12)
 	branchSuffix := sid
 
+	if trimmedBase := strings.TrimSpace(baseDir); trimmedBase != "" {
+		absBase, err := filepath.Abs(trimmedBase)
+		if err != nil {
+			return nil, fmt.Errorf("解析 worktree 基目录失败: %w", err)
+		}
+		if isSameOrSubpath(resolvedRoot, absBase) {
+			return nil, errors.New("自定义 Worktree 存储目录不能位于主仓库目录内，请选择仓库外部路径")
+		}
+	}
+
 	resolveWtPath := func(suffix string) (string, error) {
 		if trimmedBase := strings.TrimSpace(baseDir); trimmedBase != "" {
 			absBase, err := filepath.Abs(trimmedBase)
@@ -604,6 +689,10 @@ func Create(repoRoot, jamID, baseDir string) (*store.WorktreeRecord, error) {
 func Diff(wt *store.WorktreeRecord, ignoreWhitespace bool) (*store.WorktreeDiff, error) {
 	if wt == nil {
 		return nil, errors.New("worktree 记录为空")
+	}
+	if strings.TrimSpace(wt.RepoRoot) != "" {
+		unlock := lockRepo(wt.RepoRoot)
+		defer unlock()
 	}
 
 	baseRef := strings.TrimSpace(wt.BaseCommit)
@@ -700,6 +789,59 @@ func Diff(wt *store.WorktreeRecord, ignoreWhitespace bool) (*store.WorktreeDiff,
 		ConflictFiles:    conflictFiles,
 		GeneratedAt:      now,
 	}, nil
+}
+
+// ChangedFileCount returns the count of modified, added, deleted, renamed, and untracked
+// files in wt relative to BaseCommit using lightweight git queries without building diffs,
+// temporary commits, or running merge-tree conflict checks.
+func ChangedFileCount(wt *store.WorktreeRecord) (int, error) {
+	if wt == nil {
+		return 0, errors.New("worktree 记录为空")
+	}
+	if strings.TrimSpace(wt.RepoRoot) != "" {
+		unlock := lockRepo(wt.RepoRoot)
+		defer unlock()
+	}
+	if _, err := os.Stat(wt.WtPath); err != nil {
+		return 0, nil
+	}
+
+	baseRef := strings.TrimSpace(wt.BaseCommit)
+	if baseRef == "" {
+		baseRef = "HEAD"
+	}
+
+	seen := make(map[string]struct{})
+	diffRes := runGit(wt.WtPath, "diff", "--name-only", "--find-renames", baseRef)
+	if diffRes.code != 0 {
+		return 0, fmt.Errorf("统计 worktree 变更文件数失败: %s", diffRes.stderr)
+	}
+	for _, rawLine := range splitLines(diffRes.stdout) {
+		p := filepath.ToSlash(unquoteGitPath(strings.TrimSpace(rawLine)))
+		if p != "" {
+			seen[p] = struct{}{}
+		}
+	}
+
+	statusRes := runGit(wt.WtPath, "status", "--porcelain", "-uall")
+	if statusRes.code == 0 && statusRes.stdout != "" {
+		for _, rawLine := range splitLines(statusRes.stdout) {
+			if !strings.HasPrefix(rawLine, "?? ") {
+				continue
+			}
+			relPath := unquoteGitPath(strings.TrimSpace(rawLine[3:]))
+			if relPath == "" {
+				continue
+			}
+			absFile := filepath.Join(wt.WtPath, filepath.FromSlash(relPath))
+			info, err := os.Stat(absFile)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			seen[filepath.ToSlash(relPath)] = struct{}{}
+		}
+	}
+	return len(seen), nil
 }
 
 // detectMergeConflicts performs a real, non-destructive in-memory 3-way merge precheck
@@ -937,6 +1079,564 @@ func Merge(wt *store.WorktreeRecord, strategy, commitMessage string) (string, er
 	return res.CommitSHA, nil
 }
 
+func resolveGitCommonDir(ctx context.Context, dir string) (string, error) {
+	res := runGitCtx(ctx, dir, "rev-parse", "--git-common-dir")
+	if res.code != 0 || strings.TrimSpace(res.stdout) == "" {
+		return "", fmt.Errorf("解析 git common dir 失败 (%s): %s", dir, firstNonEmpty(res.stderr, res.stdout))
+	}
+	raw := filepath.FromSlash(strings.TrimSpace(res.stdout))
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(dir, raw)
+	}
+	return resolvePathWithExistingParent(raw), nil
+}
+
+func branchRefExists(ctx context.Context, repoRoot, branch string) (bool, error) {
+	trimmed := strings.TrimSpace(branch)
+	if trimmed == "" {
+		return false, nil
+	}
+	refRes := runGitCtx(ctx, repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+trimmed)
+	if refRes.code == 0 {
+		return true, nil
+	}
+	if refRes.code == 1 && strings.TrimSpace(refRes.rawStderr) == "" {
+		return false, nil
+	}
+	return false, fmt.Errorf("检查分支 %s 引用失败: %s", trimmed, firstNonEmpty(refRes.stderr, refRes.stdout))
+}
+
+func verifyWorktreeRegistered(ctx context.Context, wt *store.WorktreeRecord) (bool, error) {
+	trimmedWt := strings.TrimSpace(wt.WtPath)
+	if trimmedWt == "" {
+		return false, nil
+	}
+	info, err := os.Stat(trimmedWt)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("检查 worktree 目录失败: %w", err)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("worktree 路径不是有效目录: %s", wt.WtPath)
+	}
+	repoCommon, err := resolveGitCommonDir(ctx, wt.RepoRoot)
+	if err != nil {
+		return true, err
+	}
+	wtCommon, err := resolveGitCommonDir(ctx, wt.WtPath)
+	if err != nil {
+		return true, err
+	}
+	same := repoCommon == wtCommon
+	if runtime.GOOS == "windows" {
+		same = strings.EqualFold(repoCommon, wtCommon)
+	}
+	if !same {
+		return true, fmt.Errorf("worktree 目录不属于目标仓库登记（commonDir 不一致）: %s", wt.WtPath)
+	}
+	return true, nil
+}
+
+func verifyCheckedOutBranch(ctx context.Context, wtPath, expectedBranch string) error {
+	expected := strings.TrimSpace(expectedBranch)
+	if expected == "" {
+		return errors.New("worktree 记录缺少目标分支名")
+	}
+	sym := runGitCtx(ctx, wtPath, "symbolic-ref", "--quiet", "HEAD")
+	if sym.code != 0 {
+		return fmt.Errorf("worktree 当前处于游离 HEAD（detached HEAD）状态，拒绝合入并清理未绑定分支的提交")
+	}
+	actualRef := strings.TrimSpace(sym.stdout)
+	if actualRef != "refs/heads/"+expected {
+		return fmt.Errorf("worktree 当前检出分支为 %q（预期 %q），拒绝在分支漂移时合入并清理", actualRef, "refs/heads/"+expected)
+	}
+	return nil
+}
+
+func checkMergeableLocked(ctx context.Context, wt *store.WorktreeRecord) (wtExists bool, hasDirty bool, targetSHA string, aheadCount int, err error) {
+	if wt == nil {
+		return false, false, "", 0, errors.New("worktree 记录为空")
+	}
+	if wt.Status != "active" {
+		return false, false, "", 0, fmt.Errorf("worktree %s 当前状态不可合并（status=%s）", wt.ID, wt.Status)
+	}
+	if _, statErr := os.Stat(wt.RepoRoot); statErr != nil {
+		return false, false, "", 0, fmt.Errorf("主仓库目录不可用: %w", statErr)
+	}
+
+	mainStatus := runGitCtx(ctx, wt.RepoRoot, "status", "--porcelain", "-uall")
+	if mainStatus.code != 0 {
+		return false, false, "", 0, fmt.Errorf("合并前检查主仓库状态失败: %s", firstNonEmpty(mainStatus.stderr, mainStatus.stdout))
+	}
+	if strings.TrimSpace(mainStatus.stdout) != "" {
+		return false, false, "", 0, fmt.Errorf("无法合并分支 %s：主仓库（%s）存在未提交改动，请先提交或暂存后再合并", wt.Branch, wt.RepoRoot)
+	}
+
+	brExists, brErr := branchRefExists(ctx, wt.RepoRoot, wt.Branch)
+	if brErr != nil {
+		return false, false, "", 0, brErr
+	}
+	if !brExists {
+		return false, false, "", 0, fmt.Errorf("worktree 目标分支不存在: %s", wt.Branch)
+	}
+
+	shaRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "--verify", "refs/heads/"+wt.Branch)
+	if shaRes.code != 0 {
+		return false, false, "", 0, fmt.Errorf("解析分支 %s 提交失败: %s", wt.Branch, firstNonEmpty(shaRes.stderr, shaRes.stdout))
+	}
+	targetSHA = strings.TrimSpace(shaRes.stdout)
+
+	wtExists, err = verifyWorktreeRegistered(ctx, wt)
+	if err != nil {
+		return false, false, "", 0, err
+	}
+	if wtExists {
+		if err := verifyCheckedOutBranch(ctx, wt.WtPath, wt.Branch); err != nil {
+			return false, false, "", 0, err
+		}
+		wtStatus := runGitCtx(ctx, wt.WtPath, "status", "--porcelain", "-uall")
+		if wtStatus.code != 0 {
+			return false, false, "", 0, fmt.Errorf("检查 worktree 状态失败: %s", firstNonEmpty(wtStatus.stderr, wtStatus.stdout))
+		}
+		hasDirty = strings.TrimSpace(wtStatus.stdout) != ""
+	}
+
+	if !hasDirty {
+		aheadRes := runGitCtx(ctx, wt.RepoRoot, "rev-list", "--count", "HEAD.."+targetSHA)
+		if aheadRes.code != 0 {
+			return false, false, "", 0, fmt.Errorf("检查分支 %s 领先提交数失败: %s", wt.Branch, firstNonEmpty(aheadRes.stderr, aheadRes.stdout))
+		}
+		count, convErr := strconv.Atoi(strings.TrimSpace(aheadRes.stdout))
+		if convErr != nil {
+			return false, false, "", 0, fmt.Errorf("解析分支提交计数失败: %w", convErr)
+		}
+		aheadCount = count
+		if aheadCount == 0 {
+			return wtExists, false, targetSHA, 0, ErrNothingToMerge
+		}
+	}
+	return wtExists, hasDirty, targetSHA, aheadCount, nil
+}
+
+// CheckMergeable validates under the repo lock without mutating git/session state whether
+// wt is ready to merge into the main repository.
+func CheckMergeable(ctx context.Context, wt *store.WorktreeRecord) error {
+	if wt == nil {
+		return errors.New("worktree 记录为空")
+	}
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+	_, _, _, _, err := checkMergeableLocked(ctx, wt)
+	return err
+}
+
+// CheckMergeableWithHeads validates readiness to merge and returns the current main HEAD
+// and branch HEAD commit SHAs for two-phase persistence and crash recovery.
+func CheckMergeableWithHeads(ctx context.Context, wt *store.WorktreeRecord) (baseHead, branchHead string, err error) {
+	if wt == nil {
+		return "", "", errors.New("worktree 记录为空")
+	}
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+	_, _, targetSHA, _, err := checkMergeableLocked(ctx, wt)
+	if err != nil {
+		return "", "", err
+	}
+	headRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "--verify", "HEAD")
+	if headRes.code != 0 || strings.TrimSpace(headRes.stdout) == "" {
+		return "", "", fmt.Errorf("解析主仓 HEAD 失败: %s", firstNonEmpty(headRes.stderr, headRes.stdout))
+	}
+	return strings.TrimSpace(headRes.stdout), strings.TrimSpace(targetSHA), nil
+}
+
+// VerifyPendingMergeCompleted inspects Git state under the repo lock when recovering from a
+// prior merge attempt whose Phase 1 pending marker remained active.
+// If the merge commit already landed in main HEAD, any safely matching remnant branch/worktree
+// is cleaned up (conditional on expected SHA) and (true, commitSHA, nil) is returned.
+// If main HEAD never advanced and the branch still exists, (false, "", nil) is returned so
+// normal merge execution can proceed.
+func VerifyPendingMergeCompleted(ctx context.Context, wt *store.WorktreeRecord) (completed bool, commitSHA string, err error) {
+	if wt == nil {
+		return false, "", errors.New("worktree 记录为空")
+	}
+	if wt.PendingOp != "merge" {
+		return false, "", fmt.Errorf("worktree %s 未处于待恢复合并状态", wt.ID)
+	}
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+
+	if _, err := os.Stat(wt.RepoRoot); err != nil {
+		return false, "", fmt.Errorf("主仓库目录不可用: %w", err)
+	}
+	headRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "--verify", "HEAD")
+	if headRes.code != 0 || strings.TrimSpace(headRes.stdout) == "" {
+		return false, "", fmt.Errorf("检查主仓 HEAD 失败: %s", firstNonEmpty(headRes.stderr, headRes.stdout))
+	}
+	curHead := strings.TrimSpace(headRes.stdout)
+
+	branch := strings.TrimSpace(wt.Branch)
+	brExists, brErr := branchRefExists(ctx, wt.RepoRoot, branch)
+	if brErr != nil {
+		return false, "", brErr
+	}
+	curBrSHA := ""
+	if brExists {
+		shaRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "--verify", "refs/heads/"+branch)
+		if shaRes.code != 0 || strings.TrimSpace(shaRes.stdout) == "" {
+			return false, "", fmt.Errorf("解析分支 %s 提交失败: %s", branch, firstNonEmpty(shaRes.stderr, shaRes.stdout))
+		}
+		curBrSHA = strings.TrimSpace(shaRes.stdout)
+	}
+
+	wtReg, wtErr := verifyWorktreeRegistered(ctx, wt)
+	if wtErr != nil {
+		return false, "", wtErr
+	}
+	wtDirExists := false
+	if strings.TrimSpace(wt.WtPath) != "" {
+		if _, statErr := os.Stat(wt.WtPath); statErr == nil {
+			wtDirExists = true
+		}
+	}
+	wtPresent := wtReg || wtDirExists
+
+	baseHead := strings.TrimSpace(wt.PendingBaseHead)
+	expectedBranchHead := strings.TrimSpace(wt.PendingBranchHead)
+	expectedCommitSHA := strings.TrimSpace(wt.PendingCommitSHA)
+	strategy := strings.ToLower(strings.TrimSpace(wt.PendingStrategy))
+
+	if expectedCommitSHA == "" && baseHead == "" {
+		return false, "", errors.New("缺少基准提交信息，无法确认待恢复合并是否已完成")
+	}
+	if expectedCommitSHA == "" && baseHead != "" && curHead == baseHead {
+		if !brExists {
+			return false, "", fmt.Errorf("分支 %s 已不存在但主仓 HEAD 仍停留在 %s，无法确认合并结果", branch, baseHead)
+		}
+		if strategy == "squash" {
+			if _, resetErr := tryResetExactPreparedSquash(ctx, wt, baseHead, curBrSHA, expectedBranchHead); resetErr != nil {
+				return false, "", resetErr
+			}
+		}
+		return false, "", nil
+	}
+
+	matchedBranchSHA := ""
+	if expectedCommitSHA == "" && strategy == "squash" && baseHead != "" && curHead != baseHead {
+		if matched, brSHA := findCompletedSquashCommit(ctx, wt.RepoRoot, baseHead, curBrSHA, expectedBranchHead); matched != "" {
+			expectedCommitSHA = matched
+			matchedBranchSHA = brSHA
+			wt.PendingCommitSHA = matched
+		}
+	}
+	if strategy == "squash" && expectedCommitSHA == "" {
+		if !brExists {
+			return false, "", fmt.Errorf("分支 %s 已不存在且主仓 HEAD (%s) 未匹配到已合入的 squash 提交，无法确认合并结果", branch, curHead)
+		}
+		return false, "", nil
+	}
+
+	if expectedCommitSHA != "" {
+		ancCommit := runGitCtx(ctx, wt.RepoRoot, "merge-base", "--is-ancestor", expectedCommitSHA, "HEAD")
+		if ancCommit.code != 0 {
+			return false, "", fmt.Errorf("主仓 HEAD (%s) 未包含已记录的合并提交 %s，无法自动恢复合并状态", curHead, expectedCommitSHA)
+		}
+	}
+	if strategy != "squash" && expectedBranchHead != "" {
+		ancBranch := runGitCtx(ctx, wt.RepoRoot, "merge-base", "--is-ancestor", expectedBranchHead, "HEAD")
+		if ancBranch.code != 0 {
+			return false, "", fmt.Errorf("主仓 HEAD (%s) 未包含分支预期提交 %s，无法确认合并结果", curHead, expectedBranchHead)
+		}
+	}
+	if !brExists && !wtPresent {
+		return true, firstNonEmpty(expectedCommitSHA, curHead), nil
+	}
+
+	// Main repo has merged or recorded PendingCommitSHA, while worktree/branch remnants still exist.
+	if brExists {
+		safeToDeleteBranch := false
+		if expectedBranchHead != "" && curBrSHA == expectedBranchHead {
+			if strategy != "squash" || expectedCommitSHA != "" {
+				safeToDeleteBranch = true
+			}
+		} else if strategy == "squash" && expectedCommitSHA != "" && matchedBranchSHA != "" && curBrSHA == matchedBranchSHA {
+			safeToDeleteBranch = true
+		} else if strategy != "squash" && curBrSHA != "" {
+			// If an auto-commit happened right before merge, verify curBrSHA itself is already an ancestor of HEAD.
+			ancCur := runGitCtx(ctx, wt.RepoRoot, "merge-base", "--is-ancestor", curBrSHA, "HEAD")
+			if ancCur.code == 0 {
+				safeToDeleteBranch = true
+			}
+		}
+		if !safeToDeleteBranch {
+			return false, "", fmt.Errorf("分支 %s (%s) 与预期已合入状态不一致，已阻止自动删除引用", branch, curBrSHA)
+		}
+	}
+
+	if wtPresent {
+		if wtDirExists != wtReg {
+			return false, "", fmt.Errorf("worktree 目录与 Git 注册状态不一致（dir=%v reg=%v），已阻止自动强制清理", wtDirExists, wtReg)
+		}
+		if err := verifyCheckedOutBranch(ctx, wt.WtPath, branch); err != nil {
+			return false, "", fmt.Errorf("待清理 worktree 分支校验失败，已阻止强制清理: %w", err)
+		}
+		wtStatus := runGitCtx(ctx, wt.WtPath, "status", "--porcelain", "-uall")
+		if wtStatus.code != 0 || strings.TrimSpace(wtStatus.stdout) != "" {
+			return false, "", fmt.Errorf("worktree 仍存在未提交改动或状态异常，已拒绝重试强制清理: %s", firstNonEmpty(wtStatus.stderr, wtStatus.stdout))
+		}
+		wtHeadRes := runGitCtx(ctx, wt.WtPath, "rev-parse", "--verify", "HEAD")
+		if wtHeadRes.code != 0 || strings.TrimSpace(wtHeadRes.stdout) == "" {
+			return false, "", fmt.Errorf("检查 worktree HEAD 失败，已拒绝自动清理: %s", firstNonEmpty(wtHeadRes.stderr, wtHeadRes.stdout))
+		}
+		wtHeadSHA := strings.TrimSpace(wtHeadRes.stdout)
+		if brExists {
+			if wtHeadSHA != curBrSHA {
+				return false, "", fmt.Errorf("worktree HEAD (%s) 与待删除分支 %s (%s) 不一致，已阻止清理", wtHeadSHA, branch, curBrSHA)
+			}
+		} else if strategy == "squash" {
+			if expectedBranchHead == "" || wtHeadSHA != expectedBranchHead {
+				return false, "", fmt.Errorf("squash 恢复校验 worktree HEAD (%s != 预期 %s) 不一致，已阻止清理", wtHeadSHA, expectedBranchHead)
+			}
+		} else {
+			ancWtHead := runGitCtx(ctx, wt.RepoRoot, "merge-base", "--is-ancestor", wtHeadSHA, "HEAD")
+			if ancWtHead.code != 0 {
+				return false, "", fmt.Errorf("worktree HEAD (%s) 尚未合入主仓，已阻止清理", wtHeadSHA)
+			}
+		}
+
+		// Non-forced worktree & conditional branch cleanup ONLY after clean & HEAD verification.
+		if rmErr := removeWorktreeSafelyNonForced(ctx, wt, true, brExists, curBrSHA); rmErr != nil {
+			return false, "", rmErr
+		}
+		return true, firstNonEmpty(expectedCommitSHA, curHead), nil
+	}
+	if rmErr := removeWorktreeSafelyNonForced(ctx, wt, false, brExists, curBrSHA); rmErr != nil {
+		return false, "", rmErr
+	}
+	return true, firstNonEmpty(expectedCommitSHA, curHead), nil
+}
+
+// VerifyPendingDiscardCompleted checks under the repo lock whether a previously interrupted
+// discard operation has already removed both the worktree registration/directory and branch ref.
+func VerifyPendingDiscardCompleted(ctx context.Context, wt *store.WorktreeRecord) (bool, error) {
+	if wt == nil {
+		return false, errors.New("worktree 记录为空")
+	}
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+	if _, err := os.Stat(wt.RepoRoot); err != nil {
+		return false, fmt.Errorf("主仓库目录不可用: %w", err)
+	}
+	brExists, brErr := branchRefExists(ctx, wt.RepoRoot, wt.Branch)
+	if brErr != nil {
+		return false, brErr
+	}
+	wtReg, wtErr := verifyWorktreeRegistered(ctx, wt)
+	if wtErr != nil {
+		return false, wtErr
+	}
+	wtDirExists := false
+	if strings.TrimSpace(wt.WtPath) != "" {
+		if _, statErr := os.Stat(wt.WtPath); statErr == nil {
+			wtDirExists = true
+		}
+	}
+	return !brExists && !wtReg && !wtDirExists, nil
+}
+
+// IsWorktreePartiallyRemoved reports whether a discarded worktree has already lost its directory
+// or Git registration while cleanup remained incomplete (for example, branch deletion failed).
+func IsWorktreePartiallyRemoved(ctx context.Context, wt *store.WorktreeRecord) bool {
+	if wt == nil || strings.TrimSpace(wt.RepoRoot) == "" {
+		return false
+	}
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+	if strings.TrimSpace(wt.WtPath) != "" {
+		if _, err := os.Stat(wt.WtPath); errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		if reg, err := verifyWorktreeRegistered(ctx, wt); err == nil && !reg {
+			return true
+		}
+		if porReg, err := isWorktreeRegisteredPorcelain(ctx, wt.RepoRoot, wt.WtPath); err == nil && !porReg {
+			return true
+		}
+	}
+	return false
+}
+
+func isWorktreeRegisteredPorcelain(ctx context.Context, repoRoot, wtPath string) (bool, error) {
+	trimmedPath := strings.TrimSpace(wtPath)
+	if trimmedPath == "" {
+		return false, nil
+	}
+	res := runGitCtx(ctx, repoRoot, "worktree", "list", "--porcelain")
+	if res.code != 0 {
+		return false, fmt.Errorf("检查 worktree 列表失败: %s", firstNonEmpty(res.stderr, res.stdout))
+	}
+	wantAbs := resolvePathWithExistingParent(trimmedPath)
+	for _, line := range splitLines(res.stdout) {
+		if !strings.HasPrefix(line, "worktree ") {
+			continue
+		}
+		listed := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		if listed == "" {
+			continue
+		}
+		listedAbs := resolvePathWithExistingParent(listed)
+		if (runtime.GOOS == "windows" && strings.EqualFold(wantAbs, listedAbs)) || wantAbs == listedAbs {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func findCompletedSquashCommit(ctx context.Context, repoRoot, baseHead string, candidateBranchSHAs ...string) (string, string) {
+	base := strings.TrimSpace(baseHead)
+	if base == "" || strings.TrimSpace(repoRoot) == "" {
+		return "", ""
+	}
+	type treeCandidate struct {
+		branchSHA string
+		treeSHA   string
+	}
+	var expectedTrees []treeCandidate
+	seenBranch := make(map[string]bool)
+	for _, rawSHA := range candidateBranchSHAs {
+		brSHA := strings.TrimSpace(rawSHA)
+		if brSHA == "" || seenBranch[brSHA] {
+			continue
+		}
+		seenBranch[brSHA] = true
+		mt := runGitCtx(ctx, repoRoot, "merge-tree", "--write-tree", base, brSHA)
+		if mt.code != 0 {
+			continue
+		}
+		lines := splitLines(mt.stdout)
+		if len(lines) == 0 {
+			continue
+		}
+		treeSHA := strings.TrimSpace(lines[0])
+		if len(treeSHA) >= 40 {
+			expectedTrees = append(expectedTrees, treeCandidate{branchSHA: brSHA, treeSHA: treeSHA})
+		}
+	}
+	if len(expectedTrees) == 0 {
+		return "", ""
+	}
+	revList := runGitCtx(ctx, repoRoot, "rev-list", "--first-parent", base+"..HEAD")
+	if revList.code != 0 {
+		return "", ""
+	}
+	for _, commitSHA := range splitLines(revList.stdout) {
+		commitSHA = strings.TrimSpace(commitSHA)
+		if commitSHA == "" {
+			continue
+		}
+		parentRes := runGitCtx(ctx, repoRoot, "rev-parse", "--verify", commitSHA+"^1")
+		if parentRes.code != 0 || strings.TrimSpace(parentRes.stdout) != base {
+			continue
+		}
+		treeRes := runGitCtx(ctx, repoRoot, "rev-parse", "--verify", commitSHA+"^{tree}")
+		if treeRes.code != 0 {
+			continue
+		}
+		commitTree := strings.TrimSpace(treeRes.stdout)
+		for _, want := range expectedTrees {
+			if commitTree == want.treeSHA {
+				return commitSHA, want.branchSHA
+			}
+		}
+	}
+	return "", ""
+}
+
+// tryResetExactPreparedSquash cleans up a crash-interrupted `git merge --squash` staging state ONLY when
+// `.git/SQUASH_MSG` is present, there are no untracked/conflicted/unstaged edits, and the staged index tree
+// matches `git merge-tree --write-tree baseHead branchSHA` byte-for-byte. Any unrelated edits are left untouched.
+func tryResetExactPreparedSquash(ctx context.Context, wt *store.WorktreeRecord, baseHead string, candidateBranchSHAs ...string) (bool, error) {
+	if wt == nil || strings.TrimSpace(wt.RepoRoot) == "" || strings.TrimSpace(baseHead) == "" {
+		return false, nil
+	}
+	squashMsgPath := filepath.Join(wt.RepoRoot, ".git", "SQUASH_MSG")
+	if gpRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "--git-path", "SQUASH_MSG"); gpRes.code == 0 {
+		if gp := strings.TrimSpace(gpRes.stdout); gp != "" {
+			if !filepath.IsAbs(gp) {
+				gp = filepath.Join(wt.RepoRoot, filepath.FromSlash(gp))
+			}
+			squashMsgPath = gp
+		}
+	}
+	if _, err := os.Stat(squashMsgPath); err != nil {
+		return false, nil
+	}
+
+	stRes := runGitCtx(ctx, wt.RepoRoot, "status", "--porcelain", "--untracked-files=all")
+	if stRes.code != 0 {
+		return false, fmt.Errorf("检查主仓库待恢复 squash 状态失败: %s", firstNonEmpty(stRes.stderr, stRes.stdout))
+	}
+	if strings.TrimSpace(stRes.stdout) == "" {
+		return false, nil
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(stRes.stdout, "\r\n", "\n"), "\n") {
+		if len(line) < 2 {
+			continue
+		}
+		x, y := line[0], line[1]
+		if x == '?' || y == '?' || x == 'U' || y == 'U' || (x == 'D' && y == 'D') || (x == 'A' && y == 'A') || y != ' ' {
+			return false, nil
+		}
+	}
+
+	wtTreeRes := runGitCtx(ctx, wt.RepoRoot, "write-tree")
+	if wtTreeRes.code != 0 || strings.TrimSpace(wtTreeRes.stdout) == "" {
+		return false, nil
+	}
+	stagedTree := strings.TrimSpace(wtTreeRes.stdout)
+
+	seen := make(map[string]struct{})
+	matched := false
+	for _, rawSHA := range candidateBranchSHAs {
+		brSHA := strings.TrimSpace(rawSHA)
+		if brSHA == "" {
+			continue
+		}
+		if _, dup := seen[brSHA]; dup {
+			continue
+		}
+		seen[brSHA] = struct{}{}
+		mtRes := runGitCtx(ctx, wt.RepoRoot, "merge-tree", "--write-tree", baseHead, brSHA)
+		if mtRes.code == 0 && strings.TrimSpace(mtRes.stdout) == stagedTree {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false, nil
+	}
+
+	rstRes := runGitCtx(ctx, wt.RepoRoot, "reset", "--merge")
+	if rstRes.code != 0 {
+		return false, fmt.Errorf("清理中断的 squash 暂存区失败: %s", firstNonEmpty(rstRes.stderr, rstRes.stdout))
+	}
+	_ = os.Remove(squashMsgPath)
+	return true, nil
+}
+
+// ValidateMergeStrategy normalizes and validates a requested merge strategy ("merge" or "squash").
+func ValidateMergeStrategy(raw string) (string, error) {
+	strategy := strings.ToLower(strings.TrimSpace(raw))
+	if strategy == "" {
+		strategy = "merge"
+	}
+	if strategy != "merge" && strategy != "squash" {
+		return "", fmt.Errorf("不支持的合并策略 %q（仅支持 \"merge\" 或 \"squash\"）", raw)
+	}
+	return strategy, nil
+}
+
 // MergeWithOptions performs a worktree merge with explicit strategy ("merge" or "squash"),
 // custom commitMessage, and context support.
 func MergeWithOptions(ctx context.Context, wt *store.WorktreeRecord, opts MergeOptions) (*MergeResult, error) {
@@ -947,26 +1647,20 @@ func MergeWithOptions(ctx context.Context, wt *store.WorktreeRecord, opts MergeO
 		return nil, fmt.Errorf("worktree %s 当前状态不可合并（status=%s）", wt.ID, wt.Status)
 	}
 
-	strategy := strings.ToLower(strings.TrimSpace(opts.Strategy))
-	if strategy == "" {
-		strategy = "merge"
-	}
-	if strategy != "merge" && strategy != "squash" {
-		return nil, fmt.Errorf("不支持的合并策略 %q（仅支持 \"merge\" 或 \"squash\"）", opts.Strategy)
+	strategy, err := ValidateMergeStrategy(opts.Strategy)
+	if err != nil {
+		return nil, err
 	}
 
 	unlock := lockRepo(wt.RepoRoot)
 	defer unlock()
 
-	mainStatus := runGitCtx(ctx, wt.RepoRoot, "status", "--porcelain", "-uall")
-	if mainStatus.code != 0 {
-		return nil, fmt.Errorf("合并前检查主仓库状态失败: %s", mainStatus.stderr)
-	}
-	if strings.TrimSpace(mainStatus.stdout) != "" {
-		return nil, fmt.Errorf("无法合并分支 %s：主仓库（%s）存在未提交改动，请先提交或暂存后再合并", wt.Branch, wt.RepoRoot)
+	wtExists, hasDirty, targetSHA, aheadCount, err := checkMergeableLocked(ctx, wt)
+	if err != nil {
+		return nil, err
 	}
 
-	// Auto-commit uncommitted or untracked changes inside the worktree first.
+	// Auto-commit uncommitted or untracked changes inside the verified worktree first.
 	autoCommitted := false
 	wtHeadBefore := ""
 	rollbackAutoCommit := func() {
@@ -980,97 +1674,138 @@ func MergeWithOptions(ctx context.Context, wt *store.WorktreeRecord, opts MergeO
 		autoCommitted = false
 	}
 
-	if _, err := os.Stat(wt.WtPath); err == nil {
-		wtStatus := runGitCtx(ctx, wt.WtPath, "status", "--porcelain", "-uall")
-		if wtStatus.code != 0 {
-			return nil, fmt.Errorf("检查 worktree 状态失败: %s", wtStatus.stderr)
+	if wtExists && hasDirty {
+		if headRes := runGitCtx(ctx, wt.WtPath, "rev-parse", "--verify", "HEAD"); headRes.code == 0 {
+			wtHeadBefore = strings.TrimSpace(headRes.stdout)
 		}
-		if strings.TrimSpace(wtStatus.stdout) != "" {
-			if headRes := runGitCtx(ctx, wt.WtPath, "rev-parse", "--verify", "HEAD"); headRes.code == 0 {
-				wtHeadBefore = strings.TrimSpace(headRes.stdout)
+		if addRes := runGitCtx(ctx, wt.WtPath, "add", "-A"); addRes.code != 0 {
+			return nil, fmt.Errorf("worktree 暂存改动失败: %s", addRes.stderr)
+		}
+		msg := strings.TrimSpace(opts.CommitMessage)
+		if msg == "" {
+			msg = fmt.Sprintf("Captain crew changes (%s)", wt.Branch)
+		}
+		ciArgs := append(gitIdentityArgs(ctx, wt.WtPath), "commit", "-m", msg)
+		if ciRes := runGitCtx(ctx, wt.WtPath, ciArgs...); ciRes.code != 0 {
+			detail := strings.TrimSpace(ciRes.stderr)
+			if detail == "" {
+				detail = strings.TrimSpace(ciRes.stdout)
 			}
-			if addRes := runGitCtx(ctx, wt.WtPath, "add", "-A"); addRes.code != 0 {
-				return nil, fmt.Errorf("worktree 暂存改动失败: %s", addRes.stderr)
-			}
-			msg := strings.TrimSpace(opts.CommitMessage)
-			if msg == "" {
-				msg = fmt.Sprintf("Captain crew changes (%s)", wt.Branch)
-			}
-			ciArgs := append(gitIdentityArgs(ctx, wt.WtPath), "commit", "-m", msg)
-			if ciRes := runGitCtx(ctx, wt.WtPath, ciArgs...); ciRes.code != 0 {
-				detail := strings.TrimSpace(ciRes.stderr)
-				if detail == "" {
-					detail = strings.TrimSpace(ciRes.stdout)
-				}
-				return nil, fmt.Errorf("worktree 自动提交失败: %s", detail)
-			}
-			autoCommitted = true
+			return nil, fmt.Errorf("worktree 自动提交失败: %s", detail)
+		}
+		autoCommitted = true
+
+		// Pin the exact committed SHA on refs/heads/<wt.Branch> and confirm wt.WtPath HEAD matches it.
+		shaRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "--verify", "refs/heads/"+wt.Branch)
+		if shaRes.code != 0 {
+			rollbackAutoCommit()
+			return nil, fmt.Errorf("自动提交后解析分支 %s 提交失败: %s", wt.Branch, firstNonEmpty(shaRes.stderr, shaRes.stdout))
+		}
+		targetSHA = strings.TrimSpace(shaRes.stdout)
+		wtHeadAfterRes := runGitCtx(ctx, wt.WtPath, "rev-parse", "--verify", "HEAD")
+		if wtHeadAfterRes.code != 0 || strings.TrimSpace(wtHeadAfterRes.stdout) != targetSHA {
+			rollbackAutoCommit()
+			return nil, fmt.Errorf("自动提交后 worktree HEAD 与分支 %s 不一致，已回滚自动提交", wt.Branch)
+		}
+
+		aheadRes := runGitCtx(ctx, wt.RepoRoot, "rev-list", "--count", "HEAD.."+targetSHA)
+		if aheadRes.code != 0 {
+			rollbackAutoCommit()
+			return nil, fmt.Errorf("检查分支 %s 领先提交数失败: %s", wt.Branch, aheadRes.stderr)
+		}
+		aheadCount, err = strconv.Atoi(strings.TrimSpace(aheadRes.stdout))
+		if err != nil {
+			rollbackAutoCommit()
+			return nil, fmt.Errorf("解析分支提交计数失败: %w", err)
 		}
 	}
 
-	aheadRes := runGitCtx(ctx, wt.RepoRoot, "rev-list", "--count", "HEAD.."+wt.Branch)
-	if aheadRes.code != 0 {
+	if aheadCount == 0 {
 		rollbackAutoCommit()
-		return nil, fmt.Errorf("检查分支 %s 领先提交数失败: %s", wt.Branch, aheadRes.stderr)
+		return nil, ErrNothingToMerge
 	}
-	aheadCount, err := strconv.Atoi(strings.TrimSpace(aheadRes.stdout))
-	if err != nil {
-		rollbackAutoCommit()
-		return nil, fmt.Errorf("解析分支提交计数失败: %w", err)
+
+	mergeMsg := strings.TrimSpace(opts.CommitMessage)
+	if mergeMsg == "" {
+		mergeMsg = fmt.Sprintf("Merge %s into workspace", wt.Branch)
+	}
+	repoIDArgs := gitIdentityArgs(ctx, wt.RepoRoot)
+
+	if strategy == "squash" {
+		sqArgs := append(append([]string(nil), repoIDArgs...), "merge", "--squash", targetSHA)
+		sq := runGitCtx(ctx, wt.RepoRoot, sqArgs...)
+		if sq.code != 0 {
+			conflicts := listConflictedFilesCtx(ctx, wt.RepoRoot)
+			_ = runGitCtx(ctx, wt.RepoRoot, "reset", "--merge")
+			rollbackAutoCommit()
+			return nil, &MergeConflictError{
+				Branch:        wt.Branch,
+				Strategy:      strategy,
+				ConflictFiles: conflicts,
+				Detail:        firstNonEmpty(sq.stderr, sq.stdout),
+			}
+		}
+		ciArgs := append(append([]string(nil), repoIDArgs...), "commit", "-m", mergeMsg)
+		ci := runGitCtx(ctx, wt.RepoRoot, ciArgs...)
+		if ci.code != 0 {
+			_ = runGitCtx(ctx, wt.RepoRoot, "reset", "--merge")
+			rollbackAutoCommit()
+			return nil, fmt.Errorf("squash 提交失败，已恢复主仓库：%s", firstNonEmpty(ci.stderr, ci.stdout))
+		}
+	} else {
+		mgArgs := append(append([]string(nil), repoIDArgs...), "merge", "--no-ff", "-m", mergeMsg, targetSHA)
+		mg := runGitCtx(ctx, wt.RepoRoot, mgArgs...)
+		if mg.code != 0 {
+			conflicts := listConflictedFilesCtx(ctx, wt.RepoRoot)
+			_ = runGitCtx(ctx, wt.RepoRoot, "reset", "--merge")
+			rollbackAutoCommit()
+			return nil, &MergeConflictError{
+				Branch:        wt.Branch,
+				Strategy:      strategy,
+				ConflictFiles: conflicts,
+				Detail:        firstNonEmpty(mg.stderr, mg.stdout),
+			}
+		}
+		anc := runGitCtx(ctx, wt.RepoRoot, "merge-base", "--is-ancestor", targetSHA, "HEAD")
+		if anc.code != 0 {
+			return nil, fmt.Errorf("合并后祖先校验失败，targetSHA %s 未进入主仓 HEAD，已停止清理", targetSHA)
+		}
 	}
 
 	var commitSha string
-	if aheadCount > 0 {
-		mergeMsg := strings.TrimSpace(opts.CommitMessage)
-		if mergeMsg == "" {
-			mergeMsg = fmt.Sprintf("Merge %s into workspace", wt.Branch)
-		}
-		repoIDArgs := gitIdentityArgs(ctx, wt.RepoRoot)
-
-		if strategy == "squash" {
-			sqArgs := append(append([]string(nil), repoIDArgs...), "merge", "--squash", wt.Branch)
-			sq := runGitCtx(ctx, wt.RepoRoot, sqArgs...)
-			if sq.code != 0 {
-				conflicts := listConflictedFilesCtx(ctx, wt.RepoRoot)
-				_ = runGitCtx(ctx, wt.RepoRoot, "reset", "--merge")
-				rollbackAutoCommit()
-				return nil, &MergeConflictError{
-					Branch:        wt.Branch,
-					Strategy:      strategy,
-					ConflictFiles: conflicts,
-					Detail:        firstNonEmpty(sq.stderr, sq.stdout),
-				}
-			}
-			ciArgs := append(append([]string(nil), repoIDArgs...), "commit", "-m", mergeMsg)
-			ci := runGitCtx(ctx, wt.RepoRoot, ciArgs...)
-			if ci.code != 0 {
-				_ = runGitCtx(ctx, wt.RepoRoot, "reset", "--merge")
-				rollbackAutoCommit()
-				return nil, fmt.Errorf("squash 提交失败，已恢复主仓库：%s", firstNonEmpty(ci.stderr, ci.stdout))
-			}
-		} else {
-			mgArgs := append(append([]string(nil), repoIDArgs...), "merge", "--no-ff", "-m", mergeMsg, wt.Branch)
-			mg := runGitCtx(ctx, wt.RepoRoot, mgArgs...)
-			if mg.code != 0 {
-				conflicts := listConflictedFilesCtx(ctx, wt.RepoRoot)
-				_ = runGitCtx(ctx, wt.RepoRoot, "reset", "--merge")
-				rollbackAutoCommit()
-				return nil, &MergeConflictError{
-					Branch:        wt.Branch,
-					Strategy:      strategy,
-					ConflictFiles: conflicts,
-					Detail:        firstNonEmpty(mg.stderr, mg.stdout),
-				}
-			}
-		}
-
-		shaRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "HEAD")
-		if shaRes.code == 0 {
-			commitSha = strings.TrimSpace(shaRes.stdout)
+	shaRes := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "HEAD")
+	if shaRes.code == 0 {
+		commitSha = strings.TrimSpace(shaRes.stdout)
+	}
+	if commitSha != "" {
+		wt.PendingCommitSHA = commitSha
+	}
+	wt.PendingBranchHead = targetSHA
+	if opts.OnMergedCommit != nil {
+		if cbErr := opts.OnMergedCommit(commitSha, targetSHA); cbErr != nil {
+			return nil, cbErr
 		}
 	}
 
-	if err := removeWorktreeAndBranch(wt); err != nil {
+	// Final safety check before destructive cleanup: ensure branch ref did not advance beyond targetSHA
+	// even if worktree dir is missing, and when worktree dir exists ensure clean + HEAD==targetSHA.
+	curRefSHA := runGitCtx(ctx, wt.RepoRoot, "rev-parse", "--verify", "refs/heads/"+wt.Branch)
+	if curRefSHA.code != 0 || strings.TrimSpace(curRefSHA.stdout) != targetSHA {
+		return nil, fmt.Errorf("合并已完成（%s），但分支 %s 在合并期间被移动（当前 %q != 预期 %q），已停止删除引用", commitSha, wt.Branch, strings.TrimSpace(curRefSHA.stdout), targetSHA)
+	}
+	if wtExists {
+		if brErr := verifyCheckedOutBranch(ctx, wt.WtPath, wt.Branch); brErr != nil {
+			return nil, fmt.Errorf("合并已完成（%s），但 worktree 分支在清理前发生偏离，已跳过自动清理: %w", commitSha, brErr)
+		}
+		curWtStatus := runGitCtx(ctx, wt.WtPath, "status", "--porcelain", "-uall")
+		curWtHead := runGitCtx(ctx, wt.WtPath, "rev-parse", "--verify", "HEAD")
+		if curWtStatus.code != 0 || strings.TrimSpace(curWtStatus.stdout) != "" ||
+			curWtHead.code != 0 || strings.TrimSpace(curWtHead.stdout) != targetSHA {
+			return nil, fmt.Errorf("合并已完成（%s），但检测到 worktree 在合并期间发生并发变动，已跳过自动清理", commitSha)
+		}
+	}
+
+	if err := removeWorktreeSafelyNonForced(ctx, wt, wtExists, true, targetSHA); err != nil {
 		return nil, err
 	}
 
@@ -1104,24 +1839,338 @@ func Discard(wt *store.WorktreeRecord) error {
 	return nil
 }
 
-func removeWorktreeAndBranch(wt *store.WorktreeRecord) error {
-	if _, err := os.Stat(wt.RepoRoot); err == nil {
-		if wt.WtPath != "" {
-			_ = runGit(wt.RepoRoot, "worktree", "remove", "--force", wt.WtPath)
+func checkCleanLocked(wt *store.WorktreeRecord) (wtExists bool, branchExists bool, branchSHA string, err error) {
+	if wt == nil {
+		return false, false, "", errors.New("worktree 记录为空")
+	}
+	if _, err := os.Stat(wt.RepoRoot); err != nil {
+		return false, false, "", fmt.Errorf("主仓库目录不可用: %w", err)
+	}
+
+	ctx := context.Background()
+	wtExists, err = verifyWorktreeRegistered(ctx, wt)
+	if err != nil {
+		return false, false, "", err
+	}
+	if wtExists {
+		st := runGit(wt.WtPath, "status", "--porcelain", "-uall")
+		if st.code != 0 {
+			return false, false, "", fmt.Errorf("检查 worktree 状态失败: %s", firstNonEmpty(st.stderr, st.stdout))
+		}
+		if strings.TrimSpace(st.stdout) != "" {
+			return false, false, "", ErrWorktreeNotClean
+		}
+		headRes := runGit(wt.WtPath, "rev-parse", "--verify", "HEAD")
+		if headRes.code != 0 {
+			return false, false, "", fmt.Errorf("检查 worktree HEAD 失败: %s", firstNonEmpty(headRes.stderr, headRes.stdout))
+		}
+		headSHA := strings.TrimSpace(headRes.stdout)
+		aheadHeadRes := runGit(wt.RepoRoot, "rev-list", "--count", "HEAD.."+headSHA)
+		if aheadHeadRes.code != 0 {
+			return false, false, "", fmt.Errorf("检查 worktree HEAD 超前提交失败: %s", firstNonEmpty(aheadHeadRes.stderr, aheadHeadRes.stdout))
+		}
+		aheadHeadCount, convErr := strconv.Atoi(strings.TrimSpace(aheadHeadRes.stdout))
+		if convErr != nil {
+			return false, false, "", fmt.Errorf("解析 worktree HEAD 提交数量失败: %w", convErr)
+		}
+		if aheadHeadCount > 0 {
+			return false, false, "", ErrWorktreeNotClean
+		}
+	}
+
+	brExists, brErr := branchRefExists(ctx, wt.RepoRoot, wt.Branch)
+	if brErr != nil {
+		return false, false, "", brErr
+	}
+	if brExists {
+		branchExists = true
+		brRef := "refs/heads/" + strings.TrimSpace(wt.Branch)
+		shaRes := runGit(wt.RepoRoot, "rev-parse", "--verify", brRef)
+		if shaRes.code != 0 {
+			return false, false, "", fmt.Errorf("解析分支提交失败: %s", firstNonEmpty(shaRes.stderr, shaRes.stdout))
+		}
+		branchSHA = strings.TrimSpace(shaRes.stdout)
+		aheadRes := runGit(wt.RepoRoot, "rev-list", "--count", "HEAD.."+branchSHA)
+		if aheadRes.code != 0 {
+			return false, false, "", fmt.Errorf("检查分支超前提交失败: %s", firstNonEmpty(aheadRes.stderr, aheadRes.stdout))
+		}
+		aheadCount, convErr := strconv.Atoi(strings.TrimSpace(aheadRes.stdout))
+		if convErr != nil {
+			return false, false, "", fmt.Errorf("解析分支提交数量失败: %w", convErr)
+		}
+		if aheadCount > 0 {
+			return false, false, "", ErrWorktreeNotClean
+		}
+		ancRes := runGit(wt.RepoRoot, "merge-base", "--is-ancestor", branchSHA, "HEAD")
+		if ancRes.code != 0 {
+			return false, false, "", fmt.Errorf("检查分支可安全回收失败 (%s): %s", wt.Branch, firstNonEmpty(ancRes.stderr, ancRes.stdout))
+		}
+	}
+	return wtExists, branchExists, branchSHA, nil
+}
+
+// CheckClean verifies under the repo lock without modifying session/worktree state that
+// wt has no uncommitted files, no ahead commits on actual HEAD (including detached HEAD),
+// and no ahead commits on wt.Branch.
+func CheckClean(wt *store.WorktreeRecord) error {
+	if wt == nil {
+		return errors.New("worktree 记录为空")
+	}
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+	_, _, _, err := checkCleanLocked(wt)
+	return err
+}
+
+// DiscardIfClean verifies under the repo lock that the worktree has neither uncommitted files
+// nor commits ahead of main HEAD (on actual HEAD or recorded branch), then performs a non-forced
+// worktree removal and conditional branch ref deletion without recursive directory deletion.
+func DiscardIfClean(wt *store.WorktreeRecord) error {
+	if wt == nil {
+		return errors.New("worktree 记录为空")
+	}
+
+	unlock := lockRepo(wt.RepoRoot)
+	defer unlock()
+
+	wtExists, branchExists, branchSHA, err := checkCleanLocked(wt)
+	if err != nil {
+		return err
+	}
+
+	if rmErr := removeWorktreeSafelyNonForced(context.Background(), wt, wtExists, branchExists, branchSHA); rmErr != nil {
+		return rmErr
+	}
+
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	wt.Status = "discarded"
+	wt.PID = 0
+	wt.CleanedAt = now
+	return nil
+}
+
+// removeWorktreeSafelyNonForced performs strictly non-forced Git worktree removal (never --force
+// and never os.RemoveAll) followed by conditional branch deletion. Git itself rejects removal if
+// any file was created or modified between pre-checks and actual deletion.
+func removeWorktreeSafelyNonForced(ctx context.Context, wt *store.WorktreeRecord, wtExists, branchExists bool, expectedBranchSHA string) error {
+	if wtExists && strings.TrimSpace(wt.WtPath) != "" {
+		rmRes := runGitCtx(ctx, wt.RepoRoot, "worktree", "remove", wt.WtPath)
+		if rmRes.code != 0 {
+			return fmt.Errorf("非强制移除 worktree 失败: %s", firstNonEmpty(rmRes.stderr, rmRes.stdout))
+		}
+		if _, err := os.Stat(wt.WtPath); err == nil {
+			return fmt.Errorf("移除 worktree 后目录仍存在: %s", wt.WtPath)
+		}
+	}
+	_ = runGitCtx(ctx, wt.RepoRoot, "worktree", "prune")
+	if branchExists {
+		branch := strings.TrimSpace(wt.Branch)
+		if branch != "" {
+			brRef := "refs/heads/" + branch
+			if expectedSHA := strings.TrimSpace(expectedBranchSHA); expectedSHA != "" {
+				delRes := runGitCtx(ctx, wt.RepoRoot, "update-ref", "-d", brRef, expectedSHA)
+				if delRes.code != 0 {
+					return fmt.Errorf("分支 %s 已偏离预期提交 %s，拒绝删除引用: %s", brRef, expectedSHA, firstNonEmpty(delRes.stderr, delRes.stdout))
+				}
+			} else {
+				brRes := runGitCtx(ctx, wt.RepoRoot, "branch", "-d", branch)
+				if brRes.code != 0 {
+					return fmt.Errorf("非强制删除分支 %s 失败: %s", brRef, firstNonEmpty(brRes.stderr, brRes.stdout))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func resolvePathWithExistingParent(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
+func isSameOrSubpath(root, target string) bool {
+	r := resolvePathWithExistingParent(root)
+	t := resolvePathWithExistingParent(target)
+	if runtime.GOOS == "windows" {
+		r = strings.ToLower(r)
+		t = strings.ToLower(t)
+	}
+	rel, err := filepath.Rel(r, t)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func isVerifiedOwnedWorktreeDir(wtPath, repoRoot string) (bool, error) {
+	linfo, err := os.Lstat(wtPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return false, nil
+	}
+	dotGitPath := filepath.Join(wtPath, ".git")
+	dotGitInfo, err := os.Lstat(dotGitPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if dotGitInfo.Mode()&os.ModeSymlink != 0 || !dotGitInfo.Mode().IsRegular() || dotGitInfo.Size() > 4096 {
+		return false, nil
+	}
+	rawBytes, err := os.ReadFile(dotGitPath)
+	if err != nil {
+		return false, err
+	}
+	line := strings.TrimSpace(string(rawBytes))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return false, nil
+	}
+	gitDirRef := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if gitDirRef == "" {
+		return false, nil
+	}
+	gitDirNative := filepath.FromSlash(gitDirRef)
+	if !filepath.IsAbs(gitDirNative) {
+		gitDirNative = filepath.Join(wtPath, gitDirNative)
+	}
+	resolvedGitDir := resolvePathWithExistingParent(gitDirNative)
+	expectedWorktreesRoot := resolvePathWithExistingParent(filepath.Join(repoRoot, ".git", "worktrees"))
+	if !isSameOrSubpath(expectedWorktreesRoot, resolvedGitDir) {
+		return false, nil
+	}
+	if runtime.GOOS == "windows" {
+		if strings.EqualFold(expectedWorktreesRoot, resolvedGitDir) {
+			return false, nil
+		}
+	} else if expectedWorktreesRoot == resolvedGitDir {
+		return false, nil
+	}
+	return true, nil
+}
+
+func removeWorktreeAndConditionalBranch(wt *store.WorktreeRecord, expectedBranchSHA string) error {
+	ctx := context.Background()
+	if strings.TrimSpace(wt.RepoRoot) == "" {
+		return errors.New("主仓库路径为空，拒绝清理 worktree")
+	}
+	if _, err := os.Stat(wt.RepoRoot); err != nil {
+		return fmt.Errorf("主仓库目录不可用，拒绝回退删除: %w", err)
+	}
+	if _, gitMetaErr := os.Stat(filepath.Join(wt.RepoRoot, ".git")); gitMetaErr != nil {
+		return fmt.Errorf("主仓库 Git 元数据不可用，拒绝回退删除: %w", gitMetaErr)
+	}
+
+	if strings.TrimSpace(wt.WtPath) != "" {
+		_, statErr := os.Lstat(wt.WtPath)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("检查 worktree 目录失败: %w", statErr)
+		}
+		dirExists := statErr == nil
+		wtReg, regErr := isWorktreeRegisteredPorcelain(ctx, wt.RepoRoot, wt.WtPath)
+		if regErr != nil {
+			return regErr
+		}
+		if dirExists && wtReg {
+			rmRes := runGit(wt.RepoRoot, "worktree", "remove", "--force", wt.WtPath)
+			if rmRes.code != 0 {
+				return fmt.Errorf("强制移除 Git worktree 失败: %s", firstNonEmpty(rmRes.stderr, rmRes.stdout))
+			}
+			_, afterErr := os.Lstat(wt.WtPath)
+			if afterErr == nil {
+				return fmt.Errorf("Git worktree remove 后目录仍存在，拒绝绕过 Git 强制删除: %s", wt.WtPath)
+			}
+			if !errors.Is(afterErr, os.ErrNotExist) {
+				return fmt.Errorf("校验 worktree 目录移除失败: %w", afterErr)
+			}
+		} else if dirExists {
+			owned, ownErr := isVerifiedOwnedWorktreeDir(wt.WtPath, wt.RepoRoot)
+			if ownErr != nil {
+				return fmt.Errorf("校验未注册 worktree 目录归属失败: %w", ownErr)
+			}
+			if !owned {
+				return fmt.Errorf("目录 %s 已不再属于主仓库受管 worktree，拒绝递归删除", wt.WtPath)
+			}
 			if err := safeRemoveDir(wt.WtPath, wt.RepoRoot); err != nil {
 				return err
 			}
 		}
-		_ = runGit(wt.RepoRoot, "worktree", "prune")
-		if wt.Branch != "" {
-			_ = runGit(wt.RepoRoot, "branch", "-D", wt.Branch)
+		pruneRes := runGit(wt.RepoRoot, "worktree", "prune")
+		if pruneRes.code != 0 {
+			return fmt.Errorf("清理 Git worktree 元数据失败: %s", firstNonEmpty(pruneRes.stderr, pruneRes.stdout))
 		}
-		return nil
+		stillReg, regAfterErr := isWorktreeRegisteredPorcelain(ctx, wt.RepoRoot, wt.WtPath)
+		if regAfterErr != nil {
+			return regAfterErr
+		}
+		if stillReg {
+			return fmt.Errorf("worktree 仍处于 Git 锁定或注册状态，无法移除: %s", wt.WtPath)
+		}
+	} else {
+		pruneRes := runGit(wt.RepoRoot, "worktree", "prune")
+		if pruneRes.code != 0 {
+			return fmt.Errorf("清理 Git worktree 元数据失败: %s", firstNonEmpty(pruneRes.stderr, pruneRes.stdout))
+		}
 	}
-	if wt.WtPath != "" {
-		return safeRemoveDir(wt.WtPath, wt.RepoRoot)
+
+	branch := strings.TrimSpace(wt.Branch)
+	if branch != "" {
+		brExists, brErr := branchRefExists(ctx, wt.RepoRoot, branch)
+		if brErr != nil {
+			return brErr
+		}
+		if brExists {
+			if expectedSHA := strings.TrimSpace(expectedBranchSHA); expectedSHA != "" {
+				delRes := runGit(wt.RepoRoot, "update-ref", "-d", "refs/heads/"+branch, expectedSHA)
+				if delRes.code != 0 {
+					return fmt.Errorf("分支 refs/heads/%s 已偏离预期提交 %s，拒绝删除未合入引用: %s", branch, expectedSHA, firstNonEmpty(delRes.stderr, delRes.stdout))
+				}
+			} else {
+				brRes := runGit(wt.RepoRoot, "branch", "-D", branch)
+				if brRes.code != 0 {
+					return fmt.Errorf("强制删除分支 %s 失败: %s", branch, firstNonEmpty(brRes.stderr, brRes.stdout))
+				}
+			}
+			brStillExists, afterErr := branchRefExists(ctx, wt.RepoRoot, branch)
+			if afterErr != nil {
+				return afterErr
+			}
+			if brStillExists {
+				return fmt.Errorf("分支 refs/heads/%s 删除后依然存在", branch)
+			}
+		}
 	}
 	return nil
+}
+
+func removeWorktreeAndBranch(wt *store.WorktreeRecord) error {
+	return removeWorktreeAndConditionalBranch(wt, "")
 }
 
 func safeRemoveDir(targetPath, repoRoot string) error {
@@ -1181,48 +2230,6 @@ func ensureGitExclude(repoRoot, pattern string) error {
 		next = string(existing) + pattern + "\n"
 	}
 	return os.WriteFile(excludePath, []byte(next), 0o644)
-}
-
-func isBranchCheckedOutElsewhere(repoRoot, branch, ignorePath string) bool {
-	res := runGit(repoRoot, "worktree", "list", "--porcelain")
-	if res.code != 0 {
-		return false
-	}
-	targetRef := "refs/heads/" + branch
-	ignoreClean := ""
-	if ignorePath != "" {
-		if abs, err := filepath.Abs(ignorePath); err == nil {
-			ignoreClean = strings.ToLower(filepath.Clean(abs))
-		}
-	}
-
-	var curPath string
-	for _, rawLine := range splitLines(res.stdout) {
-		line := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(line, "worktree ") {
-			curPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
-		} else if strings.HasPrefix(line, "branch ") {
-			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
-			if ref == targetRef && curPath != "" {
-				curClean := strings.ToLower(filepath.Clean(curPath))
-				if abs, err := filepath.Abs(curPath); err == nil {
-					curClean = strings.ToLower(filepath.Clean(abs))
-				}
-				if curClean != ignoreClean {
-					if _, err := os.Stat(curPath); err == nil {
-						return true
-					}
-				}
-			}
-		} else if line == "" {
-			curPath = ""
-		}
-	}
-	return false
-}
-
-func listConflictedFiles(repoRoot string) []string {
-	return listConflictedFilesCtx(context.Background(), repoRoot)
 }
 
 func listConflictedFilesCtx(ctx context.Context, repoRoot string) []string {

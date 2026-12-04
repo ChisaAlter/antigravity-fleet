@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 
 	"agy-captain-desktop/internal/acp"
 	"agy-captain-desktop/internal/store"
+	"agy-captain-desktop/internal/worktree"
 )
 
 type mockPromptCall struct {
@@ -110,11 +112,18 @@ func (m *mockACPClient) NewSessionWithOptions(ctx context.Context, opts acp.Sess
 				{Value: "plan", Name: "Plan"},
 			}},
 			{ID: "model", Name: "Model", CurrentValue: "gemini-4-neon", Options: []acp.ConfigSelectOption{
+				{Value: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)"},
+				{Value: "gemini-pro-orchestrator-argon", Name: "Orchestrator (Argon)"},
+				{Value: "gemini-pro-orchestrator", Name: "Orchestrator (Carbon)"},
 				{Value: "gemini-4-neon", Name: "Gemini 4 Neon"},
+				{Value: "gemini-4-hydrogen", Name: "Gemini 4 Hydrogen"},
+				{Value: "gemini-4-carbon", Name: "Gemini 4 Carbon"},
 			}},
 			{ID: "thought_level", Name: "Thought", CurrentValue: "high", Options: []acp.ConfigSelectOption{
 				{Value: "low", Name: "Low"},
+				{Value: "medium", Name: "Medium"},
 				{Value: "high", Name: "High"},
+				{Value: "xhigh", Name: "Extra"},
 			}},
 		}
 	}
@@ -1038,6 +1047,7 @@ func TestPermissionDiffPreviewMultimodalAndCleanShutdown(t *testing.T) {
 	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{
 		Alias:                "审批测试船长",
 		DefaultWorkspacePath: wsDir,
+		AcpMode:              "default",
 	})
 	if err != nil {
 		t.Fatalf("CreateCaptain: %v", err)
@@ -2167,4 +2177,466 @@ func TestSettingsUpdateComplianceFlagsAndInvalidateOfficialSessions(t *testing.T
 	if !clientsAfter[2].opts.Sandbox || !clientsAfter[2].opts.DisableTelemetry {
 		t.Fatalf("expected runtime.probe client to receive Sandbox=true & DisableTelemetry=true, got %+v", clientsAfter[2].opts)
 	}
+}
+
+func TestListWorkspaceFilesBFSAndUnboundRPC(t *testing.T) {
+	ws := t.TempDir()
+	deepDir := filepath.Join(ws, "a", "b", "c", "d", "e")
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "src"), 0o755); err != nil {
+		t.Fatalf("MkdirAll src: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "node_modules", "pkg"), 0o755); err != nil {
+		t.Fatalf("MkdirAll node_modules: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(deepDir, "deep.txt"), []byte("deep"), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "README.md"), []byte("root"), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "src", "main.go"), []byte("package main"), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "node_modules", "pkg", "ignored.js"), []byte("x"), 0o644)
+
+	root, files, truncated, rpcErr := listWorkspaceFiles(ws, "", 50)
+	if rpcErr != nil {
+		t.Fatalf("listWorkspaceFiles: %+v", rpcErr)
+	}
+	if truncated {
+		t.Fatalf("expected truncated=false on small workspace")
+	}
+	if root == "" || len(files) < 2 {
+		t.Fatalf("expected shallow files, got root=%q files=%+v", root, files)
+	}
+	if files[0].Path != "README.md" {
+		t.Fatalf("expected root file README.md before nested entries, got first=%+v", files[0])
+	}
+	for _, f := range files {
+		if strings.Contains(f.Path, "node_modules") {
+			t.Fatalf("expected node_modules excluded, got %+v", f)
+		}
+	}
+
+	// Verify depth >= 9 file is still discoverable via non-empty query.
+	nineDir := filepath.Join(ws, "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9")
+	if err := os.MkdirAll(nineDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll nineDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nineDir, "ninth-target.go"), []byte("package deep"), 0o644); err != nil {
+		t.Fatalf("WriteFile ninth-target.go: %v", err)
+	}
+	_, qFiles, _, qErr := listWorkspaceFiles(ws, "ninth-target.go", 20)
+	if qErr != nil {
+		t.Fatalf("listWorkspaceFiles deep query: %+v", qErr)
+	}
+	if len(qFiles) == 0 || !strings.Contains(qFiles[0].Path, "ninth-target.go") {
+		t.Fatalf("expected 9th-depth file in query results, got %+v", qFiles)
+	}
+
+	_, limited, limTruncated, limErr := listWorkspaceFiles(ws, "", 1)
+	if limErr != nil || len(limited) != 1 || !limTruncated {
+		t.Fatalf("expected truncated=true when limit=1 cuts results, got len=%d truncated=%v err=%+v", len(limited), limTruncated, limErr)
+	}
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	unboundCap, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "未绑定船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	srv, err := New(Options{Store: st})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	raw, _ := json.Marshal(map[string]any{"jamId": unboundCap.ID})
+	res, listErr := srv.rpcWorkspaceListFiles(context.Background(), raw)
+	if listErr != nil {
+		t.Fatalf("rpcWorkspaceListFiles unbound returned error: %+v", listErr)
+	}
+	resMap := res.(map[string]any)
+	if resMap["root"] != "" {
+		t.Fatalf("expected empty root for unbound captain, got %+v", resMap)
+	}
+	entries := resMap["files"].([]WorkspaceFileEntry)
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 files for unbound captain, got %+v", entries)
+	}
+}
+
+func TestWorktreeDiscardOnlyIfCleanPreservesSessionWhenDirty(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir, map[string]string{"README.md": "hello\n"})
+
+	capJam, _, _ := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "工作树保护船长",
+		DefaultWorkspacePath: repoDir,
+	})
+	wtRoot := filepath.Join(t.TempDir(), "worktrees")
+	crewJam, _, err := st.CreateCrew(store.CreateCrewParams{
+		CaptainID:     capJam.ID,
+		Title:         "脏目录船员",
+		WorkspacePath: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCrew: %v", err)
+	}
+	wt, err := worktree.Create(repoDir, crewJam.ID, wtRoot)
+	if err != nil {
+		t.Fatalf("worktree.Create: %v", err)
+	}
+	if err := st.SaveWorktree(*wt); err != nil {
+		t.Fatalf("SaveWorktree: %v", err)
+	}
+	crewJam, _ = st.UpdateJam(crewJam.ID, func(j *store.Jam) {
+		j.WorktreeID = wt.ID
+		j.WorkspacePath = wt.WtPath
+	})
+
+	turnEntered := make(chan struct{})
+	releaseTurn := make(chan struct{})
+	var canceled atomic.Bool
+	factory := &mockClientFactory{
+		setup: func(_ int, c *mockACPClient) {
+			c.onPrompt = func(ctx context.Context, _ *mockACPClient, _ string, _ []acp.ContentBlock) (*acp.PromptResult, error) {
+				select {
+				case <-turnEntered:
+				default:
+					close(turnEntered)
+				}
+				select {
+				case <-releaseTurn:
+					return &acp.PromptResult{StopReason: "end_turn"}, nil
+				case <-ctx.Done():
+					canceled.Store(true)
+					return nil, ctx.Err()
+				}
+			}
+		},
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: factory})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		close(releaseTurn)
+		_ = srv.Shutdown()
+	}()
+
+	if err := srv.acpMgr.EnqueuePrompt(crewJam.ID, PromptRequest{Text: "working on wt", Delivery: "queue"}); err != nil {
+		t.Fatalf("EnqueuePrompt: %v", err)
+	}
+	<-turnEntered
+
+	dirtyFile := filepath.Join(wt.WtPath, "uncommitted.txt")
+	if err := os.WriteFile(dirtyFile, []byte("keep me"), 0o644); err != nil {
+		t.Fatalf("WriteFile dirtyFile: %v", err)
+	}
+
+	params, _ := json.Marshal(map[string]any{
+		"worktreeId":  wt.ID,
+		"archiveCrew": true,
+		"onlyIfClean": true,
+	})
+	_, rpcErr := srv.rpcWorktreeDiscard(params)
+	if rpcErr == nil || rpcErr.Code != "WORKTREE_DIRTY" {
+		t.Fatalf("expected WORKTREE_DIRTY error on dirty worktree, got %+v", rpcErr)
+	}
+	if canceled.Load() {
+		t.Fatalf("expected active crew session NOT to be stopped or canceled when onlyIfClean check fails")
+	}
+	if _, err := os.Stat(dirtyFile); err != nil {
+		t.Fatalf("expected dirtyFile preserved after WORKTREE_DIRTY, err=%v", err)
+	}
+}
+
+func TestGitProbeCacheInvalidateKeyIsolation(t *testing.T) {
+	c := newGitProbeCache()
+	repoA := filepath.Join(t.TempDir(), "repo-a")
+	repoASub := filepath.Join(repoA, "nested", "pkg")
+	repoB := filepath.Join(t.TempDir(), "repo-b")
+	future := time.Now().Add(time.Minute)
+
+	keyA := normalizeGitCacheKey(repoA)
+	keyASub := normalizeGitCacheKey(repoASub)
+	keyB := normalizeGitCacheKey(repoB)
+
+	c.mu.Lock()
+	c.repoEntries[keyA] = cachedRepoInfoEntry{info: &worktree.RepoInfo{IsGit: true, RepoRoot: repoA}, expiresAt: future}
+	c.repoEntries[keyASub] = cachedRepoInfoEntry{info: &worktree.RepoInfo{IsGit: true, RepoRoot: repoA}, expiresAt: future}
+	c.repoEntries[keyB] = cachedRepoInfoEntry{info: &worktree.RepoInfo{IsGit: true, RepoRoot: repoB}, expiresAt: future}
+	c.dirtyEntries[keyA] = cachedDirtyEntry{dirty: &worktree.DirtyStatus{Total: 1}, expiresAt: future}
+	c.dirtyEntries[keyASub] = cachedDirtyEntry{dirty: &worktree.DirtyStatus{Total: 1}, expiresAt: future}
+	c.dirtyEntries[keyB] = cachedDirtyEntry{dirty: &worktree.DirtyStatus{Total: 0}, expiresAt: future}
+	c.mu.Unlock()
+
+	c.invalidateKey(repoA)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.repoEntries[keyA]; ok {
+		t.Fatalf("expected repoA repoEntry cleared")
+	}
+	if _, ok := c.repoEntries[keyASub]; ok {
+		t.Fatalf("expected repoA subdir repoEntry cleared via RepoRoot match")
+	}
+	if _, ok := c.dirtyEntries[keyA]; ok || c.dirtyEntries[keyASub].dirty != nil {
+		t.Fatalf("expected repoA & subdir dirtyEntries cleared")
+	}
+	if _, ok := c.repoEntries[keyB]; !ok {
+		t.Fatalf("expected repoB repoEntry preserved")
+	}
+	if _, ok := c.dirtyEntries[keyB]; !ok {
+		t.Fatalf("expected repoB dirtyEntry preserved")
+	}
+}
+
+func TestCollectAllowedPreviewRootsCacheAndStateInvalidation(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	dirA := filepath.Join(t.TempDir(), "ws-a")
+	dirB := filepath.Join(t.TempDir(), "ws-b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatalf("MkdirAll dirA: %v", err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatalf("MkdirAll dirB: %v", err)
+	}
+
+	if _, _, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "预览船长A",
+		DefaultWorkspacePath: dirA,
+	}); err != nil {
+		t.Fatalf("CreateCaptain A: %v", err)
+	}
+
+	roots1, _ := collectAllowedPreviewRoots(st)
+	if !slices.Contains(roots1, filepath.Clean(dirA)) {
+		t.Fatalf("expected dirA %q in roots %v", dirA, roots1)
+	}
+
+	// Mutating store state must invalidate cache even within the 5s TTL.
+	if _, _, err := st.CreateCaptain(store.CreateCaptainParams{
+		Alias:                "预览船长B",
+		DefaultWorkspacePath: dirB,
+	}); err != nil {
+		t.Fatalf("CreateCaptain B: %v", err)
+	}
+
+	roots2, _ := collectAllowedPreviewRoots(st)
+	if !slices.Contains(roots2, filepath.Clean(dirA)) || !slices.Contains(roots2, filepath.Clean(dirB)) {
+		t.Fatalf("expected both dirA and dirB in refreshed roots, got %v", roots2)
+	}
+}
+
+func TestBroadcastStatePatchScopedPayloadAndRemoteRedaction(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cap1, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "广播船长1"})
+	if err != nil {
+		t.Fatalf("CreateCaptain cap1: %v", err)
+	}
+	cap2, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "广播船长2"})
+	if err != nil {
+		t.Fatalf("CreateCaptain cap2: %v", err)
+	}
+
+	srv, err := New(Options{Store: st, ClientFactory: &mockClientFactory{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	newClient := func(id, scope string, kind SessionKind) *wsClient {
+		return &wsClient{
+			srv:           srv,
+			connectionID:  id,
+			session:       SessionContext{Kind: kind},
+			sendCh:        make(chan []byte, 8),
+			doneCh:        make(chan struct{}),
+			authenticated: true,
+			subscribed:    true,
+			captainScope:  scope,
+		}
+	}
+
+	cLocalScoped := newClient("local_cap1", cap1.ID, SessionLocal)
+	cRemoteScoped1 := newClient("remote_cap1_a", cap1.ID, SessionRemote)
+	cRemoteScoped2 := newClient("remote_cap1_b", cap1.ID, SessionRemote)
+	cLocalUnscoped := newClient("local_all", "", SessionLocal)
+	cRemoteUnscoped := newClient("remote_all", "", SessionRemote)
+
+	srv.mu.Lock()
+	for _, c := range []*wsClient{cLocalScoped, cRemoteScoped1, cRemoteScoped2, cLocalUnscoped, cRemoteUnscoped} {
+		srv.clients[c] = struct{}{}
+	}
+	srv.mu.Unlock()
+
+	srv.BroadcastStatePatch(store.StatePatch{
+		Jams: []store.Jam{cap1},
+		Settings: &store.AppSettings{
+			CustomModels: []store.CustomModelConfig{{ID: "m1", APIKey: "secret-key-xyz"}},
+		},
+	})
+
+	readMsg := func(c *wsClient) string {
+		t.Helper()
+		select {
+		case msg := <-c.sendCh:
+			return string(msg)
+		default:
+			t.Fatalf("expected message for client %s", c.connectionID)
+			return ""
+		}
+	}
+
+	if msg := readMsg(cLocalScoped); !strings.Contains(msg, "secret-key-xyz") {
+		t.Fatalf("local scoped client should preserve settings key: %s", msg)
+	}
+	if msg := readMsg(cLocalUnscoped); !strings.Contains(msg, "secret-key-xyz") {
+		t.Fatalf("local unscoped client should preserve settings key: %s", msg)
+	}
+	for _, rc := range []*wsClient{cRemoteScoped1, cRemoteScoped2, cRemoteUnscoped} {
+		if msg := readMsg(rc); strings.Contains(msg, "secret-key-xyz") {
+			t.Fatalf("remote client %s leaked secret key: %s", rc.connectionID, msg)
+		}
+	}
+
+	// Broadcast targeting cap2 only must NOT be sent to cap1-scoped clients.
+	srv.BroadcastStatePatch(store.StatePatch{Jams: []store.Jam{cap2}})
+	for _, scoped := range []*wsClient{cLocalScoped, cRemoteScoped1, cRemoteScoped2} {
+		select {
+		case unexpected := <-scoped.sendCh:
+			t.Fatalf("cap1 client %s received unrelated cap2 patch: %s", scoped.connectionID, string(unexpected))
+		default:
+		}
+	}
+	_ = readMsg(cLocalUnscoped)
+	_ = readMsg(cRemoteUnscoped)
+}
+
+func TestStartUnblocksWithoutCustomFactoryAndHealthzResponds(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	// Put an explicit non-existent path to prevent long PATH lookups while still exercising !hasCustomFactory.
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.AntigravityBinPath = filepath.Join(t.TempDir(), "missing-antigravity-bin.exe")
+	})
+	capJam, _, err := st.CreateCaptain(store.CreateCaptainParams{Alias: "启动探针船长"})
+	if err != nil {
+		t.Fatalf("CreateCaptain: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := st.AppendEvent(capJam.ID, "message", map[string]any{"role": "assistant", "text": fmt.Sprintf("msg-%d", i)}); err != nil {
+			t.Fatalf("AppendEvent: %v", err)
+		}
+	}
+
+	srv, err := New(Options{Store: st})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	startAt := time.Now()
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if elapsed := time.Since(startAt); elapsed > 2*time.Second {
+		_ = srv.Shutdown()
+		t.Fatalf("Start blocked too long (%v); expected immediate HTTP readiness", elapsed)
+	}
+	resp, err := http.Get(fmt.Sprintf("http://%s:%d/healthz", srv.Host(), srv.Port()))
+	if err != nil {
+		_ = srv.Shutdown()
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = srv.Shutdown()
+		t.Fatalf("/healthz status=%d, want 200", resp.StatusCode)
+	}
+
+	// Verify startup background probing never blocks remote.status or initial chat.events RPCs.
+	conn := subscribeWS(t, srv)
+
+	remoteRes, _ := callRPC(t, conn, "startup_remote_status", "remote.status", nil)
+	if remoteRes.Error != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "bye")
+		_ = srv.Shutdown()
+		t.Fatalf("remote.status during startup probe failed: %+v", remoteRes.Error)
+	}
+	eventsRes, _ := callRPC(t, conn, "startup_chat_events", "chat.events", map[string]any{
+		"jamId": capJam.ID,
+		"limit": 50,
+	})
+	_ = conn.Close(websocket.StatusNormalClosure, "bye")
+	if eventsRes.Error != nil {
+		_ = srv.Shutdown()
+		t.Fatalf("chat.events during startup probe failed: %+v", eventsRes.Error)
+	}
+	rawEvents, _ := json.Marshal(eventsRes.Result)
+	var evOut struct {
+		Events []store.EventRecord `json:"events"`
+	}
+	if err := json.Unmarshal(rawEvents, &evOut); err != nil || len(evOut.Events) != 3 {
+		_ = srv.Shutdown()
+		t.Fatalf("expected 3 initial events, got %d (err=%v, raw=%s)", len(evOut.Events), err, string(rawEvents))
+	}
+
+	if srv.startupYieldDelay != startupProbeYieldDelay {
+		_ = srv.Shutdown()
+		t.Fatalf("default startupYieldDelay=%v, want %v", srv.startupYieldDelay, startupProbeYieldDelay)
+	}
+	shutAt := time.Now()
+	if err := srv.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if shutElapsed := time.Since(shutAt); shutElapsed > 250*time.Millisecond {
+		t.Fatalf("Shutdown waited too long (%v); expected immediate bgProbeCancel of startup yield window", shutElapsed)
+	}
+}
+
+func TestDeferredStartupProbeFiresAfterYieldWindow(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, _ = st.UpdateSettings(func(s *store.AppSettings) {
+		s.AntigravityBinPath = filepath.Join(t.TempDir(), "missing-antigravity-bin.exe")
+	})
+
+	srv, err := New(Options{Store: st})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.startupYieldDelay = 25 * time.Millisecond
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Shutdown() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rt := st.GetRuntimeStatus()
+		if rt.Error != "" || rt.AcpReady || rt.Transport != "" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected deferred ProbeRuntime to populate runtime status after yield delay, still empty: %+v", st.GetRuntimeStatus())
 }

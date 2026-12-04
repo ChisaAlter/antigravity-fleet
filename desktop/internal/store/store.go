@@ -2,15 +2,18 @@ package store
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,13 +34,25 @@ var (
 	ErrAskNotLive = errors.New("pending ask is not live")
 	// ErrInvalidTaskField indicates an invalid task status or priority value.
 	ErrInvalidTaskField = errors.New("invalid task field")
+	// ErrStaleConfigVersion indicates an expected jam ConfigVersion was superseded.
+	ErrStaleConfigVersion = errors.New("stale config version")
 )
+
+// JamVersionCheck asserts expected ConfigVersion and/or WorkspaceVersion on a specific Jam inside an atomic store operation.
+type JamVersionCheck struct {
+	JamID                    string
+	ExpectedConfigVersion    uint64
+	CheckConfigVersion       bool
+	ExpectedWorkspaceVersion uint64
+	CheckWorkspaceVersion    bool
+}
 
 // persistedState is the lightweight v3 index stored atomically in state.json.
 // Per-session timeline events live in append-only sessions/<jamId>.jsonl files.
 type persistedState struct {
-	SchemaVersion    int                      `json:"schemaVersion"`
-	LatestSeq        int64                    `json:"latestSeq"`
+	SchemaVersion      int                      `json:"schemaVersion"`
+	CrewDirsNormalized bool                     `json:"crewDirsNormalized,omitempty"`
+	LatestSeq          int64                    `json:"latestSeq"`
 	CaptainSeq       int64                    `json:"captainSeq"`
 	CrewSeq          int64                    `json:"crewSeq"`
 	NextSessionSeq   int                      `json:"nextSessionSeq"`
@@ -159,6 +174,8 @@ type Store struct {
 	dataDir            string
 	statePath          string
 	state              persistedState
+	stateDirty         bool
+	sessionsDirReady   bool
 	interruptedNotices []InterruptedNotice
 	lastSaveErr        error
 	saveErrorHook      func(op string, err error)
@@ -168,6 +185,13 @@ type Store struct {
 
 	driveMu    sync.Mutex
 	driveLocks map[string]*sync.Mutex
+
+	eventCacheMu   sync.Mutex
+	eventCacheList *list.List
+	eventCacheMap  map[string]*list.Element
+
+	sessionLocksMu sync.Mutex
+	sessionLocks   map[string]*sync.Mutex
 }
 
 // ResolveDataDir resolves the desktop data directory in priority order:
@@ -238,16 +262,9 @@ func DefaultAntigravityModels() []AntigravityModelInfo {
 		{ID: "gemini-4-hydrogen-high", DisplayName: "Gemini 4 Hydrogen (High)", Group: "Gemini 4", Reasoning: "high"},
 		{ID: "gemini-4-hydrogen-medium", DisplayName: "Gemini 4 Hydrogen (Medium)", Group: "Gemini 4", Reasoning: "medium"},
 		{ID: "gemini-4-hydrogen-low", DisplayName: "Gemini 4 Hydrogen (Low)", Group: "Gemini 4", Reasoning: "low"},
-		{ID: "gemini-4-argon-high", DisplayName: "Gemini 4 Argon (High)", Group: "Gemini 4", Reasoning: "high"},
-		{ID: "gemini-4-argon-medium", DisplayName: "Gemini 4 Argon (Medium)", Group: "Gemini 4", Reasoning: "medium"},
-		{ID: "gemini-4-argon-low", DisplayName: "Gemini 4 Argon (Low)", Group: "Gemini 4", Reasoning: "low"},
 		{ID: "gemini-4-carbon-high", DisplayName: "Gemini 4 Carbon (High)", Group: "Gemini 4", Reasoning: "high"},
 		{ID: "gemini-4-carbon-medium", DisplayName: "Gemini 4 Carbon (Medium)", Group: "Gemini 4", Reasoning: "medium"},
 		{ID: "gemini-4-carbon-low", DisplayName: "Gemini 4 Carbon (Low)", Group: "Gemini 4", Reasoning: "low"},
-		// Gemini 3.8
-		{ID: "gemini-3.8-flash-high", DisplayName: "Gemini 3.8 Flash (High)", Group: "Gemini 3.8", Reasoning: "high"},
-		{ID: "gemini-3.8-flash-medium", DisplayName: "Gemini 3.8 Flash (Medium)", Group: "Gemini 3.8", Reasoning: "medium"},
-		{ID: "gemini-3.8-flash-low", DisplayName: "Gemini 3.8 Flash (Low)", Group: "Gemini 3.8", Reasoning: "low"},
 	}
 }
 
@@ -270,14 +287,15 @@ func defaultAppSettings() AppSettings {
 
 func freshV3State() persistedState {
 	return persistedState{
-		SchemaVersion:    SchemaVersion,
-		Captains:         []CaptainMeta{},
-		Jams:             []Jam{},
-		Tasks:            []CaptainTask{},
-		Asks:             []PendingAsk{},
-		Worktrees:        []WorktreeRecord{},
-		Settings:         defaultAppSettings(),
-		DiscoveredModels: []AntigravityModelInfo{},
+		SchemaVersion:      SchemaVersion,
+		CrewDirsNormalized: true,
+		Captains:           []CaptainMeta{},
+		Jams:               []Jam{},
+		Tasks:              []CaptainTask{},
+		Asks:               []PendingAsk{},
+		Worktrees:          []WorktreeRecord{},
+		Settings:           defaultAppSettings(),
+		DiscoveredModels:   []AntigravityModelInfo{},
 	}
 }
 
@@ -297,6 +315,9 @@ func New(dataDir string) (*Store, error) {
 		interruptedNotices: []InterruptedNotice{},
 		gitCache:           make(map[string]gitProbeEntry),
 		driveLocks:         make(map[string]*sync.Mutex),
+		eventCacheList:     list.New(),
+		eventCacheMap:      make(map[string]*list.Element),
+		sessionLocks:       make(map[string]*sync.Mutex),
 	}
 
 	s.sweepTempFilesLocked()
@@ -397,10 +418,38 @@ func (s *Store) loadAndHealLocked() error {
 	return nil
 }
 
+func normalizeDirCompareKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
 func (s *Store) healOnStartupLocked(st *persistedState) bool {
 	now := nowISO()
 	changed := false
 	notices := make([]InterruptedNotice, 0)
+
+	for i := range st.Jams {
+		if st.Jams[i].Role == RoleCrew && !st.Jams[i].ExplicitAdditionalDirs && len(st.Jams[i].AdditionalDirs) > 0 {
+			st.Jams[i].AdditionalDirs = nil
+			st.Jams[i].WorkspaceVersion++
+			st.Jams[i].AcpSessionID = ""
+			changed = true
+		}
+	}
+	if !st.CrewDirsNormalized {
+		st.CrewDirsNormalized = true
+		changed = true
+	}
 
 	for i := range st.Asks {
 		if st.Asks[i].Status == AskStatusLive {
@@ -441,6 +490,11 @@ func (s *Store) healOnStartupLocked(st *persistedState) bool {
 			changed = true
 		}
 	}
+	cleanedProjects := normalizeKnownProjects(st.Settings.KnownProjects)
+	if len(cleanedProjects) != len(st.Settings.KnownProjects) {
+		st.Settings.KnownProjects = cleanedProjects
+		changed = true
+	}
 	s.interruptedNotices = notices
 	return changed
 }
@@ -469,14 +523,33 @@ func (s *Store) normalizeStateLocked(st *persistedState) {
 	if st.Captains == nil {
 		st.Captains = []CaptainMeta{}
 	}
+	driveByCapID := make(map[string]string, len(st.Captains))
 	for i := range st.Captains {
 		normalizeCaptain(&st.Captains[i])
+		drive := strings.TrimSpace(st.Captains[i].DriveDir)
+		if drive != "" {
+			driveByCapID[st.Captains[i].JamID] = filepath.Clean(drive)
+			if strings.TrimSpace(st.Captains[i].DefaultWorkspacePath) != "" &&
+				strings.EqualFold(filepath.Clean(st.Captains[i].DefaultWorkspacePath), driveByCapID[st.Captains[i].JamID]) {
+				st.Captains[i].DefaultWorkspacePath = ""
+			}
+		}
 	}
 	if st.Jams == nil {
 		st.Jams = []Jam{}
 	}
 	for i := range st.Jams {
 		normalizeJam(&st.Jams[i])
+		if st.Jams[i].Role == RoleCaptain && strings.TrimSpace(st.Jams[i].WorkspacePath) != "" {
+			capID := st.Jams[i].CaptainID
+			if capID == "" {
+				capID = st.Jams[i].ID
+			}
+			if drive, ok := driveByCapID[capID]; ok &&
+				strings.EqualFold(filepath.Clean(st.Jams[i].WorkspacePath), drive) {
+				st.Jams[i].WorkspacePath = ""
+			}
+		}
 	}
 	if st.Tasks == nil {
 		st.Tasks = []CaptainTask{}
@@ -633,7 +706,7 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	s.state.SchemaVersion = SchemaVersion
-	data, err := json.MarshalIndent(s.state, "", "  ")
+	data, err := json.Marshal(s.state)
 	if err != nil {
 		err = fmt.Errorf("marshal state: %w", err)
 		s.lastSaveErr = err
@@ -645,6 +718,19 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	s.lastSaveErr = nil
+	s.stateDirty = false
+	return nil
+}
+
+// Close flushes any pending volatile state changes to state.json.
+// Close is idempotent and safe to call multiple times.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.stateDirty {
+		return s.saveLocked()
+	}
 	return nil
 }
 
@@ -753,8 +839,6 @@ func (s *Store) SetDiscoveredModels(models []AntigravityModelInfo) {
 func (s *Store) SetDiscoveredModelsE(models []AntigravityModelInfo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev := make([]AntigravityModelInfo, len(s.state.DiscoveredModels))
-	copy(prev, s.state.DiscoveredModels)
 
 	copied := make([]AntigravityModelInfo, 0, len(models))
 	for _, m := range models {
@@ -763,6 +847,10 @@ func (s *Store) SetDiscoveredModelsE(models []AntigravityModelInfo) error {
 		}
 		copied = append(copied, m)
 	}
+	if slices.Equal(s.state.DiscoveredModels, copied) {
+		return nil
+	}
+	prev := s.state.DiscoveredModels
 	s.state.DiscoveredModels = copied
 	if err := s.saveLocked(); err != nil {
 		s.state.DiscoveredModels = prev
@@ -783,29 +871,32 @@ func (s *Store) mergedModelsLocked() []AntigravityModelInfo {
 	if len(s.state.DiscoveredModels) == 0 {
 		return base
 	}
-	idxByID := make(map[string]int, len(base))
-	for i, m := range base {
-		idxByID[m.ID] = i
+	defaultsByID := make(map[string]AntigravityModelInfo, len(base))
+	for _, m := range base {
+		defaultsByID[m.ID] = m
 	}
+	out := make([]AntigravityModelInfo, 0, len(s.state.DiscoveredModels))
+	seen := make(map[string]bool, len(s.state.DiscoveredModels))
 	for _, dm := range s.state.DiscoveredModels {
 		id := strings.TrimSpace(dm.ID)
-		if id == "" {
+		if id == "" || seen[id] {
 			continue
 		}
-		if idx, exists := idxByID[id]; exists {
-			if strings.TrimSpace(dm.DisplayName) != "" {
-				base[idx].DisplayName = dm.DisplayName
+		seen[id] = true
+		dm.ID = id
+		if def, ok := defaultsByID[id]; ok {
+			if strings.TrimSpace(dm.DisplayName) == "" {
+				dm.DisplayName = def.DisplayName
 			}
-			if strings.TrimSpace(dm.Group) != "" {
-				base[idx].Group = dm.Group
+			if strings.TrimSpace(dm.Group) == "" {
+				dm.Group = def.Group
 			}
-			if strings.TrimSpace(dm.Reasoning) != "" {
-				base[idx].Reasoning = dm.Reasoning
+			if strings.TrimSpace(dm.Reasoning) == "" {
+				dm.Reasoning = def.Reasoning
 			}
-			if strings.TrimSpace(dm.Description) != "" {
-				base[idx].Description = dm.Description
+			if strings.TrimSpace(dm.Description) == "" {
+				dm.Description = def.Description
 			}
-			continue
 		}
 		if strings.TrimSpace(dm.DisplayName) == "" {
 			dm.DisplayName = id
@@ -813,10 +904,12 @@ func (s *Store) mergedModelsLocked() []AntigravityModelInfo {
 		if strings.TrimSpace(dm.Group) == "" {
 			dm.Group = "Antigravity"
 		}
-		idxByID[id] = len(base)
-		base = append(base, dm)
+		out = append(out, dm)
 	}
-	return base
+	if len(out) == 0 {
+		return base
+	}
+	return out
 }
 
 // SetRuntimeStatus updates and persists the runtime environment status.
@@ -835,6 +928,9 @@ func (s *Store) SetRuntimeStatusE(status RuntimeEnvironmentStatus) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	status.CloudAcpSupported = false
+	if s.state.RuntimeStatus == status {
+		return nil
+	}
 	prev := s.state.RuntimeStatus
 	s.state.RuntimeStatus = status
 	if err := s.saveLocked(); err != nil {
@@ -857,13 +953,15 @@ func (s *Store) GetRuntimeStatus() RuntimeEnvironmentStatus {
 // If params.Description is non-empty, it is written into the "职责定位" section of AGENTS.md.
 func (s *Store) CreateCaptain(params CreateCaptainParams) (Jam, CaptainMeta, error) {
 	wsPath := strings.TrimSpace(params.DefaultWorkspacePath)
-	if wsPath != "" && IsRestrictedSystemDir(wsPath) {
-		return Jam{}, CaptainMeta{}, fmt.Errorf("workspace path is a restricted system directory: %s", wsPath)
+	if wsPath != "" {
+		if err := ValidateWorkspaceDir(wsPath); err != nil {
+			return Jam{}, CaptainMeta{}, err
+		}
 	}
 	additionalDirs := normalizeStringList(params.AdditionalDirs)
 	for _, d := range additionalDirs {
-		if IsRestrictedSystemDir(d) {
-			return Jam{}, CaptainMeta{}, fmt.Errorf("additional directory is a restricted system directory: %s", d)
+		if err := ValidateWorkspaceDir(d); err != nil {
+			return Jam{}, CaptainMeta{}, fmt.Errorf("additional directory invalid: %w", err)
 		}
 	}
 
@@ -906,10 +1004,6 @@ func (s *Store) CreateCaptain(params CreateCaptainParams) (Jam, CaptainMeta, err
 	driveDir, err := s.EnsureCaptainDriveWithDesc(id, alias, description)
 	if err != nil {
 		return Jam{}, CaptainMeta{}, fmt.Errorf("init captain drive: %w", err)
-	}
-
-	if wsPath == "" {
-		wsPath = driveDir
 	}
 
 	prevCapSeq := s.state.CaptainSeq
@@ -1025,9 +1119,6 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 	}
 
 	additionalDirs := rawAdditional
-	if len(additionalDirs) == 0 && len(capJam.AdditionalDirs) > 0 {
-		additionalDirs = cloneStringSlice(capJam.AdditionalDirs)
-	}
 	for _, d := range additionalDirs {
 		if IsRestrictedSystemDir(d) {
 			return Jam{}, ThreadCard{}, fmt.Errorf("additional directory is a restricted system directory: %s", d)
@@ -1130,6 +1221,7 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 		AcpSessionID:           strings.TrimSpace(params.AcpSessionID),
 		WorkspacePath:          wsPath,
 		AdditionalDirs:         additionalDirs,
+		ExplicitAdditionalDirs: len(additionalDirs) > 0,
 		WorktreeID:             strings.TrimSpace(params.WorktreeID),
 		Model:                  model,
 		AcpThoughtLevel:        thoughtLevel,
@@ -1180,13 +1272,15 @@ func (s *Store) CreateCrew(params CreateCrewParams) (Jam, ThreadCard, error) {
 // thr_ ID prefix) without requiring a parent Captain. WorkspacePath may be left empty and bound later.
 func (s *Store) CreateSession(params CreateSessionParams) (Jam, error) {
 	wsPath := strings.TrimSpace(params.WorkspacePath)
-	if wsPath != "" && IsRestrictedSystemDir(wsPath) {
-		return Jam{}, fmt.Errorf("workspace path is a restricted system directory: %s", wsPath)
+	if wsPath != "" {
+		if err := ValidateWorkspaceDir(wsPath); err != nil {
+			return Jam{}, err
+		}
 	}
 	additionalDirs := normalizeStringList(params.AdditionalDirs)
 	for _, d := range additionalDirs {
-		if IsRestrictedSystemDir(d) {
-			return Jam{}, fmt.Errorf("additional directory is a restricted system directory: %s", d)
+		if err := ValidateWorkspaceDir(d); err != nil {
+			return Jam{}, fmt.Errorf("additional directory invalid: %w", err)
 		}
 	}
 
@@ -1411,9 +1505,6 @@ func (s *Store) PromoteSessionToCaptain(sessionJamID, alias, description, avatar
 	}
 
 	wsPath := strings.TrimSpace(cur.WorkspacePath)
-	if wsPath == "" {
-		wsPath = driveDir
-	}
 
 	prevCapSeq := s.state.CaptainSeq
 	prevJam := cloneJam(s.state.Jams[jamIdx])
@@ -1550,7 +1641,33 @@ func (s *Store) ListCrewByCaptain(captainID string) []Jam {
 	return out
 }
 
+func (s *Store) applyJamMutationLocked(id string, fn func(*Jam) error) (prev Jam, cur Jam, idx int, changed bool, found bool, err error) {
+	for i := range s.state.Jams {
+		if s.state.Jams[i].ID == id {
+			prev = cloneJam(s.state.Jams[i])
+			cur = cloneJam(s.state.Jams[i])
+			prevUpdated := cur.UpdatedAt
+			if fn != nil {
+				if err = fn(&cur); err != nil {
+					return Jam{}, Jam{}, i, false, true, err
+				}
+			}
+			cur.ID = id
+			normalizeJam(&cur)
+			if jamsEqual(prev, cur) {
+				return prev, prev, i, false, true, nil
+			}
+			if cur.UpdatedAt == "" || cur.UpdatedAt == prevUpdated {
+				cur.UpdatedAt = nowISO()
+			}
+			return prev, cur, i, true, true, nil
+		}
+	}
+	return Jam{}, Jam{}, -1, false, false, nil
+}
+
 // UpdateJam atomically applies fn to the Jam with the given id and persists state.json.
+// If fn makes no effective changes, it returns the current Jam without writing state.json.
 // If persistence fails, it rolls back the in-memory change, logs an error, notifies the save error hook, and returns (Jam{}, false).
 func (s *Store) UpdateJam(id string, fn func(*Jam)) (Jam, bool) {
 	var saveErr error
@@ -1559,29 +1676,27 @@ func (s *Store) UpdateJam(id string, fn func(*Jam)) (Jam, bool) {
 	var found bool
 
 	s.mu.Lock()
-	for i := range s.state.Jams {
-		if s.state.Jams[i].ID == id {
-			found = true
-			prev := cloneJam(s.state.Jams[i])
-			cur := cloneJam(s.state.Jams[i])
-			prevUpdated := cur.UpdatedAt
-			if fn != nil {
-				fn(&cur)
-			}
-			cur.ID = id
-			normalizeJam(&cur)
-			if cur.UpdatedAt == "" || cur.UpdatedAt == prevUpdated {
-				cur.UpdatedAt = nowISO()
-			}
-			s.state.Jams[i] = cloneJam(cur)
+	var errFn func(*Jam) error
+	if fn != nil {
+		errFn = func(j *Jam) error {
+			fn(j)
+			return nil
+		}
+	}
+	prev, cur, idx, changed, isFound, _ := s.applyJamMutationLocked(id, errFn)
+	found = isFound
+	if found {
+		if !changed {
+			result = prev
+		} else {
+			s.state.Jams[idx] = cloneJam(cur)
 			if err := s.saveLocked(); err != nil {
-				s.state.Jams[i] = prev
+				s.state.Jams[idx] = prev
 				saveErr = err
 				hook = s.saveErrorHook
 			} else {
-				result = cloneJam(cur)
+				result = cur
 			}
-			break
 		}
 	}
 	s.mu.Unlock()
@@ -1596,34 +1711,162 @@ func (s *Store) UpdateJam(id string, fn func(*Jam)) (Jam, bool) {
 	return result, true
 }
 
+// UpdateJamVolatile applies fn to the Jam in memory only and marks stateDirty = true
+// without immediately calling saveLocked() (used to throttle high-frequency updates such as usage_update).
+// Subsequent saveLocked() calls or Close() will flush the pending state to disk.
+// If fn makes no effective changes, stateDirty is not set.
+func (s *Store) UpdateJamVolatile(jamID string, fn func(*Jam)) (Jam, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var errFn func(*Jam) error
+	if fn != nil {
+		errFn = func(j *Jam) error {
+			fn(j)
+			return nil
+		}
+	}
+	prev, cur, idx, changed, found, _ := s.applyJamMutationLocked(jamID, errFn)
+	if !found {
+		return Jam{}, false
+	}
+	if !changed {
+		return prev, true
+	}
+	s.state.Jams[idx] = cloneJam(cur)
+	s.stateDirty = true
+	return cur, true
+}
+
+// GetJamAndCaptainSnapshot returns a cloned Jam and (when RoleCrew) its parent Captain Jam
+// captured atomically under a single read lock.
+func (s *Store) GetJamAndCaptainSnapshot(jamID string) (Jam, *Jam, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.state.Jams {
+		if s.state.Jams[i].ID == jamID {
+			jam := cloneJam(s.state.Jams[i])
+			var capPtr *Jam
+			if jam.Role == RoleCrew && jam.CaptainID != "" && jam.CaptainID != jam.ID {
+				for k := range s.state.Jams {
+					if s.state.Jams[k].ID == jam.CaptainID {
+						c := cloneJam(s.state.Jams[k])
+						capPtr = &c
+						break
+					}
+				}
+			}
+			return jam, capPtr, true
+		}
+	}
+	return Jam{}, nil, false
+}
+
 // UpdateJamE atomically applies fn to the Jam with the given id and persists state.json, returning any error.
 func (s *Store) UpdateJamE(id string, fn func(*Jam) error) (Jam, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.state.Jams {
-		if s.state.Jams[i].ID == id {
-			prev := cloneJam(s.state.Jams[i])
-			cur := cloneJam(s.state.Jams[i])
-			prevUpdated := cur.UpdatedAt
-			if fn != nil {
-				if err := fn(&cur); err != nil {
-					return Jam{}, err
+	prev, cur, idx, changed, found, err := s.applyJamMutationLocked(id, fn)
+	if err != nil {
+		return Jam{}, err
+	}
+	if !found {
+		return Jam{}, fmt.Errorf("jam not found: %s", id)
+	}
+	if !changed {
+		return prev, nil
+	}
+	s.state.Jams[idx] = cloneJam(cur)
+	if err := s.saveLocked(); err != nil {
+		s.state.Jams[idx] = prev
+		return Jam{}, err
+	}
+	return cur, nil
+}
+
+func (s *Store) checkJamVersionsLocked(checks []JamVersionCheck) error {
+	for _, chk := range checks {
+		found := false
+		for i := range s.state.Jams {
+			if s.state.Jams[i].ID == chk.JamID {
+				if (chk.CheckConfigVersion || chk.ExpectedConfigVersion > 0) && s.state.Jams[i].ConfigVersion != chk.ExpectedConfigVersion {
+					return fmt.Errorf("%w: jam %s version=%d want=%d", ErrStaleConfigVersion, chk.JamID, s.state.Jams[i].ConfigVersion, chk.ExpectedConfigVersion)
 				}
+				if chk.CheckWorkspaceVersion && s.state.Jams[i].WorkspaceVersion != chk.ExpectedWorkspaceVersion {
+					return fmt.Errorf("%w: jam %s workspaceVersion=%d want=%d", ErrStaleConfigVersion, chk.JamID, s.state.Jams[i].WorkspaceVersion, chk.ExpectedWorkspaceVersion)
+				}
+				found = true
+				break
 			}
-			cur.ID = id
-			normalizeJam(&cur)
-			if cur.UpdatedAt == "" || cur.UpdatedAt == prevUpdated {
-				cur.UpdatedAt = nowISO()
-			}
-			s.state.Jams[i] = cloneJam(cur)
-			if err := s.saveLocked(); err != nil {
-				s.state.Jams[i] = prev
-				return Jam{}, err
-			}
-			return cloneJam(cur), nil
+		}
+		if !found {
+			return fmt.Errorf("%w: jam %s not found", ErrStaleConfigVersion, chk.JamID)
 		}
 	}
-	return Jam{}, fmt.Errorf("jam not found: %s", id)
+	return nil
+}
+
+// CheckJamVersions verifies that every JamVersionCheck still matches current store state under RLock.
+func (s *Store) CheckJamVersions(checks []JamVersionCheck) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checkJamVersionsLocked(checks)
+}
+
+// WithReadLockIfVersions verifies checks and executes fn atomically while holding s.mu.RLock.
+// Callers MUST NOT acquire ACPManager.mu inside fn to keep lock order strictly ACPManager.mu -> Store.mu.
+func (s *Store) WithReadLockIfVersions(checks []JamVersionCheck, fn func()) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.checkJamVersionsLocked(checks); err != nil {
+		return err
+	}
+	if fn != nil {
+		fn()
+	}
+	return nil
+}
+
+// UpdateJamIfVersions atomically verifies all version preconditions under s.mu before updating targetJamID and persisting.
+func (s *Store) UpdateJamIfVersions(targetJamID string, checks []JamVersionCheck, fn func(*Jam) error) (Jam, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkJamVersionsLocked(checks); err != nil {
+		return Jam{}, err
+	}
+	prev, cur, idx, changed, found, err := s.applyJamMutationLocked(targetJamID, fn)
+	if err != nil {
+		return Jam{}, err
+	}
+	if !found {
+		return Jam{}, fmt.Errorf("jam not found: %s", targetJamID)
+	}
+	if !changed {
+		return prev, nil
+	}
+	s.state.Jams[idx] = cloneJam(cur)
+	if err := s.saveLocked(); err != nil {
+		s.state.Jams[idx] = prev
+		return Jam{}, err
+	}
+	return cur, nil
+}
+
+func (s *Store) bumpCaptainCrewWorkspaceLocked(captainID, now string) (map[int]Jam, []Jam) {
+	prevCrew := make(map[int]Jam)
+	var updatedCrew []Jam
+	for i := range s.state.Jams {
+		j := &s.state.Jams[i]
+		if j.Role != RoleCrew || j.CaptainID != captainID || j.Status == JamStatusArchived || j.SettledAt != "" {
+			continue
+		}
+		prevCrew[i] = cloneJam(*j)
+		j.WorkspaceVersion++
+		j.AcpSessionID = ""
+		j.UpdatedAt = now
+		updatedCrew = append(updatedCrew, cloneJam(*j))
+	}
+	return prevCrew, updatedCrew
 }
 
 // SetJamWorkspace validates workspacePath and additionalDirs, probes git metadata outside s.mu,
@@ -1633,12 +1876,20 @@ func (s *Store) SetJamWorkspace(jamID, workspacePath string, additionalDirs []st
 	if wsPath == "" {
 		return Jam{}, errors.New("workspace path cannot be empty")
 	}
-	if IsRestrictedSystemDir(wsPath) {
+	if !s.isInternalPath(wsPath) {
+		if err := ValidateWorkspaceDir(wsPath); err != nil {
+			return Jam{}, err
+		}
+	} else if IsRestrictedSystemDir(wsPath) {
 		return Jam{}, fmt.Errorf("workspace path is a restricted system directory: %s", wsPath)
 	}
 	cleanedDirs := normalizeStringList(additionalDirs)
 	for _, d := range cleanedDirs {
-		if IsRestrictedSystemDir(d) {
+		if !s.isInternalPath(d) {
+			if err := ValidateWorkspaceDir(d); err != nil {
+				return Jam{}, fmt.Errorf("additional directory invalid: %w", err)
+			}
+		} else if IsRestrictedSystemDir(d) {
 			return Jam{}, fmt.Errorf("additional directory is a restricted system directory: %s", d)
 		}
 	}
@@ -1679,15 +1930,20 @@ func (s *Store) SetJamWorkspace(jamID, workspacePath string, additionalDirs []st
 
 	now := nowISO()
 	s.state.Jams[jamIdx].WorkspacePath = wsPath
+	s.state.Jams[jamIdx].AcpSessionID = ""
+	s.state.Jams[jamIdx].WorkspaceVersion++
 	if additionalDirs != nil {
 		s.state.Jams[jamIdx].AdditionalDirs = cloneStringSlice(cleanedDirs)
+		s.state.Jams[jamIdx].ExplicitAdditionalDirs = len(cleanedDirs) > 0
 	}
 	s.state.Jams[jamIdx].UpdatedAt = now
 
+	var prevCrew map[int]Jam
 	if capIdx >= 0 {
 		s.state.Captains[capIdx].DefaultWorkspacePath = wsPath
 		if additionalDirs != nil {
 			s.state.Captains[capIdx].AdditionalDirs = cloneStringSlice(cleanedDirs)
+			prevCrew, _ = s.bumpCaptainCrewWorkspaceLocked(jamID, now)
 		}
 		s.state.Captains[capIdx].UpdatedAt = now
 	}
@@ -1701,7 +1957,68 @@ func (s *Store) SetJamWorkspace(jamID, workspacePath string, additionalDirs []st
 		if capIdx >= 0 {
 			s.state.Captains[capIdx] = prevCap
 		}
+		for idx, pj := range prevCrew {
+			s.state.Jams[idx] = pj
+		}
 		s.state.Settings.KnownProjects = prevKnown
+		return Jam{}, err
+	}
+	return cloneJam(s.state.Jams[jamIdx]), nil
+}
+
+// ClearJamWorkspace unbinds a Captain's or standalone Session's bound project directory,
+// reverting Captains back to their isolated DriveDir and clearing AcpSessionID atomically.
+func (s *Store) ClearJamWorkspace(jamID string) (Jam, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	jamIdx := -1
+	for i := range s.state.Jams {
+		if s.state.Jams[i].ID == jamID {
+			jamIdx = i
+			break
+		}
+	}
+	if jamIdx < 0 {
+		return Jam{}, fmt.Errorf("jam not found: %s", jamID)
+	}
+	if s.state.Jams[jamIdx].WorktreeID != "" {
+		for _, wt := range s.state.Worktrees {
+			if wt.ID == s.state.Jams[jamIdx].WorktreeID && wt.Status == "active" {
+				return Jam{}, errors.New("该会话已绑定隔离工作树，无法解绑工作区目录")
+			}
+		}
+	}
+
+	prevJam := cloneJam(s.state.Jams[jamIdx])
+	capIdx := -1
+	var prevCap CaptainMeta
+	nextWs := ""
+	if s.state.Jams[jamIdx].Role == RoleCaptain {
+		for i := range s.state.Captains {
+			if s.state.Captains[i].JamID == jamID {
+				capIdx = i
+				prevCap = cloneCaptain(s.state.Captains[i])
+				break
+			}
+		}
+	}
+
+	now := nowISO()
+	s.state.Jams[jamIdx].WorkspacePath = nextWs
+	s.state.Jams[jamIdx].AcpSessionID = ""
+	s.state.Jams[jamIdx].WorkspaceVersion++
+	s.state.Jams[jamIdx].UpdatedAt = now
+	if capIdx >= 0 {
+		s.state.Captains[capIdx].DefaultWorkspacePath = nextWs
+		s.state.Captains[capIdx].UpdatedAt = now
+	}
+
+	if err := s.saveLocked(); err != nil {
+		s.state.Jams[jamIdx] = prevJam
+		if capIdx >= 0 {
+			s.state.Captains[capIdx] = prevCap
+		}
 		return Jam{}, err
 	}
 	return cloneJam(s.state.Jams[jamIdx]), nil
@@ -1830,6 +2147,7 @@ func (s *Store) ResetCaptainContext(captainID string) (Jam, error) {
 			j.FinalState = ""
 			j.Status = JamStatusIdle
 			j.PendingQueue = nil
+			j.InFlightQueueItem = nil
 			j.UpdatedAt = nowISO()
 
 			if err := s.saveLocked(); err != nil {
@@ -2126,6 +2444,101 @@ func (s *Store) UpdateCaptain(id string, fn func(*CaptainMeta)) (CaptainMeta, bo
 		return CaptainMeta{}, false
 	}
 	return result, true
+}
+
+// UpdateCaptainAndJam atomically updates a CaptainMeta and its matching Jam under a single lock and saveLocked call.
+func (s *Store) UpdateCaptainAndJam(id string, capFn func(*CaptainMeta), jamFn func(*Jam)) (CaptainMeta, Jam, bool, error) {
+	capRes, jamRes, _, jamFound, err := s.UpdateCaptainAndJamWithCrewWorkspaceBump(id, false, capFn, jamFn)
+	return capRes, jamRes, jamFound, err
+}
+
+// UpdateCaptainAndJamWithCrewWorkspaceBump atomically updates a CaptainMeta, its Captain Jam,
+// and optionally bumps WorkspaceVersion across all active Crew Jams under the same Store lock.
+func (s *Store) UpdateCaptainAndJamWithCrewWorkspaceBump(id string, bumpCrewWorkspace bool, capFn func(*CaptainMeta), jamFn func(*Jam)) (CaptainMeta, Jam, []Jam, bool, error) {
+	var saveErr error
+	var hook func(string, error)
+	var capResult CaptainMeta
+	var jamResult Jam
+	var updatedCrew []Jam
+	var capFound bool
+	var jamFound bool
+
+	s.mu.Lock()
+	capIdx := -1
+	jamIdx := -1
+	for i := range s.state.Captains {
+		if s.state.Captains[i].JamID == id {
+			capFound = true
+			capIdx = i
+			break
+		}
+	}
+	if capFound {
+		now := nowISO()
+		prevCap := cloneCaptain(s.state.Captains[capIdx])
+		curCap := cloneCaptain(prevCap)
+		prevCapUpdated := curCap.UpdatedAt
+		if capFn != nil {
+			capFn(&curCap)
+		}
+		curCap.JamID = id
+		normalizeCaptain(&curCap)
+		if curCap.UpdatedAt == "" || curCap.UpdatedAt == prevCapUpdated {
+			curCap.UpdatedAt = now
+		}
+		s.state.Captains[capIdx] = cloneCaptain(curCap)
+
+		var prevJam Jam
+		if jamFn != nil {
+			for j := range s.state.Jams {
+				if s.state.Jams[j].ID == id {
+					jamFound = true
+					jamIdx = j
+					prevJam = cloneJam(s.state.Jams[j])
+					curJam := cloneJam(prevJam)
+					prevJamUpdated := curJam.UpdatedAt
+					jamFn(&curJam)
+					curJam.ID = id
+					normalizeJam(&curJam)
+					if curJam.UpdatedAt == "" || curJam.UpdatedAt == prevJamUpdated {
+						curJam.UpdatedAt = now
+					}
+					s.state.Jams[jamIdx] = cloneJam(curJam)
+					jamResult = cloneJam(curJam)
+					break
+				}
+			}
+		}
+
+		var prevCrew map[int]Jam
+		if bumpCrewWorkspace {
+			prevCrew, updatedCrew = s.bumpCaptainCrewWorkspaceLocked(id, now)
+		}
+
+		if err := s.saveLocked(); err != nil {
+			s.state.Captains[capIdx] = prevCap
+			if jamFound {
+				s.state.Jams[jamIdx] = prevJam
+			}
+			for idx, pj := range prevCrew {
+				s.state.Jams[idx] = pj
+			}
+			saveErr = err
+			hook = s.saveErrorHook
+		} else {
+			capResult = cloneCaptain(curCap)
+		}
+	}
+	s.mu.Unlock()
+
+	if saveErr != nil {
+		notifySaveError(hook, "UpdateCaptainAndJam("+id+")", saveErr)
+		return CaptainMeta{}, Jam{}, nil, false, saveErr
+	}
+	if !capFound {
+		return CaptainMeta{}, Jam{}, nil, false, fmt.Errorf("船长不存在: %s", id)
+	}
+	return capResult, jamResult, updatedCrew, jamFound, nil
 }
 
 // UpdateCaptainE atomically applies fn to the CaptainMeta with the given id and persists state.json, returning any error.
@@ -2571,40 +2984,56 @@ func (s *Store) resolveCrewProfileLocked(captainID, role, tier string) (CrewMode
 
 	// Mode & ExecutionTarget ALWAYS follow the exact 3-level resolution chain and are never overwritten by tier.
 	var modeExec CrewModelProfile
-	applyModeExec := func(p CrewModelProfile) {
+	applyMode := func(mode string) {
 		if modeExec.Mode == "" {
-			if md := strings.TrimSpace(p.Mode); md != "" {
+			if md := strings.TrimSpace(mode); md != "" {
 				modeExec.Mode = md
 			}
 		}
+	}
+	applyExec := func(target string) {
 		if modeExec.ExecutionTarget == "" {
-			if et := strings.ToLower(strings.TrimSpace(p.ExecutionTarget)); IsValidExecutionTarget(et) {
+			if et := strings.ToLower(strings.TrimSpace(target)); IsValidExecutionTarget(et) {
 				modeExec.ExecutionTarget = et
 			}
 		}
 	}
-	applyModeExecConfig := func(cfg *CrewDefaultsConfig) {
-		if cfg == nil {
-			return
+	if capOverrides != nil {
+		if rp, ok := findRoleProfileInConfig(capOverrides, normRole); ok {
+			applyMode(rp.Mode)
+			applyExec(rp.ExecutionTarget)
 		}
-		if rp, ok := findRoleProfileInConfig(cfg, normRole); ok {
-			applyModeExec(rp)
-		}
-		applyModeExec(cfg.DefaultProfile)
+		applyMode(capOverrides.DefaultProfile.Mode)
+		applyExec(capOverrides.DefaultProfile.ExecutionTarget)
 	}
-	applyModeExecConfig(capOverrides)
-	applyModeExecConfig(globalCfg)
+	if globalCfg != nil {
+		if rp, ok := findRoleProfileInConfig(globalCfg, normRole); ok {
+			applyMode(rp.Mode)
+			applyExec(rp.ExecutionTarget)
+		}
+	}
+	// When a Captain explicitly diverges from settings.DefaultMode (e.g. switched to "auto"),
+	// newly dispatched Crew inherit that Captain mode ahead of global DefaultProfile.Mode.
 	if capJam != nil {
-		applyModeExec(CrewModelProfile{Mode: capJam.AcpMode})
+		capMode := strings.TrimSpace(capJam.AcpMode)
+		defSettingMode := strings.TrimSpace(s.state.Settings.DefaultMode)
+		if defSettingMode == "" {
+			defSettingMode = DefaultMode
+		}
+		if capMode != "" && !strings.EqualFold(capMode, defSettingMode) {
+			applyMode(capMode)
+		}
 	}
-	applyModeExec(CrewModelProfile{
-		Mode:            s.state.Settings.DefaultMode,
-		ExecutionTarget: ExecTargetLocal,
-	})
-	applyModeExec(CrewModelProfile{
-		Mode:            DefaultMode,
-		ExecutionTarget: ExecTargetLocal,
-	})
+	if globalCfg != nil {
+		applyMode(globalCfg.DefaultProfile.Mode)
+		applyExec(globalCfg.DefaultProfile.ExecutionTarget)
+	}
+	if capJam != nil {
+		applyMode(capJam.AcpMode)
+	}
+	applyMode(s.state.Settings.DefaultMode)
+	applyMode(DefaultMode)
+	applyExec(ExecTargetLocal)
 
 	var mt CrewModelProfile
 	appliedTier := ""
@@ -3203,8 +3632,20 @@ func (s *Store) UpsertAsk(ask PendingAsk) (PendingAsk, error) {
 // ResolveAsk marks a live PendingAsk as "answered" with the user's AskAnswer.
 // Rejects asks that are no longer live to prevent overwriting resolved/dismissed records.
 func (s *Store) ResolveAsk(askID string, answer AskAnswer) (PendingAsk, error) {
+	return s.ResolveAskIfJamVersions(askID, answer, nil)
+}
+
+// ResolveAskIfJamVersions atomically checks JamVersionCheck preconditions and resolves askID
+// under a single Store lock so stale config updates cannot claim or approve pending asks.
+func (s *Store) ResolveAskIfJamVersions(askID string, answer AskAnswer, checks []JamVersionCheck) (PendingAsk, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if len(checks) > 0 {
+		if err := s.checkJamVersionsLocked(checks); err != nil {
+			return PendingAsk{}, err
+		}
+	}
 
 	for i := range s.state.Asks {
 		if s.state.Asks[i].ID == askID {
@@ -3282,6 +3723,71 @@ func (s *Store) ListAsks(jamID, status string) []PendingAsk {
 		out = append(out, cloneAsk(a))
 	}
 	return out
+}
+
+// CompleteWorktreeLifecycle atomically persists the updated WorktreeRecord (merged/discarded)
+// together with clearing wt.JamID's binding (and optional Crew archival) under a single Store lock.
+func (s *Store) CompleteWorktreeLifecycle(wt WorktreeRecord, archiveCrew bool) (Jam, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	wtCopy := cloneWorktree(wt)
+	wtCopy.PendingOp = ""
+	wtCopy.PendingStrategy = ""
+	wtCopy.PendingBaseHead = ""
+	wtCopy.PendingBranchHead = ""
+	wtCopy.PendingCommitSHA = ""
+	wtIdx := -1
+	var prevWt WorktreeRecord
+	for i := range s.state.Worktrees {
+		if s.state.Worktrees[i].ID == wtCopy.ID {
+			wtIdx = i
+			prevWt = cloneWorktree(s.state.Worktrees[i])
+			s.state.Worktrees[i] = wtCopy
+			break
+		}
+	}
+	if wtIdx < 0 {
+		s.state.Worktrees = append(s.state.Worktrees, wtCopy)
+	}
+
+	jamIdx := -1
+	var prevJam Jam
+	var updatedJam Jam
+	now := nowISO()
+	for i := range s.state.Jams {
+		if s.state.Jams[i].ID == wt.JamID {
+			jamIdx = i
+			prevJam = cloneJam(s.state.Jams[i])
+			cur := cloneJam(prevJam)
+			cur.WorktreeID = ""
+			if archiveCrew {
+				cur.Status = JamStatusArchived
+				cur.SettledAt = now
+				cur.Unread = false
+				cur.ActiveRunStartedAt = ""
+				cur.PersonActive = false
+			}
+			cur.UpdatedAt = now
+			normalizeJam(&cur)
+			s.state.Jams[i] = cur
+			updatedJam = cloneJam(cur)
+			break
+		}
+	}
+
+	if err := s.saveLocked(); err != nil {
+		if wtIdx >= 0 {
+			s.state.Worktrees[wtIdx] = prevWt
+		} else {
+			s.state.Worktrees = s.state.Worktrees[:len(s.state.Worktrees)-1]
+		}
+		if jamIdx >= 0 {
+			s.state.Jams[jamIdx] = prevJam
+		}
+		return Jam{}, false, err
+	}
+	return updatedJam, jamIdx >= 0, nil
 }
 
 // SaveWorktree inserts or updates a WorktreeRecord.
@@ -3426,18 +3932,18 @@ func (s *Store) validateKnownProjectPath(p string) error {
 		return fmt.Errorf("%w: knownProject path must be absolute: %q", ErrInvalidPath, p)
 	}
 	cleaned := filepath.Clean(p)
-	if IsRestrictedSystemDir(cleaned) {
-		return fmt.Errorf("%w: knownProject path is a restricted system directory: %s", ErrPathEscape, cleaned)
-	}
 	if s.isInternalPath(cleaned) {
 		return fmt.Errorf("%w: knownProject path cannot point inside store dataDir: %s", ErrPathEscape, cleaned)
+	}
+	if err := ValidateWorkspaceDir(cleaned); err != nil {
+		return fmt.Errorf("%w: %s", ErrPathEscape, err.Error())
 	}
 	return nil
 }
 
 // ListRecentWorkspaces collects known projects and Captain/Jam workspaces,
-// skipping internal store directories and restricted system directories, and probes Git status
-// using fast lock-free .git/HEAD inspection with a short TTL cache (never spawning git subprocesses).
+// skipping internal store directories, hidden dot-directories, user home root, and restricted system directories,
+// and probes Git status using fast lock-free .git/HEAD inspection with a short TTL cache (never spawning git subprocesses).
 func (s *Store) ListRecentWorkspaces() []WorkspaceOption {
 	s.mu.RLock()
 	known := cloneWorkspaceOptions(s.state.Settings.KnownProjects)
@@ -3474,7 +3980,7 @@ func (s *Store) ListRecentWorkspaces() []WorkspaceOption {
 		}
 		abs = filepath.Clean(abs)
 		key := strings.ToLower(abs)
-		if seen[key] || s.isInternalPath(abs) || IsRestrictedSystemDir(abs) {
+		if seen[key] || s.isInternalPath(abs) || ValidateWorkspaceDir(abs) != nil {
 			continue
 		}
 		info, err := os.Stat(abs)
@@ -3524,17 +4030,16 @@ func (s *Store) SnapshotFor(captainID string, eventLimit int) StateSnapshot {
 func (s *Store) SnapshotWithOptions(opts SnapshotOptions) StateSnapshot {
 	recentWorkspaces := s.ListRecentWorkspaces()
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	filterCap := strings.TrimSpace(opts.CaptainID)
 	eventLimit := opts.EventLimit
 	if !opts.OmitEvents && eventLimit <= 0 {
 		eventLimit = 300
 	}
 
+	s.mu.RLock()
+
 	jams := make([]Jam, 0, len(s.state.Jams))
-	jamIDs := make(map[string]bool)
+	jamIDs := make(map[string]bool, len(s.state.Jams))
 	for _, j := range s.state.Jams {
 		if filterCap != "" && j.ID != filterCap && j.CaptainID != filterCap {
 			continue
@@ -3572,35 +4077,61 @@ func (s *Store) SnapshotWithOptions(opts SnapshotOptions) StateSnapshot {
 
 	worktrees := make([]WorktreeRecord, 0, len(s.state.Worktrees))
 	for _, w := range s.state.Worktrees {
+		if w.Status == "discarded" {
+			continue
+		}
 		if filterCap != "" && !jamIDs[w.JamID] && w.CaptainID != filterCap {
 			continue
 		}
 		worktrees = append(worktrees, cloneWorktree(w))
 	}
 
-	var eventsByJam map[string][]EventRecord
-	var eventsOmitted bool
-	var outEventLimit int
-	if opts.OmitEvents {
-		eventsByJam = map[string][]EventRecord{}
-		eventsOmitted = true
-		outEventLimit = 0
-	} else {
-		eventsByJam = make(map[string][]EventRecord, len(jams))
-		for _, j := range jams {
-			evts, err := s.readEventsLocked(j.ID, eventLimit)
-			if err != nil || evts == nil {
-				eventsByJam[j.ID] = []EventRecord{}
-				continue
-			}
-			eventsByJam[j.ID] = evts
+	// Build O(N) lookup indexes once under RLock to avoid O(J^2) card assembly.
+	captainsByJam := make(map[string]int, len(s.state.Captains))
+	for i := range s.state.Captains {
+		captainsByJam[s.state.Captains[i].JamID] = i
+	}
+	liveAsksByJam := make(map[string]bool, len(s.state.Asks))
+	for i := range s.state.Asks {
+		if s.state.Asks[i].Status == AskStatusLive {
+			liveAsksByJam[s.state.Asks[i].JamID] = true
 		}
-		outEventLimit = eventLimit
+	}
+	crewByCaptain := make(map[string][]*Jam, len(s.state.Captains))
+	for i := range s.state.Jams {
+		j := &s.state.Jams[i]
+		if j.Role == RoleCrew && j.CaptainID != "" && j.Status != JamStatusArchived {
+			crewByCaptain[j.CaptainID] = append(crewByCaptain[j.CaptainID], j)
+		}
+	}
+	activeWorktreesByJam := make(map[string][]PullSummary)
+	for i := range s.state.Worktrees {
+		w := s.state.Worktrees[i]
+		if w.Status != "active" {
+			continue
+		}
+		activeWorktreesByJam[w.JamID] = append(activeWorktreesByJam[w.JamID], PullSummary{
+			ID:         w.ID,
+			WorktreeID: w.ID,
+			Branch:     w.Branch,
+			Status:     "open",
+		})
 	}
 
 	cards := make([]ThreadCard, 0, len(jams))
 	for _, j := range jams {
-		cards = append(cards, s.buildThreadCardLocked(j))
+		var capPtr *CaptainMeta
+		if j.Role == RoleCaptain {
+			if capIdx, ok := captainsByJam[j.ID]; ok {
+				c := cloneCaptain(s.state.Captains[capIdx])
+				capPtr = &c
+			}
+		}
+		var crew []*Jam
+		if j.Role == RoleCaptain {
+			crew = crewByCaptain[j.ID]
+		}
+		cards = append(cards, assembleThreadCard(j, capPtr, liveAsksByJam, crew, activeWorktreesByJam))
 	}
 
 	notices := make([]InterruptedNotice, 0, len(s.interruptedNotices))
@@ -3611,12 +4142,46 @@ func (s *Store) SnapshotWithOptions(opts SnapshotOptions) StateSnapshot {
 		notices = append(notices, n)
 	}
 
+	var eventsByJam map[string][]EventRecord
+	var eventsOmitted bool
+	var outEventLimit int
+	var uncachedJamIDs []string
+	if opts.OmitEvents {
+		eventsByJam = map[string][]EventRecord{}
+		eventsOmitted = true
+		outEventLimit = 0
+	} else {
+		eventsByJam = make(map[string][]EventRecord, len(jams))
+		for _, j := range jams {
+			if evts, ok := s.cacheGetTail(j.ID, eventLimit); ok {
+				eventsByJam[j.ID] = evts
+			} else {
+				uncachedJamIDs = append(uncachedJamIDs, j.ID)
+			}
+		}
+		outEventLimit = eventLimit
+	}
+
 	rtStatus := s.state.RuntimeStatus
 	rtStatus.CloudAcpSupported = false
+	latestSeq := s.state.LatestSeq
+	settingsCopy := cloneSettings(s.state.Settings)
+	modelsCopy := s.mergedModelsLocked()
+
+	s.mu.RUnlock()
+
+	for _, jid := range uncachedJamIDs {
+		evts, err := s.readEventsFromDiskAndCache(jid, eventLimit)
+		if err != nil || evts == nil {
+			eventsByJam[jid] = []EventRecord{}
+			continue
+		}
+		eventsByJam[jid] = evts
+	}
 
 	return StateSnapshot{
 		SchemaVersion:      SchemaVersion,
-		LatestSeq:          s.state.LatestSeq,
+		LatestSeq:          latestSeq,
 		Captains:           captains,
 		Jams:               jams,
 		Cards:              cards,
@@ -3626,9 +4191,9 @@ func (s *Store) SnapshotWithOptions(opts SnapshotOptions) StateSnapshot {
 		EventsByJam:        eventsByJam,
 		EventsOmitted:      eventsOmitted,
 		EventsLimit:        outEventLimit,
-		Settings:           cloneSettings(s.state.Settings),
+		Settings:           settingsCopy,
 		RuntimeStatus:      rtStatus,
-		Models:             s.mergedModelsLocked(),
+		Models:             modelsCopy,
 		RecentWorkspaces:   recentWorkspaces,
 		InterruptedNotices: notices,
 	}
@@ -3658,37 +4223,67 @@ func (s *Store) buildThreadCardLocked(jam Jam) ThreadCard {
 		}
 	}
 
-	hasLiveAsk := func(jid string) bool {
-		for _, a := range s.state.Asks {
-			if a.JamID == jid && a.Status == AskStatusLive {
-				return true
-			}
-		}
-		return false
-	}
-
-	ask := hasLiveAsk(jam.ID)
-	needsYou := ask || jam.FinalState == "pending_user" || jam.Status == JamStatusWaiting
-
-	var crew []Jam
-	crewIDs := make(map[string]bool)
-	activeCrewCount := 0
+	var crew []*Jam
+	var relevantIDs map[string]bool
 	if jam.Role == RoleCaptain {
-		for _, j := range s.state.Jams {
+		relevantIDs = map[string]bool{jam.ID: true}
+		for i := range s.state.Jams {
+			j := &s.state.Jams[i]
 			if j.Role == RoleCrew && j.CaptainID == jam.ID && j.Status != JamStatusArchived {
 				crew = append(crew, j)
-				crewIDs[j.ID] = true
-				if j.Status == JamStatusWorking || j.Status == JamStatusWaiting {
-					activeCrewCount++
-				}
+				relevantIDs[j.ID] = true
 			}
 		}
 	}
 
+	liveAsksByJam := make(map[string]bool)
+	for i := range s.state.Asks {
+		a := &s.state.Asks[i]
+		if a.Status != AskStatusLive {
+			continue
+		}
+		if a.JamID == jam.ID || (relevantIDs != nil && relevantIDs[a.JamID]) {
+			liveAsksByJam[a.JamID] = true
+		}
+	}
+
+	activeWorktreesByJam := make(map[string][]PullSummary)
+	for i := range s.state.Worktrees {
+		w := s.state.Worktrees[i]
+		if w.Status != "active" {
+			continue
+		}
+		if w.JamID == jam.ID || (relevantIDs != nil && relevantIDs[w.JamID]) {
+			activeWorktreesByJam[w.JamID] = append(activeWorktreesByJam[w.JamID], PullSummary{
+				ID:         w.ID,
+				WorktreeID: w.ID,
+				Branch:     w.Branch,
+				Status:     "open",
+			})
+		}
+	}
+
+	return assembleThreadCard(jam, capPtr, liveAsksByJam, crew, activeWorktreesByJam)
+}
+
+func assembleThreadCard(
+	jam Jam,
+	capPtr *CaptainMeta,
+	liveAsksByJam map[string]bool,
+	crew []*Jam,
+	activeWorktreesByJam map[string][]PullSummary,
+) ThreadCard {
+	ask := liveAsksByJam[jam.ID]
+	needsYou := ask || jam.FinalState == "pending_user" || jam.Status == JamStatusWaiting
+
+	activeCrewCount := 0
 	crewNeedsYou := false
 	crewMentionCount := 0
 	for _, c := range crew {
-		cNeeds := hasLiveAsk(c.ID) || c.FinalState == "pending_user" || c.Status == JamStatusWaiting
+		if c.Status == JamStatusWorking || c.Status == JamStatusWaiting {
+			activeCrewCount++
+		}
+		cNeeds := liveAsksByJam[c.ID] || c.FinalState == "pending_user" || c.Status == JamStatusWaiting
 		if cNeeds {
 			crewNeedsYou = true
 		}
@@ -3698,17 +4293,14 @@ func (s *Store) buildThreadCardLocked(jam Jam) ThreadCard {
 	}
 
 	pulls := []PullSummary{}
-	for _, w := range s.state.Worktrees {
-		if w.Status != "active" {
-			continue
-		}
-		if w.JamID == jam.ID || (jam.Role == RoleCaptain && crewIDs[w.JamID]) {
-			pulls = append(pulls, PullSummary{
-				ID:         w.ID,
-				WorktreeID: w.ID,
-				Branch:     w.Branch,
-				Status:     "open",
-			})
+	if ps := activeWorktreesByJam[jam.ID]; len(ps) > 0 {
+		pulls = append(pulls, ps...)
+	}
+	if jam.Role == RoleCaptain {
+		for _, c := range crew {
+			if ps := activeWorktreesByJam[c.ID]; len(ps) > 0 {
+				pulls = append(pulls, ps...)
+			}
 		}
 	}
 
@@ -3742,7 +4334,7 @@ func (s *Store) buildThreadCardLocked(jam Jam) ThreadCard {
 // addKnownProjectLocked updates KnownProjects in memory only — never spawns subprocesses or blocks on disk I/O.
 func (s *Store) addKnownProjectLocked(rawPath string, isGit bool, branch string) {
 	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || s.isInternalPath(trimmed) || IsRestrictedSystemDir(trimmed) {
+	if trimmed == "" || s.isInternalPath(trimmed) || ValidateWorkspaceDir(trimmed) != nil {
 		return
 	}
 	abs := trimmed
@@ -3882,7 +4474,7 @@ func normalizeKnownProjects(raw []WorkspaceOption) []WorkspaceOption {
 	out := make([]WorkspaceOption, 0, len(raw))
 	for _, item := range raw {
 		p := strings.TrimSpace(item.Path)
-		if p == "" || strings.ContainsRune(p, '\x00') || IsRestrictedSystemDir(p) {
+		if p == "" || strings.ContainsRune(p, '\x00') || ValidateWorkspaceDir(p) != nil {
 			continue
 		}
 		cleaned := filepath.Clean(p)
@@ -3999,6 +4591,131 @@ func normalizeStringList(raw []string) []string {
 	return out
 }
 
+func jamsEqual(a, b Jam) bool {
+	if a.ID != b.ID ||
+		a.Code != b.Code ||
+		a.Role != b.Role ||
+		a.CaptainID != b.CaptainID ||
+		a.Title != b.Title ||
+		a.TitleSource != b.TitleSource ||
+		a.AcpSessionID != b.AcpSessionID ||
+		a.WorkspacePath != b.WorkspacePath ||
+		a.ExplicitAdditionalDirs != b.ExplicitAdditionalDirs ||
+		a.WorktreeID != b.WorktreeID ||
+		a.Model != b.Model ||
+		a.AcpThoughtLevel != b.AcpThoughtLevel ||
+		a.AcpMode != b.AcpMode ||
+		a.CrewRole != b.CrewRole ||
+		a.CrewTier != b.CrewTier ||
+		a.CrewTierReason != b.CrewTierReason ||
+		a.ExecutionTarget != b.ExecutionTarget ||
+		a.ReviewTargetWorktreeID != b.ReviewTargetWorktreeID ||
+		a.Status != b.Status ||
+		a.FinalState != b.FinalState ||
+		a.SettledAt != b.SettledAt ||
+		a.ActiveRunStartedAt != b.ActiveRunStartedAt ||
+		a.LastSummary != b.LastSummary ||
+		a.Unread != b.Unread ||
+		a.PersonActive != b.PersonActive ||
+		a.ConfigVersion != b.ConfigVersion ||
+		a.WorkspaceVersion != b.WorkspaceVersion ||
+		a.TaskID != b.TaskID ||
+		a.CreatedAt != b.CreatedAt ||
+		a.UpdatedAt != b.UpdatedAt {
+		return false
+	}
+	if !slices.Equal(a.AdditionalDirs, b.AdditionalDirs) ||
+		!slices.Equal(a.AssignedSkills, b.AssignedSkills) ||
+		!slices.Equal(a.AvailableCommands, b.AvailableCommands) {
+		return false
+	}
+	if !configOptionsEqual(a.ConfigOptions, b.ConfigOptions) {
+		return false
+	}
+	if !pendingQueueEqual(a.PendingQueue, b.PendingQueue) {
+		return false
+	}
+	if !pendingQueueItemPtrEqual(a.InFlightQueueItem, b.InFlightQueueItem) {
+		return false
+	}
+	if (a.Usage == nil) != (b.Usage == nil) {
+		return false
+	}
+	if a.Usage != nil && *a.Usage != *b.Usage {
+		return false
+	}
+	return contextLedgerPtrEqual(a.ContextLedger, b.ContextLedger)
+}
+
+func configOptionsEqual(a, b []ConfigOptionSnapshot) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Name != b[i].Name ||
+			a[i].Category != b[i].Category ||
+			a[i].Type != b[i].Type ||
+			a[i].CurrentValue != b[i].CurrentValue ||
+			!slices.Equal(a[i].Options, b[i].Options) {
+			return false
+		}
+	}
+	return true
+}
+
+func pendingQueueEqual(a, b []PendingQueueItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !pendingQueueItemEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func pendingQueueItemPtrEqual(a, b *PendingQueueItem) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	return pendingQueueItemEqual(*a, *b)
+}
+
+func pendingQueueItemEqual(a, b PendingQueueItem) bool {
+	return a.ID == b.ID &&
+		a.Text == b.Text &&
+		a.Delivery == b.Delivery &&
+		a.SkipEmitUserMessage == b.SkipEmitUserMessage &&
+		a.Model == b.Model &&
+		a.AcpThoughtLevel == b.AcpThoughtLevel &&
+		a.AcpMode == b.AcpMode &&
+		a.DispatchState == b.DispatchState &&
+		a.CreatedAt == b.CreatedAt &&
+		slices.Equal(a.Attachments, b.Attachments)
+}
+
+func contextLedgerPtrEqual(a, b *ContextLedger) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	return a.JamID == b.JamID &&
+		a.TotalBytes == b.TotalBytes &&
+		a.TotalTokens == b.TotalTokens &&
+		a.CompactAtTokens == b.CompactAtTokens &&
+		a.ContextWindowTokens == b.ContextWindowTokens &&
+		a.Utilization == b.Utilization &&
+		a.UpdatedAt == b.UpdatedAt &&
+		maps.Equal(a.Segments, b.Segments)
+}
+
 func cloneStringSlice(in []string) []string {
 	out := make([]string, len(in))
 	copy(out, in)
@@ -4033,9 +4750,12 @@ func cloneJam(j Jam) Jam {
 
 	if len(j.PendingQueue) > 0 {
 		pq := make([]PendingQueueItem, len(j.PendingQueue))
-		copy(pq, j.PendingQueue)
+		for i, item := range j.PendingQueue {
+			pq[i] = clonePendingQueueItem(item)
+		}
 		j.PendingQueue = pq
 	}
+	j.InFlightQueueItem = clonePendingQueueItemPtr(j.InFlightQueueItem)
 
 	if j.Usage != nil {
 		u := *j.Usage
@@ -4053,6 +4773,23 @@ func cloneJam(j Jam) Jam {
 		j.ContextLedger = &l
 	}
 	return j
+}
+
+func clonePendingQueueItem(item PendingQueueItem) PendingQueueItem {
+	if len(item.Attachments) > 0 {
+		atts := make([]QueueAttachment, len(item.Attachments))
+		copy(atts, item.Attachments)
+		item.Attachments = atts
+	}
+	return item
+}
+
+func clonePendingQueueItemPtr(item *PendingQueueItem) *PendingQueueItem {
+	if item == nil {
+		return nil
+	}
+	cp := clonePendingQueueItem(*item)
+	return &cp
 }
 
 func cloneCaptain(c CaptainMeta) CaptainMeta {
@@ -4116,8 +4853,17 @@ func cloneAsk(a PendingAsk) PendingAsk {
 	return a
 }
 
+func cloneOrchestratorConfig(in *OrchestratorConfig) *OrchestratorConfig {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
 func cloneSettings(st AppSettings) AppSettings {
 	st.KnownProjects = cloneWorkspaceOptions(st.KnownProjects)
+	st.OrchestratorConfig = cloneOrchestratorConfig(st.OrchestratorConfig)
 	st.CrewDefaults = cloneCrewDefaultsConfig(st.CrewDefaults)
 	st.RemoteSSH = cloneRemoteSSHNodeConfig(st.RemoteSSH)
 	st.WorkflowPolicy = cloneWorkflowPolicy(st.WorkflowPolicy)
